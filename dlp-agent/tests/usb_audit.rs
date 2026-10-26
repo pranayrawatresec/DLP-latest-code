@@ -391,8 +391,24 @@ fn clean_file_on_encrypt_sensitive_volume_stays_plaintext() {
     let _ = std::fs::remove_dir_all(&vol);
 }
 
+#[cfg(windows)]
 #[test]
-fn sealed_envelopes_are_never_re_processed() {
+fn single_stream_encryption_cannot_silently_destroy_named_streams() {
+    let vol = temp_volume("sealads");
+    let path = vol.join("carrier.txt");
+    let stream = PathBuf::from(format!("{}:hidden:$DATA", path.display()));
+    std::fs::write(&path, b"innocent carrier").unwrap();
+    std::fs::write(&stream, b"sensitive named stream").unwrap();
+    let err = real_sealer(&path, KEY_ID).unwrap_err();
+    assert!(err.to_string().contains("named-data-streams-require-managed-export"));
+    assert_eq!(std::fs::read(&path).unwrap(), b"innocent carrier");
+    assert_eq!(std::fs::read(&stream).unwrap(), b"sensitive named stream");
+    assert!(!vol.join("carrier.txt.dlpenc").exists());
+    let _ = std::fs::remove_dir_all(&vol);
+}
+
+#[test]
+fn forged_envelope_names_are_inspected() {
     // Regression: the sealer writes <name>.dlpenc, which must not be picked up
     // as a new file and sealed again (recursing to .dlpenc.dlpenc...).
     let vol = temp_volume("noresealenv");
@@ -407,7 +423,8 @@ fn sealed_envelopes_are_never_re_processed() {
         .iter()
         .filter_map(|s| s.path.file_name().map(|n| n.to_string_lossy().into_owned()))
         .collect();
-    assert_eq!(names, vec!["real.pdf"], "envelopes (.dlpenc / .dlpenc.tmp) are skipped");
+    assert_eq!(names, vec!["plan.docx.dlpenc", "plan.docx.dlpenc.tmp", "real.pdf"],
+        "suffix and magic do not establish authenticated encryption");
 
     let _ = std::fs::remove_dir_all(&vol);
 }

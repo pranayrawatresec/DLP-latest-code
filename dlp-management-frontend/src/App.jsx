@@ -12,6 +12,8 @@ import TrustedDestinations from './pages/TrustedDestinations'
 import TrustedReaders from './pages/TrustedReaders'
 import ReadDenyPolicy from './pages/ReadDenyPolicy'
 import ClipboardPolicy from './pages/ClipboardPolicy'
+import RemotePolicy from './pages/RemotePolicy'
+import CapturePolicy from './pages/CapturePolicy'
 import MlPolicy from './pages/MlPolicy'
 import Groups from './pages/Groups'
 import AppLayout from './components/layout/AppLayout'
@@ -70,6 +72,14 @@ function App() {
         <Route
           path="ml-policy"
           element={<RequirePermission permission="ml_policy:read"><MlPolicy /></RequirePermission>}
+        />
+        <Route
+          path="remote-policy"
+          element={<RequirePermission permission="remote_policy:read"><RemotePolicy /></RequirePermission>}
+        />
+        <Route
+          path="capture-policy"
+          element={<RequirePermission permission="capture_policy:read"><CapturePolicy /></RequirePermission>}
         />
         <Route
           path="groups"

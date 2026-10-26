@@ -26,13 +26,9 @@
 //!
 //! FIVE PROPERTIES THAT ARE NOT OPTIONAL, AND WHY
 //! ----------------------------------------------
-//! 1. **The key is the driver's bytes, not the file.** [`MAX_HASHED_BYTES`] is
-//!    `DLP_MAX_CONTENT`. The read path can only ever hash the prefix the kernel
-//!    handed it, so the watcher and the walker must hash *exactly* that prefix
-//!    too. Hash a whole 9 MB PDF and you mint a key the read path can never
-//!    produce: the cache would fill up, report healthy stats, and never hit once.
-//!    [`read_prefix_for_hashing`] is the single function both off-path producers
-//!    use, so their key cannot diverge from the consumer's.
+//! 1. **The key identifies every supplied byte.** Driver wire v4 includes a
+//!    bounded whole-stream SHA-256. Walkers and watchers hash the complete read;
+//!    a partial negative is a miss and never authorizes an unseen tail.
 //! 2. **We store what the MODEL said, never what the POLICY concluded.** No
 //!    `sensitive` field exists on [`CachedVerdict`] — deliberately. Sensitivity is
 //!    `mlpolicy::active().label_is_sensitive(label_id, confidence)` evaluated at
@@ -99,9 +95,8 @@ use super::MlPrediction;
 /// The number of leading bytes of a file that form its cache key.
 ///
 /// This is `DLP_MAX_CONTENT` from `dlp-minifilter/src/dlpflt.h` and it is a
-/// CONTRACT, not a tuning knob: the driver reads at most this much of a file
-/// in-kernel and ships exactly those bytes up with `DLP_REASON_READ`. If the two
-/// numbers ever diverge the cache goes 100% miss, silently.
+/// contract for the inline payload, not the whole-content identity. Wire v4
+/// separately supplies a complete SHA-256 when the bounded full read succeeds.
 pub const MAX_HASHED_BYTES: usize = 4 * 1024 * 1024;
 
 /// Entry cap when the caller passes 0. ~200k entries is tens of MB resident.
@@ -114,7 +109,7 @@ const MAC_KEY_FILE: &str = "ml-cache.key";
 
 /// Framing/HMAC domain tag. Bumped if the record layout ever changes, which
 /// makes every old record fail verification and the cache rebuild itself.
-const RECORD_MAGIC: &[u8] = b"dlpvc1\0";
+const RECORD_MAGIC: &[u8] = b"dlpvc2\0";
 /// A record is a hash plus a handful of numbers; anything larger is a corrupt
 /// length prefix, not a record. Bounds how far a torn/garbled log can walk us.
 const MAX_RECORD_BYTES: usize = 64 * 1024;
@@ -134,7 +129,8 @@ const EVICT_DOWN_TO: f64 = 0.95;
 // Key
 // ---------------------------------------------------------------------------
 
-/// SHA-256 of the first `min(file_size, `[`MAX_HASHED_BYTES`]`)` bytes of a file.
+/// SHA-256 of the exact content snapshot that was classified. Production path
+/// producers hash whole bounded streams; partial input never proves clean.
 ///
 /// Stored as the raw 32 bytes rather than the 64-char hex string, because the
 /// consumer is the kguard message loop: hashing a `[u8; 32]` into a `HashMap` is
@@ -222,10 +218,8 @@ pub struct CachedVerdict {
     pub chunks: usize,
     /// Content tokens before chunking.
     pub tokens: usize,
-    /// `true` when the file was larger than [`MAX_HASHED_BYTES`], i.e. this
-    /// answer describes a PREFIX. Reporting only — the key is the prefix either
-    /// way, so a truncated entry is still a correct key for the read path (which
-    /// is fed the same prefix).
+    /// Byte, extraction or model limits left content unseen. Partial negatives
+    /// never authorize a whole file.
     pub truncated: bool,
     /// Unix seconds at classification. Reporting and coverage metrics; never an
     /// expiry (content change already invalidates via the key).
@@ -244,7 +238,7 @@ impl CachedVerdict {
             confidence: p.confidence,
             chunks: p.chunks,
             tokens: p.tokens,
-            truncated,
+            truncated: truncated || p.chunks_total > p.chunks,
             classified_at: now_unix(),
         }
     }
@@ -397,8 +391,9 @@ impl VerdictCache {
     }
 
     /// SHA-256 of the bytes **as given**. The caller is responsible for giving it
-    /// the right bytes; [`read_prefix_for_hashing`] is how a caller holding a
-    /// path gets them, and the read path already holds them from the driver.
+    /// the complete snapshot, or explicitly marking its classification partial.
+    /// Path producers use [`read_for_classification`]; wire v4 reads can use
+    /// the driver's whole-content digest without hashing the inline prefix.
     pub fn key_for(bytes: &[u8]) -> CacheKey {
         let mut h = Sha256::new();
         h.update(bytes);
@@ -437,6 +432,7 @@ impl VerdictCache {
     /// No fsync — see the module header.
     pub fn put(&self, key: CacheKey, verdict: CachedVerdict) -> Result<()> {
         let record = encode_record(&key, &verdict, &self.mac_key)?;
+        let _publication = crate::readstate::begin(false)?;
 
         let (appended, should_compact) = {
             let mut st = self.log.lock().unwrap_or_else(|p| p.into_inner());
@@ -644,17 +640,15 @@ impl VerdictCache {
 }
 
 // ---------------------------------------------------------------------------
-// The 4 MiB prefix rule (C1) — one function, so no caller can get it wrong
+// Legacy inline-prefix reader; production path producers use whole snapshots
 // ---------------------------------------------------------------------------
 
 /// Read the first `min(file_size, `[`MAX_HASHED_BYTES`]`)` bytes of `path` and
 /// report whether the file is longer than that.
 ///
-/// This is THE way a producer that holds a path (the at-creation watcher, the
-/// at-rest walker) obtains bytes to hash and to classify. It exists so nobody
-/// can accidentally hash a whole file: a key built from 9 MB of PDF can never
-/// equal the key the read path builds from the 4 MiB the driver shipped, and the
-/// resulting cache would appear healthy while hitting zero times.
+/// Kept for compatibility with inline-payload callers. A truncated return must
+/// remain partial and must not be used to authorize the remainder. Walkers and
+/// watchers use [`read_for_classification`] and wire v4 whole-content keys.
 ///
 /// `truncated` is decided by attempting one byte PAST the cap rather than by
 /// consulting metadata, so a file being appended to while we read still reports
@@ -677,86 +671,41 @@ pub fn read_prefix_for_hashing(path: &Path) -> std::io::Result<(Vec<u8>, bool)> 
     Ok((buf, truncated))
 }
 
-/// One file, prepared for classification: the C1 key, and the bytes to extract from.
-///
-/// These are NOT always the same bytes, and that is the point.
+/// One stable stream snapshot, keyed by the exact bytes read.
 pub struct PreparedRead {
-    /// Always `sha256` of the first ≤ [`MAX_HASHED_BYTES`] — identical to what the
-    /// read path computes from the driver's inline content.
     pub key: CacheKey,
-    /// What the extractor should parse. Equal to the keyed prefix for an ordinary
-    /// file; the WHOLE file (bounded) for a container format bigger than the cap.
     pub content: Vec<u8>,
-    /// The file is longer than the keyed prefix.
+    /// More data exists beyond the bounded read.
     pub truncated: bool,
-    /// `content` reaches past the keyed prefix because the format needed its tail.
+    /// The snapshot exceeds the inline driver payload (4 MiB).
     pub extended: bool,
 }
 
-/// Prepare a file a path-holding producer (the watcher, the walker) is about to
-/// classify.
-///
-/// WHY THIS IS NOT JUST [`read_prefix_for_hashing`]
-/// -----------------------------------------------
-/// A ZIP-family container (`.docx`, `.xlsx`, `.pptx`, `.zip`) stores its central
-/// directory at the END of the file, and a PDF its xref table. Hand a parser the
-/// first 4 MiB of a 9 MB report and it does not return partial text — it fails
-/// outright. Under the naive rule every Office document and every PDF over 4 MiB
-/// was therefore permanently unclassifiable: extraction failed, the key was
-/// remembered as barren, and the file was adjudicated on fingerprints forever
-/// while the discovery sweep still counted it as covered. That is a silent
-/// fail-open on exactly the large documents a defence site cares most about.
-///
-/// The watcher and the walker hold a path and run off any latency budget, so they
-/// can read the whole file. The KEY still comes from the first 4 MiB, so it
-/// matches what the read path derives from the driver's inline bytes — the cache
-/// entry is found by the enforcement path, but its verdict was formed by reading
-/// the entire document. `max_bytes` bounds the escalation (`[ml] max_file_bytes`).
-///
-/// Escalation is deliberately narrow: formats whose parser needs the tail. A
-/// 40 MB log file classifies fine from its first 4 MiB and is not worth the read.
+/// Read whole content within the configured and absolute 100 MiB bounds.
+/// ZIP/PDF tails are included. Partial reads retain partial coverage.
 pub fn read_for_classification(path: &Path, max_bytes: usize) -> std::io::Result<PreparedRead> {
-    let (prefix, truncated) = read_prefix_for_hashing(path)?;
-    let key = VerdictCache::key_for(&prefix);
-
-    if !truncated || !needs_whole_file(path) || max_bytes <= MAX_HASHED_BYTES {
-        return Ok(PreparedRead { key, content: prefix, truncated, extended: false });
-    }
-
-    let mut f = File::open(path)?;
-    let mut buf = Vec::with_capacity(MAX_HASHED_BYTES);
-    let mut chunk = [0u8; 64 * 1024];
-    while buf.len() < max_bytes {
-        let want = (max_bytes - buf.len()).min(chunk.len());
-        let n = f.read(&mut chunk[..want])?;
-        if n == 0 {
-            break;
-        }
-        buf.extend_from_slice(&chunk[..n]);
-    }
-    // Past `max_bytes` the tail is still missing, so the escalation bought nothing
-    // and we keep the cheap prefix rather than carrying tens of MB through the
-    // queue for a parse that will fail anyway.
-    if buf.len() >= max_bytes {
-        return Ok(PreparedRead { key, content: prefix, truncated, extended: false });
-    }
-    debug_assert_eq!(key, VerdictCache::key_for(&buf[..MAX_HASHED_BYTES.min(buf.len())]));
-    Ok(PreparedRead { key, content: buf, truncated, extended: true })
+    let cap = if max_bytes == 0 { crate::detect::extract::MAX_BUFFER_BYTES }
+        else { max_bytes.min(crate::detect::extract::MAX_BUFFER_BYTES) };
+    let (content, complete) = crate::detect::streams::read(path, cap)?;
+    let key = VerdictCache::key_for(&content);
+    let extended = content.len() > MAX_HASHED_BYTES;
+    Ok(PreparedRead { key, content, truncated: !complete, extended })
 }
 
-/// Whether this file's extractor needs bytes from the END of the file.
-///
-/// ZIP-family containers keep the central directory at the end; PDF keeps its
-/// xref there. Everything else this deployment extracts (plain text, CSV, RTF,
-/// HTML) parses fine from a prefix. Derived from the format set in
-/// `detect::extract` — the two must not drift.
-fn needs_whole_file(path: &Path) -> bool {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-        .unwrap_or_default();
-    matches!(ext.as_str(), "docx" | "xlsx" | "pptx" | "zip" | "pdf")
+/// Path producers inspect named streams as well as the carrier. All inputs are
+/// bounded collectively; a partial input is retained as partial, never clean.
+pub fn read_streams_for_classification(path: &Path, max_bytes: usize) -> std::io::Result<Vec<PreparedRead>> {
+    let mut remaining = if max_bytes == 0 { crate::detect::extract::MAX_BUFFER_BYTES }
+        else { max_bytes.min(crate::detect::extract::MAX_BUFFER_BYTES) };
+    let mut reads = Vec::new();
+    for stream in crate::detect::streams::paths(path)? {
+        if remaining == 0 { return Err(std::io::Error::other("stream-size-limit")); }
+        let read = read_for_classification(&stream, remaining)?;
+        remaining = remaining.saturating_sub(read.content.len());
+        if !read.content.is_empty() { reads.push(read); }
+        else if read.truncated { return Err(std::io::Error::other("stream-size-limit")); }
+    }
+    Ok(reads)
 }
 
 // ---------------------------------------------------------------------------

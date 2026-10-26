@@ -29,11 +29,16 @@ const path = require('path');
 const crypto = require('crypto');
 const express = require('express');
 const pool = require('../db/pool');
-const { audit } = require('../lib/audit');
+const { audit, writeChainEntry, AUDIT_CHAIN_LOCK } = require('../lib/audit');
 const { signCertificateRequest, loadCaCertificatePem, canonicalSerial } = require('../lib/ca');
 const { redeemToken } = require('../lib/enrollmentTokens');
 const { latestBundle, latestBundleVersion, INDEX_DIR } = require('../lib/indexBundle');
 const { effectivePolicyForGroup } = require('../lib/groupPolicy');
+const { agentPolicyJson: remotePolicyJson, readPolicyRow: readRemotePolicyRow,
+  RemotePolicyUnavailableError, RemotePolicyUpgradeRequiredError } = require('../lib/remotePolicy');
+const { policyJson: capturePolicyJson, readPolicyRow: readCapturePolicyRow,
+  CapturePolicyUnavailableError, validateReport: validateCaptureReport,
+  policyForAgent: capturePolicyForAgent, containmentEvents: captureContainmentEvents } = require('../lib/capturePolicy');
 
 const CHECKIN_INTERVAL_SECONDS = Number(process.env.CHECKIN_INTERVAL_SECONDS || 300);
 
@@ -92,8 +97,9 @@ app.post('/agent/enroll', async (req, res, next) => {
   }
   const host = str(hostname);
 
-  const client = await pool.connect();
+  let client;
   try {
+    client = await pool.connect();
     await client.query('begin');
 
     // 1) Atomically consume one token use (row-locked within this txn).
@@ -151,10 +157,10 @@ app.post('/agent/enroll', async (req, res, next) => {
       checkinIntervalSeconds: CHECKIN_INTERVAL_SECONDS,
     });
   } catch (err) {
-    await client.query('rollback').catch(() => {});
+    if (client) await client.query('rollback').catch(() => {});
     next(err);
   } finally {
-    client.release();
+    if (client) client.release();
   }
 });
 
@@ -174,8 +180,9 @@ app.use((req, res, next) => {
 // every few minutes would drown the log) — only status transitions and
 // refusals are.
 app.post('/agent/checkin', async (req, res, next) => {
-  const client = await pool.connect();
+  let client;
   try {
+    client = await pool.connect();
     const peer = req.socket.getPeerCertificate();
     const serial = canonicalSerial(peer.serialNumber || '');
 
@@ -221,7 +228,7 @@ app.post('/agent/checkin', async (req, res, next) => {
   } catch (err) {
     next(err);
   } finally {
-    client.release();
+    if (client) client.release();
   }
 });
 
@@ -438,6 +445,65 @@ app.get('/agent/read-deny-policy', async (req, res, next) => {
     return res.status(200).json({ policy });
   } catch (err) {
     next(err);
+  }
+});
+
+// Global remote policy. Uses the existing mTLS and enrolled-agent gates. A
+// missing/malformed policy is a delivery failure, never an implicit off update.
+app.get('/agent/remote-policy', async (req, res, next) => {
+  try {
+    const agent = await requireKnownAgent(req, res, 'agent-remote');
+    if (!agent) return;
+    if (req.query.contract !== undefined && !['1', '2', '3', '4'].includes(req.query.contract)) {
+      return res.status(400).json({ error: 'unsupported remote policy contract' });
+    }
+    const result = remotePolicyJson(await readRemotePolicyRow(pool), req.query.contract);
+    await audit('agent-remote', 'agent.remote_policy_delivered', agent.id, {
+      mode: result.policy.mode, version: result.version, scope: 'global',
+    });
+    return res.set('ETag', `"${result.version}"`).set('Cache-Control', 'no-store').status(200).json(result);
+  } catch (err) {
+    if (err instanceof RemotePolicyUnavailableError) return res.set('Cache-Control', 'no-store').status(503).json({ error: err.message });
+    if (err instanceof RemotePolicyUpgradeRequiredError) return res.set('Cache-Control', 'no-store').status(426).json({ error: err.message, code: 'remote_policy_upgrade_required', requiredContract: err.requiredContract });
+    next(err);
+  }
+});
+
+// Polling and metadata reports share one mTLS/enrollment-gated operation.
+// Routine reports are not audit events; the console save is atomically audited.
+app.post('/agent/capture-policy', async (req, res, next) => {
+  try {
+    const agent = await requireKnownAgent(req, res, 'agent-capture');
+    if (!agent) return;
+    if (req.query.contract !== '1') return res.status(400).json({ error: 'Unsupported capture policy contract' });
+    const report = validateCaptureReport(req.body);
+    if (!report) return res.status(400).json({ error: 'Invalid capture status report' });
+    const result = capturePolicyForAgent(capturePolicyJson(await readCapturePolicyRow(pool)), report.contract);
+    const upsert = client => client.query(`insert into agent_capture_status(agent_id,report) values($1,$2::jsonb)
+      on conflict(agent_id) do update set report=excluded.report, received_at=now()`, [agent.id, JSON.stringify(report)]);
+    // Routine reports are not audit events, but a hold failure or a session
+    // restriction is: the transition and its audit entry commit together, so a
+    // change is never recorded without its row nor a row without the change.
+    const previous = (await pool.query('select report from agent_capture_status where agent_id=$1', [agent.id])).rows[0]?.report;
+    const events = captureContainmentEvents(previous, report);
+    if (!events.length) await upsert(pool);
+    else {
+      const client = await pool.connect();
+      try {
+        await client.query('begin');
+        await client.query('select pg_advisory_xact_lock($1)', [AUDIT_CHAIN_LOCK]);
+        await upsert(client);
+        for (const event of events) await writeChainEntry(client, 'agent-capture', event.action, agent.id, event.detail);
+        await client.query('commit');
+      } catch (failure) {
+        try { await client.query('rollback'); } catch (_) { /* preserve original error */ }
+        throw failure;
+      } finally { client.release(); }
+    }
+    return res.set('ETag', `"${result.version}"`).set('Cache-Control', 'no-store').json(result);
+  } catch (error) {
+    if (error instanceof CapturePolicyUnavailableError) return res.status(503).json({ error: error.message });
+    next(error);
   }
 });
 

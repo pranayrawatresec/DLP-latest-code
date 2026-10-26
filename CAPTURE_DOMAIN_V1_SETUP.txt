@@ -1,0 +1,142 @@
++CAPTURE DOMAIN V1 - CONTROLLED VM ACCEPTANCE
+Release: 2026-10-14-capture-domain-v1
+Target: DESKTOP-1BT5V9D, Windows 10 Pro build 19045
+Corrected package: r4
+Archive SHA-256: 755029851E20D7B4CEB00247AEE5F5F77B721B2E2504C33FD9A94C0C6DDBD3E7
+Agent SHA-256: 3F2F178F1043B0C793C1208CEFEB49A718192C6DB78ED31FD34446E94D38A340
+
+WHAT THIS RELEASE ENFORCES
+
+This is the first bounded production-path test of sensitivity-aware capture
+containment. A fingerprint-sensitive or selected-ML-sensitive existing,
+read-only local file is released only when the agent has all of these:
+
+- the paired driver process gate is closed for one fresh interactive session;
+- the exact session process roster is sealed in the kernel;
+- UMCI is Enforced with the exact pinned App Control policy;
+- one exact, hash-pinned Notepad process is the approved sensitive reader;
+- the kernel has a current short-lived capture proof and reader grant.
+
+The v1 profile refuses browsers, Explorer, screenshot brokers, remote clients,
+general-purpose shells/interpreters, user-writable images, unknown protected
+processes, and multiple Notepad instances. New processes in the protected
+session are denied after readiness, so a screenshot program that was not in the
+sealed baseline cannot start.
+
+This does not claim universal protection against kernel capture, cameras,
+external hardware, hypervisor capture, or a capture implementation already
+inside an approved baseline process. It is deliberately a controlled-session
+acceptance profile, not a general-desktop rollout.
+
+SAFETY
+
+A verified VMware snapshot already exists:
+  DLP-before-capture-domain-v1-20261014-1305
+
+The controlled shell is temporary. A SYSTEM task restores Explorer, removes the
+test profile and App Control policy, and reboots 45 minutes after the temporary
+account logs on. The temporary credential is ACL-protected under:
+  C:\ProgramData\DLPAgent\capture-domain-policy\test-user-credential.txt
+
+Do not skip Audit. Do not promote a policy with Code Integrity event 3076.
+
+ORDER OF OPERATIONS
+
+1. Prefer setting Screen Capture to Off. Wait for:
+
+   & 'C:\Program Files\DLP Agent\dlp-agent.exe' capture-status --json
+
+   Required: mode=off, fresh=true. The inspected VM may also migrate directly
+   from its legacy unready Enforce build only when the installer confirms all
+   of these: reader_count=0, no restricted session, unresolved_reader=false,
+   instrumentation_current=false, and no protection_ready field. This exception
+   does not apply to the new coordinator and does not change the global console
+   policy used by the other endpoints.
+
+2. Copy this complete folder to:
+   C:\Users\Public\capture-domain-update-20261014
+
+3. In 64-bit Administrator Windows PowerShell:
+
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Users\Public\capture-domain-update-20261014\install-paired-build.ps1"
+
+   This verifies hashes/signers, backs up the installed pair, stages locked
+   native replacements for boot, builds Audit and Enforce App Control policies,
+   and intentionally leaves DLPAgent Disabled.
+
+4. Stage Audit and reboot:
+
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Users\Public\capture-domain-update-20261014\deploy-audit-policy.ps1" -Restart
+
+5. After reboot, log in normally and leave the VM idle for several minutes.
+   Promote only if the script reports zero App Control audit denials:
+
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Users\Public\capture-domain-update-20261014\promote-enforced-policy.ps1" -Restart
+
+   If promotion reports audit denials for the target VM's VMware VSS provider
+   or OneDrive codec DLLs, keep UMCI in Audit and run the prerequisite repair:
+
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Users\Public\capture-domain-update-20261014\repair-audit-prerequisites.ps1" -Restart
+
+   After that reboot, wait several minutes and run promotion again. The repair
+   uses exact file hashes; it does not add writable-path allow rules or weaken
+   the controlled-session process roster.
+
+6. After the second reboot, confirm UMCI=2:
+
+   (Get-CimInstance -Namespace 'root\Microsoft\Windows\DeviceGuard' -ClassName Win32_DeviceGuard).UsermodeCodeIntegrityPolicyEnforcementStatus
+
+7. Set Screen Capture to Enforce in the management console and wait until the
+   endpoint receives that policy. Then prepare the temporary account and
+   Notepad-only shell:
+
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Users\Public\capture-domain-update-20261014\prepare-controlled-shell.ps1"
+
+   Save work, sign out, and log into DlpCaptureTest using the protected
+   credential file. The profile task runs in session 0 after 30 seconds.
+
+8. From an administrator/session-0 command channel, verify:
+
+   Get-Content 'C:\ProgramData\DLPAgent\capture-domain-profile-result.txt'
+   & 'C:\Program Files\DLP Agent\dlp-agent.exe' capture-status --json
+
+   Required:
+   - first line READY
+   - mode=enforce
+   - protection_ready=true
+   - instrumentation_current=true
+   - managed_profile is present
+   - managed_members is greater than zero
+   - admission_error is null
+   - reader_count becomes 1 after opening the sensitive file
+
+9. In the existing Notepad process, use File > Open and open one fingerprint
+   sensitive file. Repeat later with one ML-only sensitive file. The document
+   must remain readable on screen.
+
+10. Press Win+Shift+S, Print Screen, and try to start the approved test
+    screenshot tools. Record the exact behavior and inspect any produced image.
+    Acceptance requires that no produced image contains readable sensitive text
+    and that new capture processes are denied. A missing hotkey alone is not
+    sufficient evidence; kernel/process and output evidence must agree.
+
+11. The automatic restore runs after 45 minutes. To restore immediately from a
+    session-0 administrator channel:
+
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\ProgramData\DLPAgent\capture-domain-policy\restore-normal-shell.ps1"
+
+ACCEPTANCE EVIDENCE
+
+Collect:
+- capture-status JSON before opening, after opening, and after each capture test;
+- capture-domain-profile-result.txt;
+- CodeIntegrity Operational events 3076/3077/3089;
+- DLPAgent logs;
+- the actual screenshot output or proof that the requested process was denied;
+- clean-file screenshot control before the controlled session and after restore;
+- fingerprint-sensitive and ML-only-sensitive test results;
+- service/driver hashes and signer thumbprints.
+
+Do not call the release complete if the file cannot open, readable pixels appear
+in output, protection_ready is false, a baseline capturer is admitted, or normal
+shell recovery fails.

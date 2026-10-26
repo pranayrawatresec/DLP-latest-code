@@ -29,9 +29,10 @@ powershell -ExecutionPolicy Bypass -File packaging\install-endpoint.ps1 `
     -Token "dlpenr_..." -Server "https://dlp.corp.local:8443"
 ```
 
-The installer (idempotent) then:
+The installer is for a fresh endpoint and refuses an existing or partial
+installation. Use the reviewed upgrade workflow for an existing endpoint. It then:
 
-1. Installs the minifilter from `dlpflt.inf`, sets it **auto-start** (re-loads
+1. Installs the minifilter from `dlpflt.inf`, retains **system-start** (re-loads
    every boot; the boot-seed re-attaches the watched volume), and loads it.
 2. Copies the agent to `C:\Program Files\DLP Agent` and the pinned CA to the
    state dir.
@@ -39,7 +40,7 @@ The installer (idempotent) then:
 4. **Enrolls** — the agent generates its key **locally** (never leaves the box),
    sends only a CSR, and stores the DPAPI-sealed client cert.
 5. Registers + starts the **`DLPAgent` LocalSystem service** (depends on
-   `FltMgr`). The running SYSTEM agent then writes the driver's read-deny knobs
+   `FltMgr`, `dlpflt`, and `BFE`, with an unrestricted service SID). The running SYSTEM agent then writes the driver's read-deny knobs
    and attaches the fixed volume **from console policy** — nothing set by hand.
 6. Best-effort registers the toast AppUserModelID for notifications.
 
@@ -68,3 +69,15 @@ from the console (assign the machine to a group on the Agents page).
 > P5/P6). On a fresh box, the test-signed driver additionally needs
 > `bcdedit /set testsigning on` + reboot; a production EV/attestation-signed
 > driver does not.
+
+## Experimental capture-side payload
+
+`build-new-endpoint-package.ps1 -IncludeCapture` stages the five pinned x86/x64
+native files with the paired agent and kernel. The installer copies these under
+the agent's `capture` directory and verifies the installed native hashes.
+Capture defaults to `off`; enable it only through the local `[capture]` config
+after VM acceptance. It conservatively protects every file in configured local
+folders and restricts the reader's entire session until that process exits.
+Coverage of arbitrary screenshot software is incomplete. See
+[`CAPTURE_SIDE_IMPLEMENTATION.txt`](../../CAPTURE_SIDE_IMPLEMENTATION.txt) for
+scope, compatibility gaps, build order, and test-PC steps.

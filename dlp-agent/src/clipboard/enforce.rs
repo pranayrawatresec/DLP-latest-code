@@ -56,10 +56,18 @@ pub fn apply(plan: &ClipboardPlannedAction, mode: Mode) -> anyhow::Result<ApplyO
     match mode {
         Mode::DryRun => Ok(ApplyOutcome::Planned(plan.clone())),
         Mode::Live => {
-            execute_live(plan)?;
-            Ok(ApplyOutcome::Executed(plan.clone()))
+            if execute_live(plan, None)? { Ok(ApplyOutcome::Executed(plan.clone())) }
+            else { Ok(ApplyOutcome::NoChange) }
         }
     }
+}
+
+/// Check sequence while holding OpenClipboard: a slow classification must not
+/// erase a newer, legitimate copy between the caller's check and EmptyClipboard.
+pub fn apply_for_sequence(plan: &ClipboardPlannedAction, mode: Mode, expected: u32) -> anyhow::Result<ApplyOutcome> {
+    if mode == Mode::DryRun || matches!(plan, ClipboardPlannedAction::NoChange) { return apply(plan, mode); }
+    if execute_live(plan, Some(expected))? { Ok(ApplyOutcome::Executed(plan.clone())) }
+    else { Ok(ApplyOutcome::NoChange) }
 }
 
 /// Loop guard (spec §1.1): our own `EmptyClipboard`/`SetClipboardData` bumps the
@@ -99,18 +107,22 @@ impl LoopGuard {
 // ---------------------------------------------------------------------------
 
 #[cfg(windows)]
-fn execute_live(plan: &ClipboardPlannedAction) -> anyhow::Result<()> {
+fn execute_live(plan: &ClipboardPlannedAction, expected: Option<u32>) -> anyhow::Result<bool> {
     use anyhow::Context;
     use windows::Win32::Foundation::HWND;
     use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard};
 
     let ClipboardPlannedAction::ClearClipboard { redaction_notice } = plan else {
-        return Ok(());
+        return Ok(false);
     };
 
     // OpenClipboard(None) associates it with the current task; a NULL owner is
     // fine for a clear. A busy clipboard returns an error the caller degrades on.
     unsafe { OpenClipboard(HWND::default()) }.context("OpenClipboard for clear")?;
+    if expected.is_some_and(|seq| seq == 0 || seq != unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() }) {
+        unsafe { let _ = CloseClipboard(); }
+        return Ok(false);
+    }
     let cleared = unsafe { EmptyClipboard() };
     if let Some(notice) = redaction_notice {
         // Best-effort: place a short redaction notice so the paste is not silent.
@@ -119,7 +131,7 @@ fn execute_live(plan: &ClipboardPlannedAction) -> anyhow::Result<()> {
     let _ = unsafe { CloseClipboard() };
     cleared.context("EmptyClipboard")?;
     tracing::warn!("live enforcement: cleared clipboard (blocked sensitive copy)");
-    Ok(())
+    Ok(true)
 }
 
 /// Place a short UTF-16 redaction notice on the (already-open) clipboard so the
@@ -152,7 +164,7 @@ fn set_clipboard_notice(notice: &str) -> anyhow::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn execute_live(_plan: &ClipboardPlannedAction) -> anyhow::Result<()> {
+fn execute_live(_plan: &ClipboardPlannedAction, _expected: Option<u32>) -> anyhow::Result<bool> {
     anyhow::bail!("live clipboard enforcement is only available on Windows")
 }
 

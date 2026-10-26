@@ -62,7 +62,7 @@ impl std::fmt::Display for MlAction {
 /// optional per-label confidence override. `min_confidence: None` = fall back to
 /// the policy-wide [`MlPolicy::min_confidence`]; a site that needs NUC at 0.50 and
 /// FIN at 0.90 sets them individually without moving the global floor.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct MlLabelRule {
     /// Frozen 3-letter taxonomy id (`"FIN"`, `"NUC"`, …) — never the index, so a
     /// future taxonomy reorder cannot silently repoint a policy at another class.
@@ -76,7 +76,7 @@ pub struct MlLabelRule {
 /// EVERY field is `serde(default)` so an older server, an older cached file, or a
 /// partial object still deserialises into the inert default rather than failing
 /// the whole sync (which would leave the endpoint with no policy at all).
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct MlPolicy {
     #[serde(default)]
     pub enabled: bool,
@@ -177,10 +177,18 @@ static ACTIVE: RwLock<Option<MlPolicy>> = RwLock::new(None);
 
 /// Publish the active ML policy for this process (call at startup + on resync).
 pub fn set_active(p: MlPolicy) {
+    if let Err(error) = try_set_active(p) {
+        tracing::warn!(error=%error, "ML policy publication deferred; retaining active policy");
+    }
+}
+pub fn try_set_active(p: MlPolicy) -> anyhow::Result<()> {
+    if active() == p { return Ok(()); }
+    let _publication = crate::readstate::begin(true)?;
     match ACTIVE.write() {
         Ok(mut w) => *w = Some(p),
         Err(e) => *e.into_inner() = Some(p),
     }
+    Ok(())
 }
 
 /// The active ML policy (default = inert when never published).

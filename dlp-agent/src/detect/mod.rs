@@ -21,6 +21,8 @@ pub mod extract;
 pub mod normalize;
 pub mod shingle;
 pub mod verdict;
+pub mod streams;
+pub mod fullcache;
 
 pub use bundle::Bundle;
 pub use decide::{decide, Bands, Decision, Severity};
@@ -29,7 +31,7 @@ pub use extract::{extract_text, ExtractedText, Reason, Unreadable};
 pub use normalize::{normalize, Normalized};
 pub use shingle::{fnv1a64, shingles_of, winnow, Fingerprint, DEFAULT_K, DEFAULT_W};
 pub use verdict::{
-    verdict, verdict_bytes, verdict_text, Extraction, IdmMatch, MlResult, Verdict,
+    verdict, verdict_with_ml, verdict_bytes, verdict_text, Extraction, IdmMatch, MlResult, Verdict,
     ML_REASON_LOAD_FAILED, ML_REASON_MODEL_NOT_LOADED, ML_REASON_NO_TEXT,
     ML_REASON_POLICY_OFF, ML_REASON_READ_PATH_SKIP, ML_STATUS_EMPTY, ML_STATUS_OK,
     ML_STATUS_SKIPPED, ML_STATUS_UNAVAILABLE,

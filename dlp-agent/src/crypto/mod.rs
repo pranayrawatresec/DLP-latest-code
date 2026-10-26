@@ -34,6 +34,7 @@
 
 pub mod envelope;
 pub mod keyring;
+pub mod verified;
 
 pub use envelope::{
     open, peek_header, seal, seal_with_rng, EnvelopeError, EnvelopeHeader, EnvelopeRng,

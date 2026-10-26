@@ -69,7 +69,7 @@ use anyhow::Result;
 /// Wire protocol version — must equal `DLP_MSG_VERSION` in `dlpflt.h`.
 /// v2 = content-over-port: the fixed header is followed by `content_length`
 /// bytes of file content in the same message buffer.
-pub const DLP_MSG_VERSION: u32 = 3;
+pub const DLP_MSG_VERSION: u32 = 4;
 /// Max path chars carried inline — must equal `DLP_MAX_PATH_CHARS` in `dlpflt.h`.
 pub const DLP_MAX_PATH_CHARS: usize = 512;
 /// Max bytes of file content that follow the header — must equal
@@ -79,6 +79,9 @@ pub const DLP_MAX_CONTENT: usize = 4 * 1024 * 1024;
 /// Verdict codes — must equal `DLP_VERDICT_*` in `dlpflt.h`.
 pub const DLP_VERDICT_ALLOW: u32 = 0;
 pub const DLP_VERDICT_BLOCK: u32 = 1;
+pub const DLP_VERDICT_PENDING: u32 = 3;
+pub const DLP_VERDICT_STABLE_UNKNOWN: u32 = 4;
+pub const DLP_VERDICT_RESCAN: u32 = 5;
 /// The agent could not classify this content (e.g. no verified fingerprint bundle
 /// is cached yet — the startup blind window). The driver must fail SAFE and cache
 /// NOTHING: an un-scored file must never be remembered as clean. Must equal
@@ -91,31 +94,192 @@ pub const DLP_VERDICT_NOVERDICT: u32 = 2;
 pub const DLP_EXFILREAD_MONITOR: u32 = 2;
 
 /// Scan reason — must equal `DLP_REASON_*` in `dlpflt.h`. This REPURPOSES the
-/// formerly-unused `ULONG Reserved` at offset 4 of `DLP_SCAN_REQUEST`: no wire
-/// size change (still 1056 bytes), the byte-locked mirror is preserved. The
-/// driver stamps `request->Reserved = Reason` in `DlpQueryVerdict` (comms.c).
+/// formerly-unused `ULONG Reserved` at offset 4. Wire v4 adds 48 bytes of
+/// whole-stream identity and requires the matching agent and driver.
 ///
-/// * `WRITE` (0) — legacy write/quarantine scan. This is the OLD `Reserved`
-///   value, so an old driver (which zeroed `Reserved`) is read as a write scan:
-///   backward compatible in both directions.
+/// * `WRITE` (0) — legacy write/quarantine scan.
 /// * `READ` (1) — read-deny classify scan: an exfil-channel PID is reading a
 ///   file; on BLOCK the driver denies the read/mapping (read-deny-LLD §3).
 pub const DLP_REASON_WRITE: u32 = 0;
 pub const DLP_REASON_READ: u32 = 1;
 /// Built-in Bluetooth transfer read; independent policy, fail closed on unknown.
 pub const DLP_REASON_BLUETOOTH: u32 = 2;
+pub const DLP_REASON_READ_CACHED: u32 = 3;
+pub const DLP_REASON_REMOTE_READ: u32 = 4;
+pub const DLP_REASON_REMOTE_AUDIT: u32 = 5;
+pub const DLP_REASON_REMOTE_READ_CACHED: u32 = 6;
+pub const DLP_REASON_REMOTE_AUDIT_CACHED: u32 = 7;
+
+fn remote_reason(reason: u32) -> bool {
+    matches!(reason, DLP_REASON_REMOTE_READ | DLP_REASON_REMOTE_AUDIT |
+        DLP_REASON_REMOTE_READ_CACHED | DLP_REASON_REMOTE_AUDIT_CACHED)
+}
+
+fn capture_read_reason(reason: u32) -> bool {
+    matches!(reason, dlp_agent::capture::READ_REASON | dlp_agent::capture::CACHED_REASON)
+}
+
+fn cached_read_reason(reason: u32) -> bool {
+    matches!(reason, DLP_REASON_READ_CACHED | DLP_REASON_REMOTE_READ_CACHED | DLP_REASON_REMOTE_AUDIT_CACHED | dlp_agent::capture::CACHED_REASON)
+}
+
+fn classification_reason(reason: u32) -> u32 {
+    if cached_read_reason(reason) || remote_reason(reason) || capture_read_reason(reason) { DLP_REASON_READ } else { reason }
+}
+
+fn cached_scan_needs_content(reason: u32, identity: Option<(crate::ml::CacheKey, u64)>, filename: &str) -> bool {
+    cached_read_reason(reason) && identity.and_then(|(key, _)| detect::fullcache::lookup(key, filename)).is_none()
+}
+
+/// Remote UNKNOWN is a scoped driver decision. It must never publish a global
+/// PENDING lease just because the independent remote policy is restrictive.
+fn unknown_read_reply(reason: u32, deny_unclassified: bool, stable_reads: bool, unsupported: bool) -> Option<u32> {
+    // Capture protects documents on screen. A file whose bytes are in no format
+    // the extractor reads (DLLs, executables, resources: detected by content,
+    // not by name) cannot be a document, so it is out of capture scope rather
+    // than "unknown". Without this, a machine-wide capture policy that blocks
+    // unclassified reads would deny kernel32.dll and nothing could start.
+    // Every other unclassifiable file stays UNKNOWN, so the admin's
+    // unclassified-read setting still decides real documents with no verdict.
+    if capture_read_reason(reason) {
+        if unsupported { Some(DLP_VERDICT_ALLOW) } else { Some(DLP_VERDICT_NOVERDICT) }
+    }
+    else if remote_reason(reason) { Some(DLP_VERDICT_NOVERDICT) }
+    else if classification_reason(reason) != DLP_REASON_READ { None }
+    else if deny_unclassified { Some(DLP_VERDICT_PENDING) }
+    else if stable_reads && unsupported { Some(DLP_VERDICT_STABLE_UNKNOWN) }
+    else { None }
+}
+
+fn scan_reply_verdict(reason: u32, block: Option<bool>, reply_override: Option<u32>, deny_unclassified: bool) -> u32 {
+    reply_override.unwrap_or_else(|| match block {
+        Some(true) => DLP_VERDICT_BLOCK,
+        Some(false) => DLP_VERDICT_ALLOW,
+        None if remote_reason(reason) || capture_read_reason(reason) => DLP_VERDICT_NOVERDICT,
+        None if classification_reason(reason) == DLP_REASON_READ && deny_unclassified => DLP_VERDICT_PENDING,
+        None => DLP_VERDICT_NOVERDICT,
+    })
+}
+
+fn remote_incident_context(incident: &mut UsbIncident, wire_reason: u32, block: Option<bool>) {
+    if !remote_reason(wire_reason) { return; }
+    incident.channel = "remote".into();
+    incident.device.bus_type = "remote".into();
+    incident.device.removable = false;
+    if block == Some(true) {
+        if matches!(wire_reason, DLP_REASON_REMOTE_AUDIT | DLP_REASON_REMOTE_AUDIT_CACHED) {
+            incident.action_taken = ActionTaken::Audited;
+            incident.note = Some("remote-read-would-block".into());
+        } else {
+            incident.action_taken = ActionTaken::Blocked;
+            incident.note = Some("remote-read-denied".into());
+        }
+    }
+    // Relabel only an actual positive restrictive verdict. An allowed incident
+    // must not be presented as a denied read by this channel wrapper.
+}
+
+#[cfg(test)]
+mod remote_request_tests {
+    use super::*;
+    #[test]
+    fn remote_scan_variants_use_read_fusion_and_validate_metadata_identity() {
+        for reason in 0..=DLP_REASON_REMOTE_AUDIT_CACHED {
+            let mut r: DlpScanRequest = unsafe { std::mem::zeroed() };
+            r.version = DLP_MSG_VERSION; r.reason = reason;
+            r.file_size = 10; r.hash_complete = 1;
+            if cached_read_reason(reason) { r.truncated = 1; }
+            else { r.content_length = 10; }
+            assert!(valid_scan_request(&r), "reason {reason}");
+            if remote_reason(reason) { assert_eq!(classification_reason(reason), DLP_REASON_READ); }
+            if cached_read_reason(reason) { r.hash_complete = 0; assert!(!valid_scan_request(&r)); }
+        }
+        assert_eq!(classification_reason(DLP_REASON_WRITE), DLP_REASON_WRITE);
+        assert_eq!(classification_reason(DLP_REASON_BLUETOOTH), DLP_REASON_BLUETOOTH);
+    }
+
+    #[test]
+    fn malformed_remote_requests_never_authorize_clean_or_metadata_rescan() {
+        let corruptions: &[fn(&mut DlpScanRequest)] = &[
+            |r| r.version = DLP_MSG_VERSION - 1,
+            |r| r.reason = dlp_agent::capture::CACHED_REASON + 1,
+            |r| r.path_length = 1,
+            |r| r.path_length = (DLP_MAX_PATH_CHARS * 2 + 2) as u16,
+            |r| r.pad = 1,
+            |r| r.hash_pad = 1,
+            |r| r.hash_complete = 2,
+            |r| r.truncated = 2,
+            |r| r.content_length = DLP_MAX_CONTENT as u32 + 1,
+            |r| r.file_size = 0,
+        ];
+        for reason in [DLP_REASON_REMOTE_READ, DLP_REASON_REMOTE_AUDIT,
+            DLP_REASON_REMOTE_READ_CACHED, DLP_REASON_REMOTE_AUDIT_CACHED] {
+            let mut valid: DlpScanRequest = unsafe { std::mem::zeroed() };
+            valid.version = DLP_MSG_VERSION; valid.reason = reason;
+            valid.file_size = 10; valid.hash_complete = 1;
+            if cached_read_reason(reason) { valid.truncated = 1; }
+            else { valid.content_length = 10; }
+            assert!(valid_scan_request(&valid));
+            for corrupt in corruptions {
+                let mut invalid = valid;
+                corrupt(&mut invalid);
+                assert!(!valid_scan_request(&invalid));
+                // Invalid requests take no classify/rescan branch or override.
+                assert_eq!(scan_reply_verdict(invalid.reason, None, None, true), DLP_VERDICT_NOVERDICT);
+            }
+            if cached_read_reason(reason) {
+                for corrupt in [|r: &mut DlpScanRequest| r.hash_complete = 0,
+                    |r: &mut DlpScanRequest| r.content_length = 1] {
+                    let mut invalid = valid;
+                    corrupt(&mut invalid);
+                    assert!(!valid_scan_request(&invalid));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn remote_unknown_reply_does_not_change_local_pending_or_native_lease_policy() {
+        for reason in [DLP_REASON_REMOTE_READ, DLP_REASON_REMOTE_AUDIT,
+            DLP_REASON_REMOTE_READ_CACHED, DLP_REASON_REMOTE_AUDIT_CACHED] {
+            for deny in [false, true] {
+                for stable in [false, true] {
+                    for unsupported in [false, true] {
+                        let reply = unknown_read_reply(reason, deny, stable, unsupported);
+                        assert_eq!(reply, Some(DLP_VERDICT_NOVERDICT));
+                        assert_eq!(scan_reply_verdict(reason, None, reply, deny), DLP_VERDICT_NOVERDICT);
+                    }
+                }
+                assert_eq!(scan_reply_verdict(reason, None, None, deny), DLP_VERDICT_NOVERDICT);
+                assert_eq!(scan_reply_verdict(reason, Some(true), None, deny), DLP_VERDICT_BLOCK);
+                assert_eq!(scan_reply_verdict(reason, Some(false), None, deny), DLP_VERDICT_ALLOW);
+                assert_eq!(scan_reply_verdict(reason, None, Some(DLP_VERDICT_RESCAN), deny), DLP_VERDICT_RESCAN);
+            }
+        }
+        for reason in [DLP_REASON_READ, DLP_REASON_READ_CACHED] {
+            assert_eq!(unknown_read_reply(reason, true, true, true), Some(DLP_VERDICT_PENDING));
+            assert_eq!(unknown_read_reply(reason, false, true, true), Some(DLP_VERDICT_STABLE_UNKNOWN));
+            assert_eq!(unknown_read_reply(reason, false, false, true), None);
+            assert_eq!(scan_reply_verdict(reason, None, None, true), DLP_VERDICT_PENDING);
+        }
+        for reason in [DLP_REASON_WRITE, DLP_REASON_BLUETOOTH] {
+            assert_eq!(classification_reason(reason), reason);
+            assert_eq!(unknown_read_reply(reason, true, true, true), None);
+            assert_eq!(scan_reply_verdict(reason, None, None, true), DLP_VERDICT_NOVERDICT);
+        }
+    }
+}
 
 /// `#[repr(C)]` mirror of `DLP_SCAN_REQUEST` (dlpflt.h, `#pragma pack(8)`).
 /// Field order + natural x64 alignment reproduce the C layout exactly
-/// (Path at offset 24, total size 1056). The fixed header is followed in the
+/// (Path at offset 24, total size 1104). The fixed header is followed in the
 /// message buffer by `content_length` bytes of file content.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct DlpScanRequest {
     pub version: u32,
     /// Scan reason (`DLP_REASON_*`). Byte-identical to the former `Reserved`
-    /// field (same offset 4, same size) — renamed only, so the `size_of == 1056`
-    /// / `align == 8` asserts below are untouched (LLD §6, §9.1).
+    /// field (same offset 4, same size).
     pub reason: u32,
     pub file_id: u64,
     pub process_id: u32,
@@ -124,6 +288,184 @@ pub struct DlpScanRequest {
     pub path: [u16; DLP_MAX_PATH_CHARS], // NT device path (logging/incident only)
     pub content_length: u32, // bytes of content that FOLLOW this header (<= DLP_MAX_CONTENT)
     pub truncated: u32,      // 1 if the file was larger than the cap
+    pub content_hash: [u8; 32],
+    pub file_size: u64,
+    pub hash_complete: u32,
+    pub hash_pad: u32,
+}
+
+fn valid_scan_request(request: &DlpScanRequest) -> bool {
+    request.version == DLP_MSG_VERSION
+        && request.reason <= dlp_agent::capture::CACHED_REASON
+        && request.path_length as usize <= DLP_MAX_PATH_CHARS * 2
+        && request.path_length % 2 == 0 && request.pad == 0 && request.hash_pad == 0
+        && request.content_length as usize <= DLP_MAX_CONTENT
+        && request.truncated <= 1 && request.hash_complete <= 1
+        && (!capture_read_reason(request.reason) || (request.path_length > 0 && request.process_id > 0))
+        && (request.reason != dlp_agent::capture::OBSERVE_REASON ||
+            (request.content_length == 0 && request.truncated == 0 && request.file_size == 0
+                && request.hash_complete == 0 && request.content_hash == [0;32]
+                && request.path_length > 0 && request.process_id > 0))
+        && (!cached_read_reason(request.reason) ||
+            (request.hash_complete == 1 && request.content_length == 0 && request.truncated == 1))
+        && if request.truncated == 0 { request.file_size == request.content_length as u64 }
+            else { request.file_size > request.content_length as u64 }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScanFrameError { ShortHeader, InvalidHeader, PayloadLength }
+
+/// Bound every later access by bytes actually completed, not buffer capacity.
+fn received_scan_payload(buffer: &[u8], received: usize, filter_header_bytes: usize) -> Option<&[u8]> {
+    if received < filter_header_bytes { return None; }
+    buffer.get(filter_header_bytes..received)
+}
+
+fn decode_scan_payload(payload: &[u8]) -> std::result::Result<DlpScanRequest, ScanFrameError> {
+    let header_bytes = std::mem::size_of::<DlpScanRequest>();
+    if payload.len() < header_bytes { return Err(ScanFrameError::ShortHeader); }
+    // Every field is integer/array POD; alignment is not assumed by this parser.
+    let request = unsafe { std::ptr::read_unaligned(payload.as_ptr().cast::<DlpScanRequest>()) };
+    if !valid_scan_request(&request) { return Err(ScanFrameError::InvalidHeader); }
+    if payload.len() != header_bytes + request.content_length as usize { return Err(ScanFrameError::PayloadLength); }
+    Ok(request)
+}
+
+fn available_file_id(payload: &[u8]) -> u64 {
+    payload.get(8..16).map(|bytes| u64::from_le_bytes(bytes.try_into().expect("fixed range"))).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+    const FILTER_HEADER_BYTES: usize = 16;
+
+    #[test]
+    fn capture_observations_require_bounded_metadata_without_content() {
+        let mut request:DlpScanRequest=unsafe{std::mem::zeroed()};
+        request.version=DLP_MSG_VERSION;request.reason=dlp_agent::capture::OBSERVE_REASON;
+        request.process_id=42;request.path_length=2;request.path[0]=b'C' as u16;
+        assert!(valid_scan_request(&request));
+        for mutate in [
+            |r:&mut DlpScanRequest|r.process_id=0,
+            |r:&mut DlpScanRequest|r.path_length=0,
+            |r:&mut DlpScanRequest|{r.content_length=1;r.file_size=1;},
+            |r:&mut DlpScanRequest|r.hash_complete=1,
+            |r:&mut DlpScanRequest|r.content_hash[0]=1,
+        ]{let mut invalid=request;mutate(&mut invalid);assert!(!valid_scan_request(&invalid));}
+    }
+
+    #[test]
+    fn capture_classification_requests_require_exact_metadata_and_keep_unknown_scoped() {
+        for reason in [dlp_agent::capture::READ_REASON, dlp_agent::capture::CACHED_REASON] {
+            let mut request: DlpScanRequest = unsafe { std::mem::zeroed() };
+            request.version = DLP_MSG_VERSION; request.reason = reason;
+            request.path_length = 2; request.path[0] = b'C' as u16; request.process_id = 42;
+            request.hash_complete = 1; request.file_size = 10;
+            if cached_read_reason(reason) { request.truncated = 1; }
+            else { request.content_length = 10; }
+            assert!(valid_scan_request(&request));
+            assert_eq!(classification_reason(reason), DLP_REASON_READ);
+            assert!(!remote_reason(reason));
+            for mutate in [
+                |r: &mut DlpScanRequest| r.process_id = 0,
+                |r: &mut DlpScanRequest| r.path_length = 0,
+                |r: &mut DlpScanRequest| r.hash_complete = 2,
+                |r: &mut DlpScanRequest| r.file_size = 0,
+            ] {
+                let mut invalid = request; mutate(&mut invalid);
+                assert!(!valid_scan_request(&invalid));
+            }
+            if cached_read_reason(reason) {
+                let mut invalid = request; invalid.hash_complete = 0;
+                assert!(!valid_scan_request(&invalid));
+                invalid = request; invalid.content_length = 1;
+                assert!(!valid_scan_request(&invalid));
+            }
+            for deny in [false, true] {
+                // A file no extractor reads cannot be a document: out of scope,
+                // whatever the unclassified-read setting. Anything else with no
+                // verdict stays UNKNOWN so that setting still decides it.
+                assert_eq!(unknown_read_reply(reason, deny, true, true), Some(DLP_VERDICT_ALLOW));
+                assert_eq!(unknown_read_reply(reason, deny, true, false), Some(DLP_VERDICT_NOVERDICT));
+                assert_eq!(scan_reply_verdict(reason, None, None, deny), DLP_VERDICT_NOVERDICT);
+                assert_eq!(scan_reply_verdict(reason, Some(true), None, deny), DLP_VERDICT_BLOCK);
+                assert_eq!(scan_reply_verdict(reason, Some(false), None, deny), DLP_VERDICT_ALLOW);
+            }
+        }
+        assert_eq!(unknown_read_reply(DLP_REASON_READ, true, true, true), Some(DLP_VERDICT_PENDING));
+        assert_eq!(unknown_read_reply(DLP_REASON_READ, false, true, true), Some(DLP_VERDICT_STABLE_UNKNOWN));
+    }
+
+    fn frame(reason: u32, content: &[u8]) -> Vec<u8> {
+        let mut request: DlpScanRequest = unsafe { std::mem::zeroed() };
+        request.version = DLP_MSG_VERSION; request.reason = reason;
+        request.file_id = 0x0123456789abcdef;
+        request.file_size = content.len() as u64;
+        request.content_length = content.len() as u32;
+        request.hash_complete = 1;
+        if cached_read_reason(reason) {
+            assert!(content.is_empty());
+            request.truncated = 1; request.file_size = 100;
+        }
+        let header = unsafe { std::slice::from_raw_parts((&request as *const DlpScanRequest).cast::<u8>(), std::mem::size_of_val(&request)) };
+        let mut bytes = vec![0u8; FILTER_HEADER_BYTES];
+        bytes.extend_from_slice(header);
+        bytes.extend_from_slice(content);
+        bytes
+    }
+
+    #[test]
+    fn only_completed_bytes_are_parsed_even_when_old_buffer_holds_a_valid_request() {
+        let bytes = frame(DLP_REASON_REMOTE_READ, b"current content");
+        for received in 0..bytes.len() {
+            match received_scan_payload(&bytes, received, FILTER_HEADER_BYTES) {
+                None => assert!(received < FILTER_HEADER_BYTES),
+                Some(payload) => assert!(decode_scan_payload(payload).is_err(), "accepted short completion {received}"),
+            }
+        }
+        assert!(received_scan_payload(&bytes, bytes.len() + 1, FILTER_HEADER_BYTES).is_none());
+        let payload = received_scan_payload(&bytes, bytes.len(), FILTER_HEADER_BYTES).unwrap();
+        let decoded = decode_scan_payload(payload).unwrap();
+        assert_eq!(decoded.content_length as usize, b"current content".len());
+        assert_eq!(decoded.file_id, 0x0123456789abcdef);
+    }
+
+    #[test]
+    fn malformed_length_and_extra_payload_never_create_clean_or_stale_content() {
+        for reason in [DLP_REASON_WRITE, DLP_REASON_READ, DLP_REASON_BLUETOOTH,
+            DLP_REASON_REMOTE_READ, DLP_REASON_REMOTE_AUDIT] {
+            let bytes = frame(reason, b"data");
+            let payload = &bytes[FILTER_HEADER_BYTES..];
+            assert!(decode_scan_payload(payload).is_ok());
+            assert_eq!(decode_scan_payload(&payload[..payload.len()-1]).err(), Some(ScanFrameError::PayloadLength));
+            let mut extra = payload.to_vec(); extra.push(0);
+            assert_eq!(decode_scan_payload(&extra).err(), Some(ScanFrameError::PayloadLength));
+            let mut invalid = payload.to_vec(); invalid[0..4].copy_from_slice(&0u32.to_le_bytes());
+            assert_eq!(decode_scan_payload(&invalid).err(), Some(ScanFrameError::InvalidHeader));
+            assert_eq!(scan_reply_verdict(reason, None, Some(DLP_VERDICT_NOVERDICT), true), DLP_VERDICT_NOVERDICT);
+        }
+    }
+
+    #[test]
+    fn metadata_and_empty_frames_need_exact_headers_and_preserve_file_id_only_when_available() {
+        for reason in [DLP_REASON_READ_CACHED, DLP_REASON_REMOTE_READ_CACHED, DLP_REASON_REMOTE_AUDIT_CACHED] {
+            let bytes = frame(reason, b"");
+            let payload = &bytes[FILTER_HEADER_BYTES..];
+            assert!(decode_scan_payload(payload).is_ok());
+            assert_eq!(decode_scan_payload(&payload[..payload.len()-1]).err(), Some(ScanFrameError::ShortHeader));
+            let mut extra = payload.to_vec(); extra.push(0);
+            assert_eq!(decode_scan_payload(&extra).err(), Some(ScanFrameError::PayloadLength));
+            for length in 0..16 { assert_eq!(available_file_id(&payload[..length]), 0); }
+            assert_eq!(available_file_id(&payload[..16]), 0x0123456789abcdef);
+            // The decoder accepts an unaligned byte slice without reading past it.
+            let mut unaligned = vec![0u8]; unaligned.extend_from_slice(payload);
+            assert!(decode_scan_payload(&unaligned[1..]).is_ok());
+        }
+        let empty = frame(DLP_REASON_READ, b"");
+        assert!(decode_scan_payload(&empty[FILTER_HEADER_BYTES..]).is_ok());
+        assert_eq!(std::mem::offset_of!(DlpScanRequest, file_id), 8);
+    }
 }
 
 /// `#[repr(C)]` mirror of `DLP_SCAN_REPLY` (dlpflt.h). Unchanged in v2.
@@ -137,10 +479,10 @@ pub struct DlpScanReply {
 // Lock the wire layout to the C header (dlpflt.h, #pragma pack(8)). If either
 // side drifts, this fails to compile rather than silently misparsing messages.
 //   DLP_SCAN_REQUEST: 4+4+8+4+2+2 (=24) + 512*2 (=1024, ends at 1048)
-//                     + 4 (ContentLength) + 4 (Truncated), aligned to 8 = 1056
+//                     + 4 (ContentLength) + 4 (Truncated) + 48 (identity) = 1104
 //   DLP_SCAN_REPLY:   8+4, aligned to 8                                = 16
 const _: () = {
-    assert!(core::mem::size_of::<DlpScanRequest>() == 1056);
+    assert!(core::mem::size_of::<DlpScanRequest>() == 1104);
     assert!(core::mem::align_of::<DlpScanRequest>() == 8);
     assert!(core::mem::size_of::<DlpScanReply>() == 16);
     assert!(core::mem::align_of::<DlpScanReply>() == 8);
@@ -359,26 +701,14 @@ fn incident_for(
     None
 }
 
-/// PURE first gate of `decide()` (sealer-coexistence defect 1): `.dlpenc`
-/// envelope passthrough. Content beginning with the envelope magic (`DLPE`,
-/// reused from `crypto::envelope::MAGIC` — never duplicated as a literal) is
-/// ALLOWED with no incident: an envelope is already the strongest protected
-/// state a file can be in, so scanning its ciphertext is pure noise —
-/// extraction reads it as `Unreadable`, and under `[kguard] fail_block = true`
-/// the kernel would quarantine the very envelope the `usb-monitor` sealer (a
-/// DIFFERENT PID than this guard, so NOT skip-self in the driver) just wrote.
-///
-/// Reason-INdependent by design, hence the deliberately unused `_reason`: a
-/// write of an envelope must not be quarantined (it is the sealer's own
-/// output) and a read of one must not be denied. Applies on every
-/// volume. Returns the guard decision when the content is an envelope; `None`
-/// otherwise (caller proceeds to scoring).
-fn envelope_passthrough(content: &[u8], _reason: u32) -> Option<(bool, Option<UsbIncident>)> {
-    if content.starts_with(&DLPENC_MAGIC) {
-        Some((false, None))
-    } else {
-        None
-    }
+/// A complete authenticated envelope may pass a WRITE after the caller has
+/// checked the actual destination and key authorization. A header alone does
+/// not authorize anything. Reads never receive this export exception.
+fn envelope_passthrough(content: &[u8], reason: u32) -> Option<(bool, Option<UsbIncident>)> {
+    if reason == DLP_REASON_READ || !content.starts_with(&DLPENC_MAGIC) { return None; }
+    if crate::crypto::verified::key_id(content).is_some() { Some((false, None)) }
+    else { crate::crypto::verified::request(content); None }
+
 }
 
 /// PURE write-path whitelist gate (sealer-coexistence defect 2), factored out
@@ -611,15 +941,25 @@ where
     // the port closes so the pusher never touches a closed handle. (This local
     // `pusher_stop` is distinct from the caller's `stop` shutdown signal.)
     let pusher_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // A disconnected push handle is also a scanner-health signal. FltMgr can
+    // leave an overlapped receive idle on the old handle after driver reload;
+    // waiting only for its event would never reconnect the scanner.
+    let connection_lost = Arc::new(AtomicBool::new(false));
     let pusher = if initial.kguard.exfil_read_block {
         let pusher_stop = pusher_stop.clone();
+        let connection_lost = connection_lost.clone();
         // The pusher reads the SHARED config each cycle so a live re-sync
         // (run-endpoint) picks up posture / allowlist changes without a restart.
         let pusher_cfg = shared_cfg.clone();
         // The pusher opens its OWN push-only connection (below) — it never touches
         // this scanner handle, so FilterSendMessage cannot collide with the
         // scanner's FilterGetMessage.
-        Some(std::thread::spawn(move || exfil_push_loop(&pusher_stop, &pusher_cfg)))
+        Some(std::thread::spawn(move || {
+            exfil_push_loop(&pusher_stop, &pusher_cfg);
+            if !pusher_stop.load(std::sync::atomic::Ordering::Acquire) {
+                connection_lost.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }))
     } else {
         None
     };
@@ -639,8 +979,9 @@ where
     // the driver applies its "no agent connected" FailMode, exactly as it does
     // during a service restart. The PID-push connection is separate and untouched.
     let result = loop {
-        match message_loop(port, shared_cfg, &live, health, stop, &mut report) {
+        match message_loop(port, shared_cfg, &live, health, stop, &connection_lost, &mut report) {
             Ok(LoopEnd::ContentChanged) => {
+                dlp_agent::capture::observer_ready(false);
                 unsafe {
                     let _ = CloseHandle(port);
                 }
@@ -649,19 +990,21 @@ where
                         port = p;
                         tracing::info!(
                             index_version = ?live.version(),
-                            "detection content changed (new index or ML policy) — reconnected so the driver drops verdicts cached under the old content"
+                            "detection content or endpoint policy changed — reconnected the scanner and negotiated current controls"
                         );
                     }
                     Err(e) => break Err(e),
                 }
             }
             Ok(LoopEnd::Stopped) | Ok(LoopEnd::PortClosed) => {
+                dlp_agent::capture::observer_ready(false);
                 unsafe {
                     let _ = CloseHandle(port);
                 }
                 break Ok(());
             }
             Err(e) => {
+                dlp_agent::capture::observer_ready(false);
                 unsafe {
                     let _ = CloseHandle(port);
                 }
@@ -724,6 +1067,7 @@ fn exfil_push_loop(stop: &std::sync::atomic::AtomicBool, shared_cfg: &Arc<RwLock
     // config on any handle) whenever it changes, so a live re-sync applies within one
     // ~2s cycle. `None` forces one send on the first cycle (idempotent with startup).
     let mut last_scope: Option<(bool, Vec<String>)> = None;
+    let mut last_readers = None;
     while !stop.load(Ordering::Relaxed) {
         // Re-snapshot each cycle so a live re-sync picks up posture / allowlist
         // changes. `blocklist` (default) is the UNCHANGED signature/behaviour set;
@@ -749,52 +1093,50 @@ fn exfil_push_loop(stop: &std::sync::atomic::AtomicBool, shared_cfg: &Arc<RwLock
             last_scope = Some(scope);
         }
 
-        let pids = match snap.kguard.exfil_posture {
-            ExfilPosture::Blocklist => Some(crate::exfil::compute_exfil_pids(self_pid)),
-            ExfilPosture::Allowlist => {
-                let (allow, deny) = crate::trustedreaders::resolve_split(&snap.trusted_readers);
-                crate::exfil::compute_untrusted_pids(self_pid, &allow, &deny, snap.kguard.readers_central)
+        let allowlist = matches!(snap.kguard.exfil_posture, ExfilPosture::Allowlist);
+        let (allow, deny) = crate::trustedreaders::resolve_split(&snap.trusted_readers);
+        let identity_policy = (allowlist, allow.clone(), deny.clone(), snap.kguard.readers_central);
+        // Revoke grants immediately on any reader-policy change, before the
+        // expensive signature scan. All new incarnations remain Pending too.
+        if allowlist && last_readers.as_ref() != Some(&identity_policy) {
+            let pending = crate::exfil::DlpReaderUpdate::new(true, &[]);
+            if let Err(e) = unsafe { FilterSendMessage(port, &pending as *const _ as *const core::ffi::c_void,
+                core::mem::size_of_val(&pending) as u32, None, 0, &mut 0u32) } {
+                tracing::error!(error = %e, "driver lacks reader-grant protocol; install paired driver and agent");
+                break;
             }
-        };
-        let posture = match snap.kguard.exfil_posture {
-            ExfilPosture::Blocklist => "blocklist",
-            ExfilPosture::Allowlist => "allowlist",
-        };
-        // `None` = the set could not be computed reliably (e.g. process enumeration
-        // failed). The push is a FULL REPLACE, so pushing now would drop the
-        // driver's protection to whatever partial/empty set we have. Skip the push
-        // and retain the driver's previous set — fail secure, never fail open.
-        let pids = match pids {
-            Some(p) => p,
-            None => {
-                tracing::warn!(
-                    "untrusted-set computation failed this cycle — retaining the driver's \
-                     previous set (not pushing)"
-                );
-                for _ in 0..20 {
-                    if stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        last_readers = Some(identity_policy);
+        let pids;
+        let rc = if allowlist {
+            match crate::exfil::compute_reader_snapshot(self_pid, &allow, &deny, snap.kguard.readers_central) {
+                Some(snapshot) => {
+                    pids = snapshot.restricted;
+                    let mut grants = crate::supervise::service_readers();
+                    grants.extend(snapshot.grants);
+                    let msg = crate::exfil::DlpReaderUpdate::new(true, &grants);
+                    unsafe { FilterSendMessage(port, &msg as *const _ as *const core::ffi::c_void,
+                        core::mem::size_of_val(&msg) as u32, None, 0, &mut 0u32) }
                 }
-                continue;
+                None => {
+                    // Enumeration failure must not retain grants forever.
+                    let msg = crate::exfil::DlpReaderUpdate::new(true, &[]);
+                    let _ = unsafe { FilterSendMessage(port, &msg as *const _ as *const core::ffi::c_void,
+                        core::mem::size_of_val(&msg) as u32, None, 0, &mut 0u32) };
+                    tracing::warn!("reader enumeration failed; pending protected reads until recovery");
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    continue;
+                }
             }
+        } else {
+            pids = crate::exfil::compute_exfil_pids(self_pid);
+            let msg = crate::exfil::DlpExfilUpdate::new(&pids);
+            unsafe { FilterSendMessage(port, &msg as *const _ as *const core::ffi::c_void,
+                core::mem::size_of_val(&msg) as u32, None, 0, &mut 0u32) }
         };
-
-        // Base read-deny: push the exfil-channel PID set (untrusted readers).
-        let msg = crate::exfil::DlpExfilUpdate::new(&pids);
-        let rc = unsafe {
-            FilterSendMessage(
-                port,
-                &msg as *const crate::exfil::DlpExfilUpdate as *const core::ffi::c_void,
-                core::mem::size_of::<crate::exfil::DlpExfilUpdate>() as u32,
-                None,
-                0,
-                &mut 0u32,
-            )
-        };
+        let posture = if allowlist { "allowlist" } else { "blocklist" };
         if let Err(e) = rc {
-            tracing::warn!(error = %e, "exfil-set push failed (port closing?) — ending pusher");
+            tracing::warn!(error = %e, "reader-set push failed; ending pusher for reconnect");
             break;
         }
 
@@ -917,6 +1259,20 @@ pub fn deny_drain_loop(
                 "deny-drain: audit ring overflowed — some repeat-deny events were lost"
             );
         }
+        if count > 0 {
+            // The incident carries only the file id, so name the denied processes
+            // here: the pid is the one fact that says WHICH reader was refused.
+            let images = dlp_agent::exfil::process_images();
+            let mut seen = std::collections::BTreeSet::new();
+            for ev in &reply.events[..count] {
+                if seen.insert((ev.pid, ev.file_id)) {
+                    let image = images.iter().find(|(pid, _)| *pid == ev.pid)
+                        .map_or("(exited)", |(_, image)| if image.is_empty() { "(unreadable)" } else { image.as_str() });
+                    tracing::info!(pid = ev.pid, file_id = format_args!("0x{:x}", ev.file_id),
+                        reason = ev.reason, image, "deny-drain: read refused");
+                }
+            }
+        }
         for i in 0..count {
             let ev = reply.events[i];
             report(ev.pid, ev.file_id, ev.reason);
@@ -954,8 +1310,78 @@ fn send_config(port: windows::Win32::Foundation::HANDLE, kg: &KguardConfig) {
             watch_count = cfg.watch_count,
             "sent DLP_CONFIG watch-set to driver"
         ),
-        Err(e) => tracing::warn!(error = %e, "FilterSendMessage(DLP_CONFIG) failed — driver keeps removable-only scope"),
+        Err(e) => {
+            tracing::warn!(error = %e, "FilterSendMessage(DLP_CONFIG) failed — driver keeps removable-only scope");
+            return;
+        }
     }
+    // The watch-set alone does not put the filter on the system disk. The
+    // driver's InstanceSetup refuses fixed volumes while no config has arrived
+    // (dlpflt.c: !DlpConfigScanFixed()), and every fixed volume is already
+    // mounted by the time we connect, so InstanceSetup will not run again for
+    // them. Without this attach, read-deny silently covers removable media
+    // only — it previously worked on C: only because the capture channel
+    // attached the same volumes, so it broke the moment capture went off.
+    if kg.scan_fixed && cfg.watch_count > 0 {
+        let volumes = fixed_volume_names();
+        if volumes.is_empty() {
+            tracing::error!("read-deny found no fixed local volume to attach; fixed-disk reads are not gated");
+        } else if let Err(error) = crate::remote::platform::attach_volumes(&volumes) {
+            tracing::error!(error = %error, volumes = ?volumes,
+                "read-deny fixed volumes are not verified attached; reads on them are not gated");
+        } else {
+            tracing::info!(volumes = ?volumes, "read-deny fixed volumes attached");
+        }
+    }
+}
+
+/// Every fixed local volume, as the two-character names `attach_volumes` takes.
+/// DRIVE_FIXED only: read-deny and capture both cover documents at rest on this
+/// machine, and removable/network volumes are the other channels' scope.
+#[cfg(windows)]
+fn fixed_volume_names() -> Vec<String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+    const DRIVE_FIXED: u32 = 3;
+    let mask = unsafe { GetLogicalDrives() };
+    (0..26u32)
+        .filter(|n| mask & (1 << n) != 0)
+        .filter_map(|n| {
+            let letter = (b'A' + n as u8) as char;
+            let root: Vec<u16> = format!("{letter}:\\").encode_utf16().chain(Some(0)).collect();
+            (unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } == DRIVE_FIXED)
+                .then(|| format!("{}:", letter.to_ascii_lowercase()))
+        })
+        .collect()
+}
+
+/// Negotiate the metadata observer and verify every configured local volume.
+#[cfg(windows)]
+fn send_capture_config(port: windows::Win32::Foundation::HANDLE) -> u64 {
+    use windows::Win32::Storage::InstallableFileSystems::FilterSendMessage;
+    dlp_agent::capture::observer_ready(false);
+    let (policy, _, revision)=dlp_agent::capture::runtime_snapshot();
+    let config=match dlp_agent::capture::driver_config_for(&policy){Ok(config)=>config,Err(error)=>{tracing::error!(error=%error,"capture data scope is invalid");return revision;}};
+    let mut ack=dlp_agent::capture::DriverAck::default();let mut returned=0;
+    let result=unsafe{FilterSendMessage(port,(&*config as *const dlp_agent::capture::DriverConfig).cast(),std::mem::size_of::<dlp_agent::capture::DriverConfig>() as u32,Some((&mut ack as *mut dlp_agent::capture::DriverAck).cast()),std::mem::size_of::<dlp_agent::capture::DriverAck>() as u32,&mut returned)};
+    if result.is_err() || returned!=std::mem::size_of::<dlp_agent::capture::DriverAck>() as u32 || !dlp_agent::capture::acknowledge(&ack,&config) {
+        if config.mode!=0{tracing::error!("capture observer protocol not acknowledged; matching new kernel is required");}return revision;
+    }
+    if config.mode!=0 {
+        // Sensitivity scope covers every file, so every fixed local volume must
+        // be attached — deriving the set from protected_paths would attach
+        // nothing and leave the channel silently unprotected.
+        let mut volumes:Vec<String> = if policy.scope == dlp_agent::capture::Scope::Sensitivity {
+            fixed_volume_names()
+        } else {
+            policy.protected_paths.iter().map(|p|p.to_string_lossy()[..2].to_owned()).collect()
+        };
+        volumes.sort_unstable();volumes.dedup();
+        if volumes.is_empty(){tracing::error!("capture found no local volume to attach; the channel is not protected");return revision;}
+        if let Err(error)=crate::remote::platform::attach_volumes(&volumes){tracing::error!(error=%error,"capture data volumes are not verified attached");return revision;}
+    }
+    dlp_agent::capture::observer_acknowledged(revision,config.mode!=0);
+    revision
 }
 
 /// The blocking receive/score/reply loop. Split out so the connect/close
@@ -1033,6 +1459,7 @@ fn message_loop<R>(
     live: &crate::livebundle::LiveBundle,
     health: Option<&Arc<SealerHealth>>,
     stop: Option<&Arc<AtomicBool>>,
+    connection_lost: &AtomicBool,
     report: &mut R,
 ) -> Result<LoopEnd>
 where
@@ -1059,6 +1486,9 @@ where
     // subsequent live policy change then safely cancels/drains and reconnects.
     let connected_bluetooth = snapshot_config(shared_cfg).kguard.bluetooth_mode;
     send_bluetooth_policy(port, connected_bluetooth)?;
+    let connected_capture = send_capture_config(port);
+    let stable_reads = negotiate_inspection_cache(port);
+    let _publication_binding = stable_reads.then(|| bind_read_publication(port));
 
     // Receive buffer sized for the filter-manager header + our fixed request
     // header + up to DLP_MAX_CONTENT (4 MiB) of trailing file content, since
@@ -1080,9 +1510,8 @@ where
     let mut backing: Vec<u64> = vec![0u64; total_size.div_ceil(8)];
     let buf_ptr = backing.as_mut_ptr() as *mut u8;
     let content_start = header_size + req_size;
-    // High-water mark: the most content bytes any prior message placed in the
-    // buffer. Only this prefix can hold stale data; everything past it is untouched
-    // (zero). Zeroing just [0, content_hw) before each receive is enough.
+    // Actual body bytes of the previous receive. Earlier bodies were already
+    // wiped; zeroing this prefix before each receive clears all previous content.
     let mut content_hw: usize = 0;
 
     // Read-deny mode (once, like the driver reads its knob at load). In MONITOR the
@@ -1108,22 +1537,28 @@ where
     let event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
         .context("creating the kguard receive event")?;
     let mut ovl = Box::new(OVERLAPPED { hEvent: event, ..Default::default() });
-    let drain = |ovl: &OVERLAPPED| -> bool {
-        // true = the receive COMPLETED (a message raced the cancel and must be
-        // answered); false = it was cancelled or failed.
+    let drain = |ovl: &OVERLAPPED| -> Option<usize> {
+        // Some(bytes) = completion raced cancellation and must be answered;
+        // None = cancelled or failed. Always wait before reusing the buffer.
         unsafe {
             let _ = CancelIoEx(port, Some(ovl));
             let mut n = 0u32;
-            GetOverlappedResult(port, ovl, &mut n, true).is_ok()
+            GetOverlappedResult(port, ovl, &mut n, true).ok().map(|_| n as usize)
         }
     };
     let connected_generation = content_generation(live);
+    detect::fullcache::set_bundle(live.reloads(), live.current());
     let wants_to_leave = || -> Option<LoopEnd> {
         if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
             return Some(LoopEnd::Stopped);
         }
+        if connection_lost.load(Ordering::Acquire) {
+            tracing::warn!("reader push connection ended; reconnecting the scanner");
+            return Some(LoopEnd::PortClosed);
+        }
         if content_generation(live) != connected_generation
             || snapshot_config(shared_cfg).kguard.bluetooth_mode != connected_bluetooth
+            || dlp_agent::capture::revision() != connected_capture
         {
             return Some(LoopEnd::ContentChanged);
         }
@@ -1157,8 +1592,21 @@ where
                 Some(&mut *ovl),
             )
         };
-        match recv {
-            Ok(()) => {} // completed synchronously: a message is in the buffer
+        let received = match recv {
+            Ok(()) => {
+                // Even immediate completion must provide its actual byte count.
+                let mut n = 0u32;
+                match unsafe { GetOverlappedResult(port, &*ovl, &mut n, false) } {
+                    Ok(()) => n as usize,
+                    Err(e) => {
+                        if let Some(n) = drain(&ovl) { n }
+                        else {
+                            tracing::warn!(error = %e, "FilterGetMessage immediate completion length unavailable");
+                            break 'recv LoopEnd::PortClosed;
+                        }
+                    }
+                }
+            }
             Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
                 // Wait for the message, waking every RECV_WAKE_MS to look at the
                 // stop flag and the content generation.
@@ -1167,12 +1615,12 @@ where
                         WAIT_OBJECT_0 => {
                             let mut n = 0u32;
                             match unsafe { GetOverlappedResult(port, &*ovl, &mut n, false) } {
-                                Ok(()) => break,
+                                Ok(()) => break n as usize,
                                 Err(e) => {
                                     // A signalled event does not prove the I/O
                                     // finished — drain before leaving either way.
-                                    if drain(&ovl) {
-                                        break;
+                                    if let Some(n) = drain(&ovl) {
+                                        break n;
                                     }
                                     tracing::warn!(error = %e, "FilterGetMessage completed with an error — ending kguard loop");
                                     break 'recv LoopEnd::PortClosed;
@@ -1181,11 +1629,11 @@ where
                         }
                         WAIT_TIMEOUT => {
                             if let Some(end) = wants_to_leave() {
-                                if drain(&ovl) {
+                                if let Some(n) = drain(&ovl) {
                                     // A scan arrived in the same instant: answer
                                     // it (with the CURRENT bundle), then leave.
                                     leave_after_reply = Some(end);
-                                    break;
+                                    break n;
                                 }
                                 break 'recv end;
                             }
@@ -1204,7 +1652,30 @@ where
                 tracing::warn!(error = %e, "FilterGetMessage returned error — ending kguard loop");
                 break 'recv LoopEnd::PortClosed;
             }
-        }
+        };
+
+        // All storage is initialized, but only completed bytes belong to this
+        // message. A partial Filter Manager header has no trustworthy MessageId.
+        let buffer = unsafe { std::slice::from_raw_parts(buf_ptr, total_size) };
+        let payload = match received_scan_payload(buffer, received, header_size) {
+            Some(payload) => payload,
+            None => {
+                tracing::warn!(received, header_size, "invalid FilterGetMessage completion length; reconnecting without using stale header");
+                break 'recv LoopEnd::PortClosed;
+            }
+        };
+        // The previous contents were wiped before this receive. Also wipe extra
+        // actual bytes of a malformed packet, even if its declared length is zero.
+        content_hw = received.saturating_sub(content_start).min(DLP_MAX_CONTENT);
+        let (mut req, valid_frame) = match decode_scan_payload(payload) {
+            Ok(request) => (request, true),
+            Err(error) => {
+                tracing::warn!(?error, received, "invalid scan frame; replying UNKNOWN without classification");
+                let mut request: DlpScanRequest = unsafe { std::mem::zeroed() };
+                request.file_id = available_file_id(payload);
+                (request, false)
+            }
+        };
 
         // Fresh config snapshot per scan so a live whitelist re-sync (run-endpoint)
         // takes effect without a restart; standalone usb-guard's config is fixed.
@@ -1217,12 +1688,10 @@ where
             .map(|h| h.is_healthy(kg.sealer_health_timeout_secs.saturating_mul(1000)))
             .unwrap_or(true);
 
-        // SAFETY: `buf_ptr` is 8-aligned and `total_size` bytes long; the header
-        // occupies the first `header_size` bytes and the fixed request the next
-        // `req_size`. `DlpScanRequest` is `Copy`/POD, so a value read is sound.
+        // The complete Filter Manager header was bounded by `received` above.
         let message_id = unsafe { (*(buf_ptr as *const FILTER_MESSAGE_HEADER)).MessageId };
-        let req: DlpScanRequest =
-            unsafe { std::ptr::read(buf_ptr.add(header_size) as *const DlpScanRequest) };
+        let wire_reason = req.reason;
+        let is_remote = remote_reason(wire_reason);
 
         // Decode the inline path (bytes → UTF-16 units), bounded.
         let nchars = (req.path_length as usize / 2).min(DLP_MAX_PATH_CHARS);
@@ -1230,23 +1699,22 @@ where
 
         // Guard the wire version: a mismatch means driver/client are out of sync
         // — fail-safe per fail_block rather than misparse the payload.
-        let (block_opt, mut incident) = if req.version != DLP_MSG_VERSION {
-            tracing::warn!(
-                got = req.version,
-                expected = DLP_MSG_VERSION,
-                "scan request wire-version mismatch — applying fail_block"
-            );
-            (Some(kg.fail_block), None)
+        let (block_opt, mut incident, reply_override) = if !valid_frame {
+            (None, None, Some(DLP_VERDICT_NOVERDICT))
+        } else if wire_reason == dlp_agent::capture::OBSERVE_REASON {
+            match dlp_agent::capture::authorize_sensitive_reader(req.process_id, &|| dlp_agent::notify::on_capture_wait(&cfg.notify)) {
+                Ok(()) => (Some(false), None, Some(DLP_VERDICT_ALLOW)),
+                Err(error) => {
+                    tracing::warn!(error=format_args!("{error:#}"),"sensitive reader capture protection is unverified; protected read must fail closed in Enforce");
+                    (None, None, Some(DLP_VERDICT_PENDING))
+                }
+            }
         } else {
             // The content that FOLLOWS the fixed header in the same buffer,
             // bounded to the 4 MiB cap. SAFETY: content occupies
             // [header_size + req_size, +content_len) inside the allocation.
-            let content_len = (req.content_length as usize).min(DLP_MAX_CONTENT);
-            // Advance the high-water mark so the next receive clears this region.
-            content_hw = content_hw.max(content_len);
-            let content: &[u8] = unsafe {
-                std::slice::from_raw_parts(buf_ptr.add(content_start), content_len)
-            };
+            let content_len = req.content_length as usize;
+            let content = &payload[req_size..req_size + content_len];
             let truncated = req.truncated != 0;
             // Score the in-memory content (NO file re-open), or fall back to the
             // configured fail behavior. `req.reason` selects the write vs
@@ -1254,20 +1722,39 @@ where
             // One snapshot per scan: the whole decision uses a single bundle
             // even if the watcher swaps in a newer one mid-scan.
             let bundle = live.current();
-            decide(&cfg, kg, bundle.as_deref(), &device_path, content, truncated, req.reason, sealer_healthy)
+            detect::fullcache::set_bundle(live.reloads(), bundle.clone());
+            let identity = (req.hash_complete == 1).then(|| (crate::ml::CacheKey::from_bytes(req.content_hash), req.file_size));
+            req.reason = classification_reason(req.reason);
+            let filename = basename_of(&device_path);
+            if cached_scan_needs_content(wire_reason, identity, &filename) {
+                (None, None, Some(DLP_VERDICT_RESCAN))
+            } else {
+                let (block, incident) = decide_with_identity(&cfg, kg, bundle.as_deref(), &device_path, content, truncated, wire_reason, sealer_healthy, identity);
+                let override_reply = if block.is_none() && req.reason == DLP_REASON_READ {
+                    // Unknown bytes still consult current ML and policy on every
+                    // metadata request. Only the configured policy may deny an
+                    // unclassified read; startup adds no implicit restriction.
+                    let unsupported = identity.and_then(|(key, _)| detect::fullcache::lookup(key, &filename))
+                        .is_some_and(|v| matches!(v.extraction, detect::Extraction::Unreadable { reason } if reason == "unsupported-format"));
+                    unknown_read_reply(wire_reason, detect::decide::deny_unclassified(), stable_reads, unsupported)
+                } else { None };
+                (block, incident, override_reply)
+            }
         };
 
         // Monitor mode: a read-reason "block" is really a WOULD-block — the driver
         // classified and reported it but ALLOWED the read. Relabel the incident so
         // the console/audit shows measured coverage, not a real block. Only the READ
         // reason (read-deny) is affected; write-path incidents are untouched.
-        if monitor && req.reason == DLP_REASON_READ {
+        if !is_remote && monitor && req.reason == DLP_REASON_READ {
             if let Some(inc) = incident.as_mut() {
                 if inc.note.as_deref() == Some("exfil-read-denied") {
                     inc.note = Some("exfil-read-would-block".to_string());
                 }
             }
         }
+
+        if let Some(inc) = incident.as_mut() { remote_incident_context(inc, wire_reason, block_opt); }
 
         if req.reason == DLP_REASON_BLUETOOTH
             && kg.bluetooth_mode == crate::bluetooth::Mode::Monitor
@@ -1287,11 +1774,7 @@ where
         // the VERDICT field (not the header status); NOVERDICT tells it to fail safe
         // AND cache nothing, so a file read before the bundle loaded is never cached
         // clean (startup blind-window fix).
-        out.reply.verdict = match block_opt {
-            Some(true) => DLP_VERDICT_BLOCK,
-            Some(false) => DLP_VERDICT_ALLOW,
-            None => DLP_VERDICT_NOVERDICT,
-        };
+        out.reply.verdict = scan_reply_verdict(wire_reason, block_opt, reply_override, detect::decide::deny_unclassified());
 
         let sent = unsafe {
             FilterReplyMessage(port, &out.header, size_of::<ReplyMessage>() as u32)
@@ -1300,8 +1783,8 @@ where
             tracing::warn!(error = %e, "FilterReplyMessage failed — the driver will apply FailMode");
         }
 
-        // Raise the incident (if any) AFTER replying, so a slow network sink
-        // never delays the kernel's file-close path.
+        // The endpoint sink only hands audit metadata to its bounded spooler.
+        // Reply first; neither HTTP nor disk persistence runs on this loop.
         if let Some(inc) = incident {
             report(inc);
         }
@@ -1393,7 +1876,7 @@ fn decide_bluetooth(
     let mut verdict = bundle.map(|b| detect::verdict_bytes(content, &filename, b));
     if let Some(v) = verdict.as_mut() {
         // Cache lookup + bounded background enqueue only. Never inline inference.
-        v.ml = detect::decide::read_path_ml(content, &filename).0;
+        v.ml = detect::decide::read_path_ml_bounded(content, &filename, truncated).0;
     }
     let decision = crate::bluetooth::decide(verdict.as_ref(),
         &detect::Bands::new(kg.block_at, kg.coverage_block_at),
@@ -1426,6 +1909,37 @@ fn basename_of(path: &str) -> String {
     }
 }
 
+#[cfg(windows)]
+fn negotiate_inspection_cache(port: windows::Win32::Foundation::HANDLE) -> bool {
+    use windows::Win32::Storage::InstallableFileSystems::FilterSendMessage;
+    let protocol = [0x49706c44u32, 2];
+    let mut returned = 0;
+    let stable = unsafe { FilterSendMessage(port, protocol.as_ptr().cast(), 8, None, 0, &mut returned) }.is_ok();
+    let negotiated = stable || unsafe { FilterSendMessage(port, [0x49706c44u32, 1].as_ptr().cast(), 8, None, 0, &mut returned) }.is_ok();
+    tracing::info!(negotiated, stable, "read inspection metadata protocol");
+    stable
+}
+
+#[cfg(windows)]
+fn bind_read_publication(port: windows::Win32::Foundation::HANDLE) -> dlp_agent::readstate::Binding<'static> {
+    use anyhow::Context as _;
+    use windows::Win32::Storage::InstallableFileSystems::FilterSendMessage;
+    let raw = port.0 as usize;
+    // Binding drop waits for a publication callback before this borrowed port
+    // closes. Messages perform only bounded in-kernel invalidation, never I/O.
+    dlp_agent::readstate::bind(std::sync::Arc::new(move |phase, policy| {
+        let port = windows::Win32::Foundation::HANDLE(raw as *mut core::ffi::c_void);
+        let mut returned = 0;
+        let change = [0x4d706c44u32, phase, policy as u32, 0];
+        unsafe { FilterSendMessage(port, change.as_ptr().cast(), 16, None, 0, &mut returned) }
+            .context("classification publication rejected by the driver; active state retained")?;
+        anyhow::ensure!(returned == 0, "classification publication acknowledgement is malformed");
+        // A rejected BEGIN is a real refusal (including immutable lease freeze),
+        // never permission to downgrade the protocol and publish regardless.
+        Ok(())
+    }))
+}
+
 /// Compute the block decision + optional incident for one requested file. The
 /// driver already read the file IN-KERNEL and shipped the bytes inline (v2
 /// content-over-port), so we score `content` directly with `verdict_bytes` and
@@ -1436,29 +1950,42 @@ fn basename_of(path: &str) -> String {
 /// destination stands aside first — see `write_scan_override`).
 #[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
-fn decide(
-    cfg: &Config,
-    kg: &KguardConfig,
-    bundle: Option<&Bundle>,
-    device_path: &str,
-    content: &[u8],
-    truncated: bool,
-    reason: u32,
-    sealer_healthy: bool,
+fn decide_with_identity(
+    cfg: &Config, kg: &KguardConfig, bundle: Option<&Bundle>, device_path: &str,
+    content: &[u8], truncated: bool, reason: u32, sealer_healthy: bool,
+    identity: Option<(crate::ml::CacheKey, u64)>,
 ) -> (Option<bool>, Option<UsbIncident>) {
+    // The remote scope makes an independent access decision from sensitivity;
+    // retain it before normalizing the content/ML execution path to READ.
+    let is_remote = remote_reason(reason);
+    let is_capture = capture_read_reason(reason);
+    // Keep this invariant at the classifier entry too: a remote/cached READ
+    // can never fall into inline WRITE inference or encryption exemptions.
+    let reason = classification_reason(reason);
     if reason == DLP_REASON_BLUETOOTH {
         return decide_bluetooth(kg, bundle, device_path, content, truncated);
     }
 
-    // Sealer coexistence, defect 1: a `.dlpenc` envelope passes untouched —
-    // both scan reasons, every volume, before any scoring (see the gate's doc).
-    if let Some(pass) = envelope_passthrough(content, reason) {
-        tracing::debug!(
-            reason = reason_label(reason),
-            path_len = device_path.len(),
-            "sealed .dlpenc envelope — passthrough (no scan, no incident)"
-        );
-        return (Some(pass.0), pass.1);
+    // Authenticated ciphertext still requires export authorization. A receipt
+    // bound to the driver's WHOLE hash also covers envelopes beyond its inline
+    // payload cap; a partial hash never proves successful authentication.
+    if content.starts_with(&DLPENC_MAGIC) && reason != DLP_REASON_READ && cfg.usb.enabled {
+        // Authentication proves encryption, not export authorization. Also
+        // require the actual destination's Encrypt rule and its selected KEK.
+        if let Some(device) = resolve_device_identity(device_path) {
+            let (action, _) = crate::usb::policy::decide(&cfg.usb.to_policy(), &device);
+            let (_, selected_key, _) = cfg.usb.encrypt_params(&device);
+            if action == Action::Encrypt && sealer_healthy {
+                let verified_key = identity.and_then(|(key, _)| crate::crypto::verified::key_id_for_digest(key.as_bytes()))
+                    .or_else(|| if !truncated { crate::crypto::verified::key_id(content) } else { None });
+                if let Some(key_id) = verified_key {
+                    if selected_key.as_deref().map(|key| key == key_id).unwrap_or_else(|| crate::crypto::verified::is_active(&key_id)) {
+                        if truncated { return (Some(false), None); }
+                        if let Some(pass) = envelope_passthrough(content, reason) { return (Some(pass.0), pass.1); }
+                    }
+                } else if !truncated { crate::crypto::verified::request(content); }
+            }
+        }
     }
 
     // Derive a synthetic filename (basename of the NT path) so extraction picks
@@ -1467,8 +1994,38 @@ fn decide(
     // bundle ⇒ no verdict ⇒ fail per `fail_block` below (unless an Encrypt
     // destination overrides — the monitor seals fail-secure without a bundle).
     let filename = basename_of(device_path);
-    let mut verdict = bundle.map(|b| detect::verdict_bytes(content, &filename, b));
+    let full = identity.and_then(|(key, _)| detect::fullcache::lookup(key, &filename));
+    // Fullcache proves complete bytes; extraction completeness is still checked
+    // separately below. An incomplete parser result must not trigger full I/O
+    // repeatedly, and must never authorize CLEAN.
+    let fingerprint_complete = !truncated || full.is_some();
+    if reason == DLP_REASON_READ && !fingerprint_complete {
+        if let Some((key, _)) = identity {
+            if let Some(path) = ntvol::dos_path(device_path) {
+                detect::fullcache::request(key, path, filename.clone());
+            }
+        }
+    }
+    let mut verdict = bundle.map(|b| full.unwrap_or_else(|| detect::verdict_bytes(content, &filename, b)));
+    // Capture classification has two independent positive signals. A missing
+    // fingerprint bundle cannot suppress an already known ML positive, but it
+    // can never establish CLEAN. This placeholder carries that missing signal
+    // through the same cache-only ML path; it is never stored or reported.
+    if is_capture && verdict.is_none() {
+        verdict = Some(detect::Verdict {
+            file_name: filename.clone(), file_sha256: String::new(),
+            extraction: detect::Extraction::Unreadable { reason: "fingerprints-unavailable".into() },
+            idm: Vec::new(), edm: Vec::new(), ml: None,
+        });
+    }
+    if !truncated {
+        if let (Some((key, _)), Some(b), Some(v)) = (identity, bundle, verdict.as_ref()) {
+            detect::fullcache::store(key, &filename, b, v);
+        }
+    }
 
+    let unsupported = verdict.as_ref().is_some_and(|v| matches!(&v.extraction,
+        detect::Extraction::Unreadable { reason } if reason == "unsupported-format"));
     // The SECOND detection signal, attached to the verdict BEFORE any block
     // decision is taken — where the contract says it may run, and only there:
     //
@@ -1488,12 +2045,40 @@ fn decide(
     //
     // Every helper returns `None`/`Inert` while the console policy is inert, so
     // an endpoint with the feature off produces byte-identical verdicts.
+    if !fingerprint_complete {
+        if let Some(v) = verdict.as_mut() {
+            v.extraction = detect::Extraction::Incomplete { format: "prefix".into(), reason: "content-truncated".into() };
+        }
+    }
     let mut read_cache_miss = false;
     if let Some(v) = verdict.as_mut() {
         if reason == DLP_REASON_READ {
-            let (ml, miss) = detect::decide::read_path_ml(content, &filename);
+            let (ml, miss) = if let Some((key, _)) = identity {
+                use detect::decide::CacheOutcome;
+                match detect::decide::ml_from_cache_key(key, &filename) {
+                    CacheOutcome::Inert => (None, false),
+                    CacheOutcome::Hit(ml) => (Some(ml), false),
+                    CacheOutcome::Miss => (detect::decide::ml_unclassified_result(), true),
+                }
+            } else {
+                use detect::decide::CacheOutcome;
+                match detect::decide::ml_from_cache(content, &filename) {
+                    CacheOutcome::Inert => (None, false),
+                    CacheOutcome::Hit(ml) => (Some(ml), false),
+                    CacheOutcome::Miss => (detect::decide::ml_unclassified_result(), true),
+                }
+            };
             v.ml = ml;
             read_cache_miss = miss;
+            if !unsupported && !crate::mlpolicy::active().is_inert() && (miss || !fingerprint_complete) {
+                if let Some((key, size)) = identity {
+                    if let Some(path) = ntvol::dos_path(device_path) {
+                        let _ = crate::ml::queue::enqueue_read_path(key, path, filename.clone(), size);
+                    }
+                } else {
+                    let _ = crate::ml::queue::enqueue_read_bytes(crate::ml::VerdictCache::key_for(content), content.to_vec(), filename.clone(), truncated);
+                }
+            }
         } else {
             // WRITE: classify inline on the async budget AND deposit the answer,
             // keyed on the driver's prefix, so the same file read later by
@@ -1501,7 +2086,7 @@ fn decide(
             v.ml = detect::decide::ml_for_bytes_caching(content, &filename, truncated);
         }
     }
-    if let Some(v) = &verdict {
+    if let Some(v) = verdict.as_ref().filter(|_| !content.is_empty()) {
         // DIAGNOSTIC: exactly what the driver shipped for this scan. Label, score
         // and counts only — NEVER content.
         tracing::info!(
@@ -1537,7 +2122,9 @@ fn decide(
             &kg.channel_label,
             sealer_healthy,
         ) {
-            return (Some(block), incident);
+            // A destination/sealer policy denial is not a content finding and
+            // must not seed the driver's known-sensitive hash cache.
+            return (if block { None } else { Some(false) }, incident);
         }
         // None ⇒ no override (unresolved device, non-Encrypt destination, or a
         // block-band verdict under the default `on_block_band = "block"`):
@@ -1561,9 +2148,21 @@ fn decide(
             if reason == DLP_REASON_READ {
                 return (None, None);
             }
-            return (Some(kg.fail_block), None);
+            return (None, None);
         }
     };
+    if is_capture {
+        // The capture driver asks for sensitivity, then independently asks for
+        // authorization before exposing a sensitive file. Reporting this as an
+        // exfil/read block would be false: no authorization has happened yet.
+        // ML Audit affects other channels' disposition, never this sensitivity.
+        let sensitive = detect::decide(&v, &detect::Bands::new(kg.block_at, kg.coverage_block_at)).sensitive;
+        if sensitive { return (Some(true), None); }
+        if bundle.is_some() && fingerprint_complete && v.inspection_complete() && !read_cache_miss {
+            return (Some(false), None);
+        }
+        return (None, None);
+    }
     // ---- THE FUSION -----------------------------------------------------
     // Half 1, FINGERPRINT: unchanged, still the two unit-tested band tests.
     let fingerprint_block = if matches!(v.extraction, detect::Extraction::Unreadable { .. }) {
@@ -1575,7 +2174,7 @@ fn decide(
         // reads on a genuine-allow verdict. (Unextractable content also yields no
         // ML answer to weigh — `status = "empty"`, never `unavailable` — so this
         // branch behaves exactly as it did before the model existed.)
-        reason != DLP_REASON_READ && kg.fail_block
+        false
     } else if reason == DLP_REASON_READ {
         // Read-deny classify path: keep the `block_at` (0.30) band.
         should_block(&v, kg)
@@ -1604,7 +2203,23 @@ fn decide(
 
     // OR, never AND: fingerprinting cannot see an unregistered document and the
     // model cannot name which document leaked. ML only ever ADDS.
-    let block = fingerprint_block || ml_block;
+    // Only a positive detection is a cacheable BLOCK. A model failure or
+    // incomplete scan remains UNKNOWN even when the failure policy denies it.
+    let ml_positive = v.ml.as_ref().is_some_and(|m| m.is_ok() && m.sensitive);
+    // Selected positive ML sensitivity remains sensitive when the local ML
+    // action is Audit. The separately enabled remote policy decides whether to
+    // enforce this result or report would-block. Legacy channels keep their
+    // existing ML action semantics.
+    let block = fingerprint_block || ((is_remote || ml_block) && ml_positive);
+
+    if reason == DLP_REASON_READ && !block
+        && (!fingerprint_complete || !v.inspection_complete() || read_cache_miss)
+    {
+        // A missing ML result, unreadable format or prefix is UNKNOWN, never
+        // a reusable clean verdict. The driver applies the configured unknown
+        // policy and retries classification after the background worker runs.
+        return (None, None);
+    }
 
     // denyUnclassified (contract P2) — the last word on a read whose content the
     // model has never seen. See `detect::decide::read_path_reply` for the rule,
@@ -1636,6 +2251,8 @@ fn decide(
             "kguard fusion decision"
         );
     }
+    if reason != DLP_REASON_READ && !block &&
+        (!fingerprint_complete || !v.inspection_complete()) { return (None, None); }
     let inc = incident_for(device_path, v, block, &kg.channel_label, reason);
     (Some(block), inc)
 }
@@ -1696,6 +2313,17 @@ mod ntvol {
         map
     }
 
+    pub fn dos_path(path: &str) -> Option<std::path::PathBuf> {
+        if std::path::Path::new(path).is_absolute() && path.as_bytes().get(1) == Some(&b':') { return Some(path.into()); }
+        if let Some(rest) = path.strip_prefix(r"\Device\Mup\") { return Some(format!(r"\\{rest}").into()); }
+        let _ = drive_letter_for_nt_path(path)?;
+        let guard = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+        let map = guard.as_ref()?;
+        let upper = path.to_ascii_uppercase();
+        map.iter().filter(|(prefix, _)| upper.starts_with(prefix.as_str()) && path.as_bytes().get(prefix.len()) == Some(&b'\\'))
+            .max_by_key(|(prefix, _)| prefix.len()).map(|(prefix, drive)| format!("{}{}", drive, &path[prefix.len()..]).into())
+    }
+
     /// Drive letter (`"E:"`) for an NT device path. Consults the cache first;
     /// a miss rebuilds the map once (newly-mounted volumes appear there) and
     /// retries. `None` ⇒ genuinely unmapped (caller fails secure).
@@ -1740,6 +2368,39 @@ mod tests {
     use super::*;
     use crate::detect::{Extraction, IdmMatch};
 
+    // Both real classifier fixtures change process-wide policy/cache slots.
+    // Hold the same guard for the entire fixture and reset before unlocking,
+    // including when an assertion unwinds, so the parallel harness is safe.
+    #[cfg(windows)]
+    static CLASSIFIER_GLOBALS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(windows)]
+    struct ClassifierGlobals {
+        _guard: std::sync::MutexGuard<'static, ()>,
+    }
+
+    #[cfg(windows)]
+    impl ClassifierGlobals {
+        fn reset() {
+            crate::mlpolicy::set_active(crate::mlpolicy::MlPolicy::default());
+            crate::ml::queue::set_verdict_cache(None);
+            detect::fullcache::set_bundle(0, None);
+        }
+
+        fn acquire() -> Self {
+            let guard = CLASSIFIER_GLOBALS.lock().unwrap_or_else(|p| p.into_inner());
+            Self::reset();
+            Self { _guard: guard }
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for ClassifierGlobals {
+        fn drop(&mut self) {
+            Self::reset();
+        }
+    }
+
     fn verdict_with(containment: f64, coverage: f64) -> Verdict {
         Verdict {
             file_name: "f.txt".into(),
@@ -1772,6 +2433,188 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn capture_classifies_real_fingerprints_and_never_reports_access_enforcement() {
+        let _globals = ClassifierGlobals::acquire();
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../dlp-management-server/test/fixtures/bundle-sample");
+        let bundle = Arc::new(Bundle::load(&std::fs::read(fixture.join("sample.bundle")).unwrap(),
+            &std::fs::read(fixture.join("ca-cert.pem")).unwrap()).unwrap());
+        detect::fullcache::set_bundle(501, Some(bundle.clone()));
+        let cfg: Config = toml::from_str("server_url='https://localhost:8443'\nca_cert_path='unused'\nstate_dir='unused'\n").unwrap();
+        let enrolled = format!("Operation fixture alpha. {}", (1..=12).map(|i| format!(
+            "Unit {i} advances to grid reference alpha {i} and holds the river crossing until the fuel convoy has cleared checkpoint delta {i}."
+        )).collect::<Vec<_>>().join(" "));
+        let clean = b"Coffee with friends at ten, followed by a picnic.";
+        for (bytes, truncated, expected) in [
+            (enrolled.as_bytes(), false, Some(true)),
+            (enrolled.as_bytes(), true, Some(true)),
+            (clean.as_slice(), false, Some(false)),
+            (clean.as_slice(), true, None),
+        ] {
+            let result = decide_with_identity(&cfg, &cfg.kguard, Some(&bundle), "capture.txt",
+                bytes, truncated, dlp_agent::capture::READ_REASON, true, None);
+            assert_eq!(result.0, expected);
+            assert!(result.1.is_none(), "classification must not claim that a read or screenshot was blocked");
+        }
+        let no_bundle = decide_with_identity(&cfg, &cfg.kguard, None, "capture.txt",
+            clean, false, dlp_agent::capture::READ_REASON, true, None);
+        assert_eq!(no_bundle.0, None, "no detector must never establish CLEAN");
+        assert!(no_bundle.1.is_none());
+        let unreadable = decide_with_identity(&cfg, &cfg.kguard, Some(&bundle), "capture.unsupported",
+            &[0, 1, 2, 3], false, dlp_agent::capture::READ_REASON, true, None);
+        assert_eq!(unreadable.0, None);
+        assert!(unreadable.1.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn capture_metadata_fuses_ml_independently_and_never_clears_missing_or_partial_content() {
+        use crate::ml::{CacheKey, CachedVerdict, VerdictCache};
+        use crate::mlpolicy::{MlPolicy, MlAction, MlLabelRule};
+        let _globals = ClassifierGlobals::acquire();
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../dlp-management-server/test/fixtures/bundle-sample");
+        let bundle = Arc::new(Bundle::load(&std::fs::read(fixture.join("sample.bundle")).unwrap(),
+            &std::fs::read(fixture.join("ca-cert.pem")).unwrap()).unwrap());
+        detect::fullcache::set_bundle(502, Some(bundle.clone()));
+        let cfg: Config = toml::from_str("server_url='https://localhost:8443'\nca_cert_path='unused'\nstate_dir='unused'\n").unwrap();
+        let key = CacheKey::from_bytes([121; 32]);
+        let identity = Some((key, 100));
+        let cached = dlp_agent::capture::CACHED_REASON;
+        assert!(cached_scan_needs_content(cached, identity, "capture.txt"), "evicted/missing metadata requires bytes");
+        assert!(!cached_scan_needs_content(dlp_agent::capture::READ_REASON, identity, "capture.txt"));
+        detect::fullcache::store(key, "capture.txt", &bundle, &clean_verdict());
+        assert!(!cached_scan_needs_content(cached, identity, "capture.txt"));
+        assert!(cached_scan_needs_content(cached, identity, "capture.pdf"), "another extractor has no clean proof");
+        assert!(cached_scan_needs_content(cached, Some((CacheKey::from_bytes([122; 32]), 100)), "capture.txt"));
+        let classify = |reason, source| decide_with_identity(&cfg, &cfg.kguard, source, "capture.txt",
+            b"", true, reason, true, identity);
+        assert_eq!(classify(cached, Some(bundle.as_ref())).0, Some(false));
+
+        let cache_dir = std::env::temp_dir().join(format!("dlp-capture-classification-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let cache = Arc::new(VerdictCache::open(&cache_dir, 10).unwrap());
+        crate::ml::queue::set_verdict_cache(Some(cache.clone()));
+        crate::mlpolicy::set_active(MlPolicy { enabled: true, action: MlAction::Audit,
+            labels: vec![MlLabelRule { id: "NUC".into(), min_confidence: None }], ..MlPolicy::default() });
+        assert_eq!(classify(cached, Some(bundle.as_ref())).0, None, "fingerprint clean + missing ML is UNKNOWN");
+        detect::fullcache::store(key, "capture.txt", &bundle, &verdict_with(1.0, 1.0));
+        assert_eq!(classify(cached, Some(bundle.as_ref())).0, Some(true), "fingerprint positive survives unavailable ML");
+        detect::fullcache::store(key, "capture.txt", &bundle, &clean_verdict());
+        let mut prediction = CachedVerdict { model_version: "V6.2.01".into(), label_id: "NUC".into(),
+            label_index: 0, confidence: 0.99, chunks: 1, tokens: 100, truncated: false, classified_at: 1 };
+        cache.put(key, prediction.clone()).unwrap();
+        for reason in [dlp_agent::capture::READ_REASON, cached] {
+            let (sensitive, incident) = classify(reason, Some(bundle.as_ref()));
+            assert_eq!(sensitive, Some(true), "selected ML sensitivity applies while ML action is Audit");
+            assert!(incident.is_none());
+            assert_eq!(classify(reason, None).0, Some(true), "ML positive survives missing fingerprint bundle");
+        }
+        let local = classify(DLP_REASON_READ, Some(bundle.as_ref()));
+        assert_eq!(local.0, Some(false), "capture must not change legacy ML Audit disposition");
+        assert_eq!(local.1.unwrap().note.as_deref(), Some("ml-audited"));
+        crate::mlpolicy::set_active(MlPolicy { enabled: true, action: MlAction::Audit,
+            labels: vec![MlLabelRule { id: "FIN".into(), min_confidence: None }], ..MlPolicy::default() });
+        assert_eq!(classify(cached, Some(bundle.as_ref())).0, Some(false), "live labels re-evaluate cached ML");
+        assert_eq!(classify(cached, None).0, None, "negative ML does not substitute for missing fingerprints");
+        prediction.truncated = true;
+        cache.put(key, prediction).unwrap();
+        assert_eq!(classify(cached, Some(bundle.as_ref())).0, None, "partial negative ML cannot clear the file");
+        crate::mlpolicy::set_active(MlPolicy::default());
+        let mut incomplete = clean_verdict();
+        incomplete.extraction = Extraction::Incomplete { format: "text".into(), reason: "incomplete".into() };
+        detect::fullcache::store(key, "capture.txt", &bundle, &incomplete);
+        assert_eq!(classify(cached, Some(bundle.as_ref())).0, None, "whole bytes with incomplete extraction remain UNKNOWN");
+        detect::fullcache::set_bundle(503, Some(bundle.clone()));
+        assert!(cached_scan_needs_content(cached, identity, "capture.txt"), "a new bundle invalidates prior proof");
+        crate::ml::queue::set_verdict_cache(None);
+        drop(cache);
+        let _ = std::fs::remove_dir_all(cache_dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn metadata_read_preserves_fingerprints_ml_policy_unknown_and_exact_identity() {
+        use crate::ml::{CacheKey, CachedVerdict, VerdictCache};
+        use crate::mlpolicy::{MlPolicy, MlAction, MlLabelRule};
+        let _globals = ClassifierGlobals::acquire();
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../dlp-management-server/test/fixtures/bundle-sample");
+        let bundle = Arc::new(Bundle::load(&std::fs::read(fixture.join("sample.bundle")).unwrap(), &std::fs::read(fixture.join("ca-cert.pem")).unwrap()).unwrap());
+        let cfg: Config = toml::from_str("server_url='https://localhost:8443'\nca_cert_path='unused'\nstate_dir='unused'\n").unwrap();
+        let key = CacheKey::from_bytes([23; 32]);
+        detect::fullcache::set_bundle(91, Some(bundle.clone()));
+        crate::mlpolicy::set_active(MlPolicy::default());
+        detect::fullcache::store(key, "f.txt", &bundle, &verdict_with(1.0, 1.0));
+        let read = || decide_with_identity(&cfg, &cfg.kguard, Some(&bundle), "f.txt", b"", true, DLP_REASON_READ, true, Some((key, 100)));
+        assert_eq!(read().0, Some(true), "zero-payload recheck must retain IDM blocks");
+        let remote_read = |reason| decide_with_identity(&cfg, &cfg.kguard, Some(&bundle), "f.txt", b"", true, reason, true, Some((key, 100)));
+        let remote_variants = [DLP_REASON_REMOTE_READ, DLP_REASON_REMOTE_AUDIT,
+            DLP_REASON_REMOTE_READ_CACHED, DLP_REASON_REMOTE_AUDIT_CACHED];
+        for reason in remote_variants { assert_eq!(remote_read(reason).0, Some(true), "remote fingerprint reason {reason}"); }
+        detect::fullcache::store(key, "f.txt", &bundle, &clean_verdict());
+        let cache_dir = std::env::temp_dir().join(format!("dlp-metadata-read-{}", std::process::id()));
+        let cache = Arc::new(VerdictCache::open(&cache_dir, 100).unwrap());
+        cache.put(key, CachedVerdict { model_version: "V6.2.01".into(), label_id: "NUC".into(), label_index: 0, confidence: 0.99, chunks: 1, tokens: 100, truncated: false, classified_at: 1 }).unwrap();
+        crate::ml::queue::set_verdict_cache(Some(cache));
+        crate::mlpolicy::set_active(MlPolicy { enabled: true, action: MlAction::Block, labels: vec![MlLabelRule { id: "NUC".into(), min_confidence: None }], ..MlPolicy::default() });
+        assert_eq!(read().0, Some(true), "metadata recheck must retain ML-only blocks");
+        for reason in remote_variants { assert_eq!(remote_read(reason).0, Some(true), "remote ML-only reason {reason}"); }
+        crate::mlpolicy::set_active(MlPolicy { enabled: true, action: MlAction::Audit, labels: vec![MlLabelRule { id: "NUC".into(), min_confidence: None }], ..MlPolicy::default() });
+        let (local_block, local_incident) = read();
+        assert_eq!(local_block, Some(false), "local ML audit must still allow the read");
+        assert_eq!(local_incident.unwrap().note.as_deref(), Some("ml-audited"));
+        for reason in remote_variants {
+            let (block, incident) = remote_read(reason);
+            assert_eq!(block, Some(true), "remote scope must restrict selected ML sensitivity even under local ML audit, reason {reason}");
+            assert_eq!(scan_reply_verdict(reason, block, None, false), DLP_VERDICT_BLOCK);
+            let mut incident = incident.expect("remote ML sensitivity must produce a positive incident");
+            remote_incident_context(&mut incident, reason, block);
+            if matches!(reason, DLP_REASON_REMOTE_AUDIT | DLP_REASON_REMOTE_AUDIT_CACHED) {
+                assert_eq!(incident.action_taken, ActionTaken::Audited);
+                assert_eq!(incident.note.as_deref(), Some("remote-read-would-block"));
+            } else {
+                assert_eq!(incident.action_taken, ActionTaken::Blocked);
+                assert_eq!(incident.note.as_deref(), Some("remote-read-denied"));
+            }
+        }
+        let never_classified = CacheKey::from_bytes([25; 32]);
+        detect::fullcache::store(never_classified, "f.txt", &bundle, &clean_verdict());
+        for reason in remote_variants {
+            let (block, incident) = decide_with_identity(&cfg, &cfg.kguard, Some(&bundle), "f.txt", b"", true,
+                reason, true, Some((never_classified, 100)));
+            assert_eq!(block, None, "a fingerprint-clean ML cache miss stays UNKNOWN, reason {reason}");
+            assert!(incident.is_none(), "UNKNOWN must not invent a positive detection");
+            assert_eq!(scan_reply_verdict(reason, block, None, false), DLP_VERDICT_NOVERDICT);
+        }
+        crate::mlpolicy::set_active(MlPolicy { enabled: true, action: MlAction::Block, labels: vec![MlLabelRule { id: "FIN".into(), min_confidence: None }], ..MlPolicy::default() });
+        assert_eq!(read().0, Some(false), "live label changes must reevaluate cached predictions");
+        for reason in remote_variants { assert_eq!(remote_read(reason).0, Some(false), "remote policy reevaluation {reason}"); }
+        crate::mlpolicy::set_active(MlPolicy::default());
+        let mut unknown = clean_verdict();
+        unknown.extraction = Extraction::Unreadable { reason: "unsupported-format".into() };
+        detect::fullcache::store(key, "f.txt", &bundle, &unknown);
+        assert_eq!(read().0, None, "unsupported metadata must not become clean");
+        for reason in remote_variants { assert_eq!(remote_read(reason).0, None, "remote unsupported format {reason}"); }
+        crate::mlpolicy::set_active(MlPolicy { enabled: true, action: MlAction::Block, labels: vec![MlLabelRule { id: "NUC".into(), min_confidence: None }], ..MlPolicy::default() });
+        assert_eq!(read().0, Some(true), "UNKNOWN metadata must consult newly applicable ML positives");
+        for reason in remote_variants { assert_eq!(remote_read(reason).0, Some(true), "remote late-positive ML {reason}"); }
+        crate::mlpolicy::set_active(MlPolicy::default());
+        unknown.extraction = Extraction::Incomplete { format: "text".into(), reason: "inspection-incomplete".into() };
+        detect::fullcache::store(key, "f.txt", &bundle, &unknown);
+        assert_eq!(read().0, None, "bounded incomplete inspection must remain UNKNOWN");
+        for reason in remote_variants { assert_eq!(remote_read(reason).0, None, "remote incomplete content {reason}"); }
+        detect::fullcache::store(key, "f.txt", &bundle, &verdict_with(0.20, 0.0));
+        for reason in remote_variants { assert_eq!(remote_read(reason).0, Some(false), "remote uses read threshold, not USB write threshold {reason}"); }
+        assert_eq!(decide_with_identity(&cfg, &cfg.kguard, Some(&bundle), "f.txt", b"", true,
+            DLP_REASON_WRITE, true, Some((key, 100))).0, Some(true), "legacy write keeps its tighter threshold");
+        assert!(detect::fullcache::lookup(CacheKey::from_bytes([24; 32]), "f.txt").is_none());
+        assert!(detect::fullcache::lookup(key, "f.pdf").is_none());
+        detect::fullcache::set_bundle(92, Some(bundle));
+        assert!(detect::fullcache::lookup(key, "f.txt").is_none(), "bundle changes must invalidate inspections");
+    }
+
     #[test]
     fn blocks_on_containment_threshold() {
         let cfg = KguardConfig::default(); // block_at 0.30
@@ -1797,6 +2640,42 @@ mod tests {
             rows_hit: vec![crate::detect::EdmRowHit { row_id: 1, fields: vec!["x".into()] }],
         });
         assert!(should_block(&v, &cfg));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn real_edm_rows_use_the_same_read_decision_for_local_and_remote_without_ml() {
+        let _globals = ClassifierGlobals::acquire();
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../dlp-management-server/test/fixtures/bundle-sample");
+        let bundle = Arc::new(Bundle::load(&std::fs::read(fixture.join("sample.bundle")).unwrap(),
+            &std::fs::read(fixture.join("ca-cert.pem")).unwrap()).unwrap());
+        let cfg: Config = toml::from_str("server_url='https://localhost:8443'\nca_cert_path='unused'\nstate_dir='unused'\n").unwrap();
+        let hit = b"Duty roster update: Jane Doe (service number CD-5678) reported to the depot on 1990-07-02.";
+        let single = b"Jane Doe attended the morning briefing as scheduled.";
+        assert!(detect::verdict_bytes(hit, "roster.txt", &bundle).idm.is_empty());
+        for reason in [DLP_REASON_READ, DLP_REASON_REMOTE_READ, DLP_REASON_REMOTE_AUDIT,
+            DLP_REASON_REMOTE_READ_CACHED, DLP_REASON_REMOTE_AUDIT_CACHED] {
+            let (block, incident) = decide_with_identity(&cfg, &cfg.kguard, Some(&bundle),
+                "roster.txt", hit, false, reason, true, None);
+            assert_eq!(block, Some(true), "registered EDM row must block independent of ML: {reason}");
+            assert!(incident.is_some());
+            assert_eq!(scan_reply_verdict(reason, block, None, false), DLP_VERDICT_BLOCK);
+            let (block, _) = decide_with_identity(&cfg, &cfg.kguard, Some(&bundle),
+                "mention.txt", single, false, reason, true, None);
+            assert_eq!(block, Some(false), "one field must not be invented into an EDM hit: {reason}");
+        }
+        crate::mlpolicy::set_active(crate::mlpolicy::MlPolicy {
+            enabled: true, action: crate::mlpolicy::MlAction::Block,
+            labels: vec![crate::mlpolicy::MlLabelRule { id: "NUC".into(), min_confidence: None }],
+            ..Default::default()
+        });
+        let (block, _) = decide_with_identity(&cfg, &cfg.kguard, Some(&bundle),
+            "roster.txt", hit, false, DLP_REASON_REMOTE_READ, true, None);
+        assert_eq!(block, Some(true), "a missing ML verdict cannot cancel an EDM positive");
+        let (block, _) = decide_with_identity(&cfg, &cfg.kguard, Some(&bundle),
+            "mention.txt", single, false, DLP_REASON_REMOTE_READ, true, None);
+        assert_eq!(block, None, "no EDM hit plus missing ML remains unknown, not clean");
     }
 
     #[test]
@@ -1941,14 +2820,7 @@ mod tests {
     fn bluetooth_real_bundle_and_cached_ml_pipeline() {
         use crate::ml::cache::{CachedVerdict, VerdictCache};
         use crate::mlpolicy::{self, MlAction, MlLabelRule, MlPolicy};
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                mlpolicy::set_active(MlPolicy::default());
-                crate::ml::queue::set_verdict_cache(None);
-            }
-        }
-        let _reset = Reset;
+        let _globals = ClassifierGlobals::acquire();
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../dlp-management-server/test/fixtures/bundle-sample");
         let bundle = Bundle::load(&std::fs::read(fixture.join("sample.bundle")).unwrap(),
@@ -1999,6 +2871,38 @@ mod tests {
     }
 
     #[test]
+    fn remote_incidents_preserve_actual_disposition_and_do_not_claim_usb_transfer() {
+        for reason in [DLP_REASON_REMOTE_READ, DLP_REASON_REMOTE_AUDIT,
+            DLP_REASON_REMOTE_READ_CACHED, DLP_REASON_REMOTE_AUDIT_CACHED] {
+            let mut inc = incident_for("C:\\protected\\f.txt", verdict_with(1.0, 1.0), true,
+                "usb-kguard", DLP_REASON_READ).unwrap();
+            remote_incident_context(&mut inc, reason, Some(true));
+            assert_eq!(inc.channel, "remote");
+            assert_eq!(inc.device.bus_type, "remote");
+            assert!(!inc.device.removable);
+            if matches!(reason, DLP_REASON_REMOTE_AUDIT | DLP_REASON_REMOTE_AUDIT_CACHED) {
+                assert_eq!(inc.action_taken, ActionTaken::Audited);
+                assert_eq!(inc.note.as_deref(), Some("remote-read-would-block"));
+            } else {
+                assert_eq!(inc.action_taken, ActionTaken::Blocked);
+                assert_eq!(inc.note.as_deref(), Some("remote-read-denied"));
+            }
+            // The channel wrapper must preserve an explicitly allowed incident.
+            inc.action_taken = ActionTaken::Audited;
+            inc.note = Some("ml-audited".into());
+            remote_incident_context(&mut inc, reason, Some(false));
+            assert_eq!(inc.action_taken, ActionTaken::Audited);
+            assert_eq!(inc.note.as_deref(), Some("ml-audited"));
+        }
+        for reason in [DLP_REASON_WRITE, DLP_REASON_BLUETOOTH, DLP_REASON_READ] {
+            let mut inc = incident_for("C:\\f.txt", verdict_with(1.0, 1.0), true, "usb-kguard", reason).unwrap();
+            let original = (inc.channel.clone(), inc.device.bus_type.clone(), inc.device.removable, inc.note.clone());
+            remote_incident_context(&mut inc, reason, Some(true));
+            assert_eq!((inc.channel, inc.device.bus_type, inc.device.removable, inc.note), original);
+        }
+    }
+
+    #[test]
     fn block_note_selects_by_reason() {
         assert_eq!(block_note(DLP_REASON_READ), "exfil-read-denied");
         assert_eq!(block_note(DLP_REASON_WRITE), "kernel-blocked");
@@ -2012,15 +2916,15 @@ mod tests {
     }
 
     #[test]
-    fn wire_layout_is_byte_locked_after_reserved_to_reason_rename() {
-        // The reserved->reason rename is byte-identical: the frozen v2 asserts
-        // still hold (compile-time asserts at module scope already guarantee this
-        // — restated here as an explicit, named regression guard, LLD §6).
-        assert_eq!(core::mem::size_of::<DlpScanRequest>(), 1056);
+    fn wire_v4_layout_and_bounds_are_locked() {
+        assert_eq!(core::mem::size_of::<DlpScanRequest>(), 1104);
         assert_eq!(core::mem::align_of::<DlpScanRequest>(), 8);
         assert_eq!(core::mem::size_of::<DlpScanReply>(), 16);
+        assert_eq!(core::mem::offset_of!(DlpScanRequest, content_hash), 1056);
+        assert_eq!(core::mem::offset_of!(DlpScanRequest, file_size), 1088);
+        assert_eq!(core::mem::offset_of!(DlpScanRequest, hash_complete), 1096);
         // The reason field occupies the former Reserved slot at offset 4.
-        let req = DlpScanRequest {
+        let mut req = DlpScanRequest {
             version: DLP_MSG_VERSION,
             reason: DLP_REASON_READ,
             file_id: 0,
@@ -2030,8 +2934,24 @@ mod tests {
             path: [0u16; DLP_MAX_PATH_CHARS],
             content_length: 0,
             truncated: 0,
+            content_hash: [0; 32], file_size: 0, hash_complete: 0, hash_pad: 0,
         };
         assert_eq!(req.reason, DLP_REASON_READ);
+        assert!(valid_scan_request(&req));
+        req.content_length = DLP_MAX_CONTENT as u32 + 1;
+        assert!(!valid_scan_request(&req));
+        req.content_length = 0;
+        req.path_length = 1;
+        assert!(!valid_scan_request(&req));
+        req.path_length = 0;
+        req.truncated = 1;
+        assert!(!valid_scan_request(&req), "a truncation flag must describe an unseen tail");
+        req.reason = DLP_REASON_READ_CACHED;
+        req.file_size = 100;
+        req.hash_complete = 1;
+        assert!(valid_scan_request(&req));
+        req.hash_complete = 0;
+        assert!(!valid_scan_request(&req), "metadata lookup needs a whole-stream identity");
     }
 
     // --- DLP_CONFIG watch-set builder (spec §3.0) --------------------------
@@ -2093,18 +3013,14 @@ mod tests {
     }
 
     #[test]
-    fn envelope_content_passes_on_both_reasons_with_no_incident() {
+    fn forged_envelope_never_creates_an_exemption() {
         // magic + version byte + arbitrary ciphertext-looking tail.
         let mut env = DLPENC_MAGIC.to_vec();
         env.extend_from_slice(&[0x01, 0x42, 0x00, 0xFF, 0x13]);
         for reason in [DLP_REASON_WRITE, DLP_REASON_READ] {
-            let (block, inc) = envelope_passthrough(&env, reason)
-                .expect("DLPE content must be passed through on every reason");
-            assert!(!block, "an envelope is never blocked");
-            assert!(inc.is_none(), "an envelope raises no incident");
+            assert!(envelope_passthrough(&env, reason).is_none());
         }
-        // Bare magic (a truncated tmp file mid-write) still passes.
-        assert!(envelope_passthrough(&DLPENC_MAGIC, DLP_REASON_WRITE).is_some());
+        assert!(envelope_passthrough(&DLPENC_MAGIC, DLP_REASON_WRITE).is_none());
     }
 
     #[test]

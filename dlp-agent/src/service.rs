@@ -26,7 +26,7 @@ pub fn install() -> Result<()> {
     use std::ffi::OsString;
     use windows_service::service::{
         ServiceAccess, ServiceDependency, ServiceErrorControl, ServiceInfo, ServiceStartType,
-        ServiceType,
+        ServiceType, ServiceSidType,
     };
     use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
@@ -56,6 +56,9 @@ pub fn install() -> Result<()> {
         &info,
         ServiceAccess::CHANGE_CONFIG | ServiceAccess::START,
     )?;
+    // Add a service-specific SID without restricting the existing LocalSystem
+    // token. The new remote-control protocol authenticates this service identity.
+    service.set_config_service_sid_info(ServiceSidType::Unrestricted)?;
     let _ = service.set_description(
         "DLP endpoint agent: kernel guard + user-mode sealer + check-in + whitelist re-sync (run-endpoint).",
     );
@@ -129,6 +132,10 @@ fn run_service() -> Result<()> {
                 ServiceControlHandlerResult::NoError
             }
             ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
+            ServiceControl::SessionChange(_) => {
+                crate::remote::observation_signal::request_refresh();
+                ServiceControlHandlerResult::NoError
+            }
             _ => ServiceControlHandlerResult::NotImplemented,
         }
     };
@@ -137,7 +144,8 @@ fn run_service() -> Result<()> {
     status_handle.set_service_status(ServiceStatus {
         service_type: ServiceType::OWN_PROCESS,
         current_state: ServiceState::Running,
-        controls_accepted: ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
+        controls_accepted: ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN
+            | ServiceControlAccept::SESSION_CHANGE,
         exit_code: ServiceExitCode::Win32(0),
         checkpoint: 0,
         wait_hint: Duration::default(),

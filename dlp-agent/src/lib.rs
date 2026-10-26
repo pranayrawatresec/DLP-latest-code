@@ -8,7 +8,11 @@
 //! runs cross-platform (the golden-vector tests are cross-platform).
 
 pub mod atomicfile;
+pub mod background;
+pub mod incident_dispatch;
 pub mod browser_host;
+pub mod capture;
+pub mod client;
 pub mod clipboard;
 pub mod config;
 pub mod crypto;
@@ -25,7 +29,9 @@ pub mod trustdest;
 pub mod trustedreaders;
 pub mod ml;
 pub mod mlpolicy;
+pub mod readstate;
 pub mod readdenypolicy;
+pub mod remote;
 pub mod clippolicy;
 pub mod usersession;
 pub mod trustsync;

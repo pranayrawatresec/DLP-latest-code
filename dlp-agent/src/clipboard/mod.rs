@@ -150,11 +150,20 @@ pub fn inspect(
     let channel = &cfg.channel_label;
 
     match payload {
+        ClipboardPayload::Formats(formats) => {
+            let mut result = ClipboardDecision::default();
+            for format in formats {
+                let decision = inspect(format, bundle, cfg);
+                result.block |= decision.block;
+                result.incidents.extend(decision.incidents);
+            }
+            result
+        }
         ClipboardPayload::Text(text) => {
             // Size cap: skip huge payloads with no incident (spec §1.4 edge 5).
             if text.len() as u64 > cfg.max_bytes {
                 tracing::info!(bytes = text.len(), "clipboard text over max_bytes — skipped");
-                return ClipboardDecision::default();
+                return ClipboardDecision { block: cfg.fail_block, incidents: Vec::new() };
             }
             let Some(bundle) = bundle else {
                 // No policy: cannot score. Fail per config (only under enforce).
@@ -186,7 +195,8 @@ pub fn inspect(
             // `action` (and, when the model is unavailable, to its `failBlock` —
             // honoured here because a copy is egress).
             let block = (decision.fingerprint && cfg.default_action == ClipboardAction::Block)
-                || detect::decide::ml_blocks_egress(verdict.ml.as_ref());
+                || detect::decide::ml_blocks_egress(verdict.ml.as_ref())
+                || (!verdict.inspection_complete() && cfg.fail_block);
             if decision.sensitive {
                 // Metadata only — never the copied text.
                 tracing::info!(
@@ -213,17 +223,17 @@ pub fn inspect(
                     .file_name()
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_else(|| path.display().to_string());
-                match detect::verdict(path, bundle) {
-                    Ok(mut v) => {
+                match detect::verdict_with_ml(path, bundle) {
+                    Ok(v) => {
                         // Same fusion as the text branch, per dropped file.
-                        v.ml = detect::decide::ml_for_path(path);
                         let decision = detect::decide(
                             &v,
                             &detect::Bands::new(cfg.block_at, cfg.coverage_block_at),
                         );
                         let b = (decision.fingerprint
                             && cfg.default_action == ClipboardAction::Block)
-                            || detect::decide::ml_blocks_egress(v.ml.as_ref());
+                            || detect::decide::ml_blocks_egress(v.ml.as_ref())
+                            || (!v.inspection_complete() && cfg.fail_block);
                         block = block || b;
                         if let Some(inc) = verdict_incident(&label, v, b, channel) {
                             incidents.push(inc);
@@ -256,7 +266,7 @@ pub fn inspect(
         }
         ClipboardPayload::Uninspected(note) => {
             tracing::debug!(note = %note, "clipboard payload uninspected — no incident");
-            ClipboardDecision::default()
+            ClipboardDecision { block: cfg.fail_block, incidents: Vec::new() }
         }
     }
 }
@@ -317,13 +327,9 @@ where
         let payload = watch::read_snapshot();
         let bundle = live.current();
         let decision = inspect(&payload, bundle.as_deref(), &cfg.clipboard);
-        for inc in decision.incidents {
-            report(inc);
-        }
-
-        if enforce && cfg.clipboard.enabled && decision.block {
+        if enforce && cfg.clipboard.enabled && decision.block && watch::sequence_number() == seq {
             let plan = enforce::plan(true, Some("Copy blocked by DLP policy".into()));
-            match enforce::apply(&plan, mode) {
+            match enforce::apply_for_sequence(&plan, mode, seq) {
                 Ok(enforce::ApplyOutcome::Executed(_)) => {
                     // Record the new sequence so we ignore our own echo.
                     guard.record_written(watch::sequence_number());
@@ -332,6 +338,8 @@ where
                 Err(e) => tracing::warn!(error = %e, "clipboard clear failed — degrading to audit"),
             }
         }
+        // Release the clipboard before a potentially slow incident sink.
+        for inc in decision.incidents { report(inc); }
     };
 
     if let Err(e) = watch::run_listener(&mut on_update) {

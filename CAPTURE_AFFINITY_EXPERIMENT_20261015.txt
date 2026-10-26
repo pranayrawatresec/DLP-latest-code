@@ -1,0 +1,104 @@
+DISPLAY-AFFINITY CAPTURE EXPERIMENT - 2026-10-15
+
+RESULT: WDA_EXCLUDEFROMCAPTURE blocked every capture path this project
+instruments by hand, on both the development host and the target VM. Cross-
+process affinity changes are refused, so the flag must be set by code running
+inside the window's own process.
+
+This is a mechanism measurement only. Nothing connects file sensitivity to the
+flag yet, and no agent change was made. It is not a screenshot-protection
+release and must not be reported as one.
+
+WHY THIS WAS MEASURED
+
+CAPTURE_LIVE_TEST_RESULTS_20261013.txt recorded a failed Win+Shift+S test: the
+Snipping Tool acquired its frame 15.5639 ms before the capture DLL loaded. That
+defect is structural. The agent discovers processes by polling and injects into
+each potential capturer after it starts, so it races every capture program and
+enumerates capture APIs it can never finish enumerating.
+
+Display affinity inverts that. The window holding the secret is excluded from
+composition, so the compositor never hands its pixels to any capturer, including
+implementations nobody enumerated.
+
+MEASUREMENT
+
+Host:   DESKTOP (development box), Windows 11 Pro build 26200
+Target: DESKTOP-1BT5V9D, Windows 10 Pro build 19045.6466
+
+                     control            protected
+  gdi_screen         VISIBLE 82.58%     ABSENT 0.00%      BLOCKED
+  printwindow        VISIBLE 82.58%     ABSENT 0.00%      BLOCKED
+  printwindow_full   VISIBLE 82.58%     ABSENT 0.00%      BLOCKED
+  dxgi_desktop       VISIBLE 82.58%     ABSENT 0.00%      BLOCKED
+  wgc_window         VISIBLE 82.58%     NO FRAME          BLOCKED
+  wgc_monitor        VISIBLE 82.58%     ABSENT 0.00%      BLOCKED
+
+Both machines returned 6 blocked, 0 leaked, 0 inconclusive. Figures above are
+the VM run; the host differed only in wgc_window's control (85.75%).
+
+wgc_window never received a frame at all: the operating system declines to
+produce one for an excluded window. wgc_monitor is the Snipping Tool shape -
+capture the whole display, then crop to the window - and the window is simply
+absent from the result.
+
+Cross-process SetWindowDisplayAffinity failed with ERROR_ACCESS_DENIED (5) on
+both machines, confirming the note in REMOTE_RUNNING_HOST_IMPLEMENTATION.txt.
+In-process code is required, so injection stays - retargeted from capturers
+(unbounded, unknown) to approved viewers (bounded, already modelled by
+trustedreaders).
+
+The VM run is unusually clean evidence because DLPAgent was Stopped/Disabled
+throughout, so the production hooks could not contaminate it. Earlier notes
+warned that live interactive runs can be contaminated that way.
+
+HARNESS CORRECTNESS
+
+The first scoring attempt asked whether the captured region was black and
+reported GDI and DXGI as leaks at 6.66% non-black. That was wrong. An excluded
+window is not painted black; it is omitted, so the capture shows whatever is
+behind it. Inspecting the actual image showed the terminal window behind the
+probe, not the probe.
+
+Scoring now counts the probe's own marker colour, RGB(255, 0, 255), which
+answers the only question that matters: did this window's pixels reach the
+capture. Every method is scored against an unprotected control captured the same
+way, because a path that cannot see an ordinary window here proves nothing about
+a protected one. The probe window is topmost; without that the screen-reading
+paths score the control as absent and the comparison becomes meaningless.
+
+WHAT THIS DOES NOT ESTABLISH
+
+- The probe is a single plain GDI window. Real viewers have multiple top-level
+  windows, child windows, menus and popups. Coverage of those is untested.
+- Viewers that cannot be injected (packaged, ACG/CFG-hardened, protected
+  processes) must fail closed by denying the open. Untested.
+- The owning process can clear its own flag. Detection and content revocation
+  are not implemented.
+- Hypervisor or host screenshots, kernel capture and cameras are out of scope,
+  as egress-channels.html already states.
+- One confirmation with a real Win+Shift+S by hand is still worth doing.
+
+REPRODUCING
+
+  tools\affinity-probe\build.cmd x64
+  tools\affinity-probe\run-affinity-experiment.ps1
+
+  affinity_probe.cpp  marker window; sets and reads back affinity;
+                      --set-remote tests the cross-process case
+  capture_probe.cpp   captures one window via GDI, PrintWindow (plain and
+                      PW_RENDERFULLCONTENT), DXGI duplication, and Windows
+                      Graphics Capture per window and per monitor
+  run-affinity-experiment.ps1  runs the protected and control pair and scores
+
+TARGET VM STATE OBSERVED DURING THIS WORK (READ-ONLY)
+
+DLPAgent is Stopped/Disabled, so that endpoint is currently unprotected. The
+r4 paired agent (3F2F178F...D38A340) and driver (F38AC05A...A5768DBC) are
+installed, with backup DLP-Capture-Domain-Backup-20261015-091415, 22 pending
+boot file replacements staged, no install-state.json, no SiPolicy.p7b and
+UMCI=0. That is the partial state resume-partial-install.ps1 targets. Whether
+the dlpflt minifilter is loaded was not determined: fltmc returned access
+denied under vmrun's filtered admin token.
+
+Nothing on the VM was changed by this experiment.

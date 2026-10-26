@@ -1,0 +1,116 @@
+CAPTURE DEBUGGING - 2026-10-13
+
+FOLLOW-UP: The cached-WGC discovery defect described below has now been fixed,
+regression tested and deployed. Protected Win+Shift+S acceptance subsequently
+FAILED: a timing trace confirmed frame acquisition before the hook DLL loaded.
+See CAPTURE_LIVE_TEST_RESULTS_20261013.txt for current results. The rest of this
+file is the historical pre-fix debugging record.
+
+RESULT: NOT READY TO CLAIM SCREENSHOT BLOCKING
+
+The user confirmed readable PUBLIC SCREENSHOT TEST text in a Win+Shift+S image
+under console Enforce v6. That remains a failed acceptance test. Debugging found
+a reproducible Windows Graphics Capture hook-discovery bypass and a snipping
+host crash. The exact call path that produced the user's earlier image has NOT
+been established by a successful trace. Do not present the bypass as a proven
+trace of that particular screenshot, or absence of an image as a passing test.
+
+WHAT WAS VERIFIED ON DESKTOP-1BT5V9D
+
+- The current agent receives console Enforce v6, with observer_ready=true,
+  reader_count=1 and restricted_sessions=[1]. No policy sync error.
+- Read-only inspection found the installed hook initialized (started=2), with
+  a readable, stable Enforce policy restricting its own session, in Notepad,
+  ScreenSketch, Explorer, ShellExperienceHost and ApplicationFrameHost.
+- The earlier AppContainer mapping permission problem is resolved in those
+  inspected processes. Their initialization state is not proof of API coverage.
+- The broad inventory still has failed injections. A generic last_error PID
+  does not identify the process that supplied the screenshot pixels.
+
+REPRODUCIBLE NATIVE HOOK GAP
+
+Source: dlp-agent/native/capture/capture_hook.cpp, hook_ro / ProtectPool / Modules.
+
+The WGC Create/CreateFreeThreaded hooks are discovered only after an intercepted
+RoGetActivationFactory request for Direct3D11CaptureFramePool. TryGetNextFrame is
+discovered only when a hooked pool creation returns a pool. The module watcher
+currently installs DXGI factory hooks; it does not discover WGC methods already
+in use. Cached WGC factories and existing pools can therefore miss protection.
+
+A small isolated test used the existing test build of the hook. It created a
+32x32 empty frame pool before instrumentation, then set Enforce with its own
+session restricted. No capture session was created and no screen pixels were
+acquired. Results on this Windows 10 VM:
+
+  Before instrumentation:                         S_OK, pool returned
+  Cached factory, Enforce restricted:              S_OK, pool returned
+  Preexisting pool TryGetNextFrame, restricted:     S_OK, no frame
+  Same cached factory after intercepted activation:E_ACCESSDENIED, no pool
+  Production hook also present in test process:    false
+
+Exit 10 in this probe means the bypass was reproduced, not a test harness crash.
+The host produced the same result. This proves a discovery/enforcement defect
+in the tested hook. It does not independently prove which API Snipping used in
+the user's earlier screenshot.
+
+SNIPPING HOST INSTABILITY
+
+Launching ms-screenclip: at 10:01:59 UTC started ScreenClippingHost PID 6616.
+The process inventory observed ScreenClipping.dll and dlp-capture.dll loaded.
+No new clipboard image was produced. Windows Application Error events reported
+ScreenClippingHost faults in ScreenClipping.dll at offset 0x1BBFD:
+
+  10:02:01 UTC  exception 0x80000003
+  10:02:04 UTC  exception 0xC000041D
+
+These are crash evidence, not successful clean enforcement. An Audit/Off control
+was not performed, so the crash is not conclusively attributed to the hook.
+A control attempt to close only the unchanged public Notepad fixture did not
+exit within three seconds. It was NOT forced closed; the control launch was
+skipped. The final status still showed one protected reader and Enforce v6.
+
+DEBUGGING SIDE EFFECTS AND FINAL STATE
+
+An attempted CDB trace failed during setup; a later attempt restarted Explorer
+and ShellExperienceHost. That was disclosed to the user. No successful call
+trace was obtained. Final verification found no CDB processes remaining.
+Notepad and the agent stayed running. No agent/kernel replacement, policy edit,
+re-enrollment, machine reboot or production source change was made in this
+debugging turn. Diagnostic programs and reports were created separately.
+
+Installed binary hashes verified unchanged:
+  agent: DDAECF4FC1863294C2D84B40B4B2BD314704921A3E7584AA1DB1C5C2E04B58D4
+  x64 hook: 164EF6AA20107F077055F9FCD9E98A09AF13CB9D2DA2273A774403B36BFF8D84
+  driver: 58B2C3CF4143C6EC0DAAE54C3441F52E833E5890FCA783B976C68998959E5CE0
+
+REQUIRED FOLLOW-UP BEFORE CALLING THIS FIXED
+
+1. Correct WGC discovery for cached factories and existing pools. Preserve
+   Off/Audit behavior and test policy transitions; replacing just the factory
+   request hook does not cover already-created pools.
+2. Diagnose the ScreenClippingHost failure with a controlled comparison. Do not
+   equate crashing a capture application with correct output sanitization.
+3. Retest actual Win+Shift+S output with a protected fixture, including tools
+   started before protection, tools started afterward, and repeated captures.
+   Validate readable pixels are absent and ordinary capture recovers afterward.
+4. Verify any rebuilt payloads and agent hash pins together before deployment.
+
+Capture scope still protects all files in configured protected directories.
+Fingerprint/ML-only capture gating and universal custom-tool coverage are not
+provided by this build.
+
+EVIDENCE
+
+D:\DLP_VM_TESTS\capture-path-debug-20261013\
+  cached-wgc-probe.cpp / build-probe.cmd / cached-probe-result.json
+  post-debug-state.json
+  observe-snip.json / observe-protocol.json
+  final-check.json
+  snip-without-reader.json
+  final-desktop.png
+
+Earlier live policy observations:
+D:\DLP_VM_TESTS\vm-recovery-20261013\capture-winshift-path.json
+
+Guest diagnostic folder (not installed as a service):
+C:\ProgramData\DLP-Capture-Debug-20261013

@@ -266,6 +266,30 @@ fn cache_hit_sensitivity_table() {
     reset_env();
 }
 
+#[test]
+fn partial_negatives_are_unknown_and_tail_changes_cannot_reuse_a_clean_result() {
+    let _g = env_lock();
+    reset_env();
+    let cache = install_cache("partial-negative");
+    mlpolicy::set_active(live_policy(&[("NUC", None)]));
+    let mut prediction = cached("PUB", 0.99);
+    prediction.truncated = true;
+    cache.put(VerdictCache::key_for(b"partial"), prediction).unwrap();
+    assert!(matches!(ml_from_cache(b"partial", "file.txt"), CacheOutcome::Miss));
+    let mut positive = cached("NUC", 0.99);
+    positive.truncated = true;
+    cache.put(VerdictCache::key_for(b"positive"), positive).unwrap();
+    assert!(matches!(ml_from_cache(b"positive", "file.txt"), CacheOutcome::Hit(m) if m.sensitive));
+    let mut first = vec![b'a'; 4 * 1024 * 1024];
+    let mut second = first.clone();
+    first.extend_from_slice(b"clean tail");
+    second.extend_from_slice(b"sensitive tail");
+    cache.put(VerdictCache::key_for(&first), cached("PUB", 0.99)).unwrap();
+    assert!(matches!(ml_from_cache(&first, "large.txt"), CacheOutcome::Hit(m) if !m.sensitive));
+    assert!(matches!(ml_from_cache(&second, "large.txt"), CacheOutcome::Miss));
+    reset_env();
+}
+
 // ==========================================================================
 // C2 — a policy change flips a HIT with NO reclassification
 // ==========================================================================

@@ -24,6 +24,8 @@ const TRUSTED_READERS_FILE: &str = "trusted-readers.json"; // sanctioned-reader 
 const READ_DENY_POLICY_FILE: &str = "read-deny-policy.json"; // endpoint read-deny policy (metadata)
 const CLIPBOARD_POLICY_FILE: &str = "clipboard-policy.json"; // endpoint clipboard policy (metadata)
 const ML_POLICY_FILE: &str = "ml-policy.json"; // endpoint ML classifier policy (metadata)
+const REMOTE_POLICY_FILE: &str = "remote-policy.json";
+const CAPTURE_POLICY_FILE: &str = "capture-policy.json";
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct AgentMeta {
@@ -226,6 +228,41 @@ impl Storage {
     /// Raw bytes of the last-persisted ML policy, or `None` when never synced.
     pub fn load_ml_policy(&self) -> Option<Vec<u8>> {
         std::fs::read(self.path(ML_POLICY_FILE)).ok()
+    }
+
+    pub fn store_remote_policy(&self, json: &[u8]) -> Result<()> {
+        anyhow::ensure!(json.len() <= 65536, "remote policy cache exceeds size limit");
+        std::fs::create_dir_all(&self.dir)?;
+        write_private(&self.path(REMOTE_POLICY_FILE), json).context("persisting remote policy")
+    }
+
+    /// Missing means never synced; corrupt/inaccessible is an error, never Off.
+    pub fn load_remote_policy(&self) -> Result<Option<Vec<u8>>> {
+        use std::io::Read;
+        let file = match std::fs::File::open(self.path(REMOTE_POLICY_FILE)) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).context("reading remote policy cache"),
+        };
+        let mut bytes = Vec::new(); file.take(65537).read_to_end(&mut bytes)?;
+        anyhow::ensure!(bytes.len() <= 65536, "remote policy cache exceeds size limit");
+        Ok(Some(bytes))
+    }
+    pub fn store_capture_policy(&self, json: &[u8]) -> Result<()> {
+        anyhow::ensure!(json.len() <= 65536, "capture policy cache exceeds size limit");
+        std::fs::create_dir_all(&self.dir)?;
+        write_private(&self.path(CAPTURE_POLICY_FILE), json).context("persisting capture policy")
+    }
+    pub fn load_capture_policy(&self) -> Result<Option<Vec<u8>>> {
+        use std::io::Read;
+        let file = match std::fs::File::open(self.path(CAPTURE_POLICY_FILE)) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).context("reading capture policy cache"),
+        };
+        let mut bytes = Vec::new(); file.take(65537).read_to_end(&mut bytes)?;
+        anyhow::ensure!(bytes.len() <= 65536, "capture policy cache exceeds size limit");
+        Ok(Some(bytes))
     }
 }
 

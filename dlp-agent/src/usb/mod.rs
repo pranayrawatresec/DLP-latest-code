@@ -262,7 +262,7 @@ pub fn run_monitor<R, S>(
                         Some(b) => audit::scan_and_seal_to_incident(
                             s,
                             usb.max_file_bytes,
-                            &|p: &Path| detect::verdict(p, b),
+                            &|p: &Path| detect::verdict_with_ml(p, b),
                             &va.device,
                             &usb.channel_label,
                             ev.mode,
@@ -296,7 +296,7 @@ pub fn run_monitor<R, S>(
                     settled,
                     SCAN_WORKERS,
                     usb.max_file_bytes,
-                    move |p| detect::verdict(p, &bundle),
+                    move |p| detect::verdict_with_ml(p, &bundle),
                     va.device.clone(),
                     ActionTaken::from(va.action),
                     usb.channel_label.clone(),

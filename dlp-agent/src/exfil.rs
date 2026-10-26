@@ -45,6 +45,29 @@ impl DlpExfilUpdate {
 // Size-lock: the kernel struct is 8 + 1024*4 = 4104 bytes.
 const _: () = assert!(core::mem::size_of::<DlpExfilUpdate>() == 8 + DLP_EXFIL_MSG_MAX * 4);
 
+/// Allowlist grants bind a PID to its Windows creation time. Unknown processes
+/// remain restricted in the driver; snapshots cannot erase a new process birth.
+pub const DLP_READER_VERSION: u32 = 0x5270_6C44;
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub struct ReaderGrant { pub pid: u32, pub reserved: u32, pub created: u64 }
+#[repr(C)]
+pub struct DlpReaderUpdate {
+    pub version: u32, pub allowlist: u32, pub count: u32, pub reserved: u32,
+    pub grants: [ReaderGrant; DLP_EXFIL_MSG_MAX],
+}
+impl DlpReaderUpdate {
+    pub fn new(allowlist: bool, grants: &[ReaderGrant]) -> Self {
+        let mut msg = Self { version: DLP_READER_VERSION, allowlist: allowlist as u32,
+            count: grants.len().min(DLP_EXFIL_MSG_MAX) as u32, reserved: 0,
+            grants: [ReaderGrant::default(); DLP_EXFIL_MSG_MAX] };
+        msg.grants[..msg.count as usize].copy_from_slice(&grants[..msg.count as usize]);
+        msg
+    }
+}
+const _: () = assert!(core::mem::size_of::<DlpReaderUpdate>() == 16 + 1024 * 16);
+pub struct ReaderSnapshot { pub restricted: Vec<u32>, pub grants: Vec<ReaderGrant> }
+
 // ---- Remote-session (RDP) read-deny push -----------------------------------
 pub const DLP_SESSION_VERSION: u32 = 0x5370_6C44; // 'D''l''p''S' — MUST match dlpflt.h
 pub const DLP_SESSION_MAX: usize = 64;
@@ -220,35 +243,35 @@ pub fn compute_untrusted_pids(
 
 /// Compute the untrusted-reader PID set from the split allow/deny matcher lists.
 /// Effective trust: a process is TRUSTED iff it matches an `allow` matcher AND
-/// matches NO `deny` matcher — so a deny-override wins over any allow (e.g. block
-/// Teams by name while `Microsoft Corporation` stays trusted for Office).
+/// matches NO `deny` matcher. An application's publisher, path and name
+/// constraints must all match; a publisher by itself does not grant access.
 ///
 /// `central` = the console list is AUTHORITATIVE (read-deny policy
 /// `readersAuthority = central`, #9). It changes only the EMPTY-ALLOW behaviour:
-///   * `central == false` (merge/legacy) — an empty allow list means "not
-///     configured", so push nothing (fail toward availability), as before.
+///   * `central == false` (merge/legacy) — an empty allow list leaves the legacy
+///     restricted-PID set empty. It still grants no application access; the
+///     driver's allowlist mode enforces pending permissions independently.
 ///   * `central == true` — an empty allow list is a deliberate "trust no
 ///     application" declaration, so EVERY non-agent process is untrusted
 ///     (fail-secure lockdown). A NON-empty allow list behaves identically either
 ///     way. Deny rules are always applied on top.
 #[cfg(windows)]
-pub fn compute_untrusted_pids(
+pub fn compute_untrusted_pids(self_pid: u32, allow: &[ReaderMatch], deny: &[ReaderMatch], central: bool) -> Option<Vec<u32>> {
+    compute_reader_snapshot(self_pid, allow, deny, central).map(|s| s.restricted)
+}
+
+#[cfg(windows)]
+pub fn compute_reader_snapshot(
     self_pid: u32,
     allow: &[ReaderMatch],
     deny: &[ReaderMatch],
     central: bool,
-) -> Option<Vec<u32>> {
+) -> Option<ReaderSnapshot> {
     use std::collections::HashSet;
 
-    // Empty-ALLOW handling depends on WHY it is empty (deny rules don't change it —
-    // an empty allow means nothing is trusted regardless of deny):
-    //   * merge/legacy (central == false): almost always "not configured / monitor
-    //     mode" — pushing every PID would deny sensitive reads system-wide, so push
-    //     nothing (fail toward AVAILABILITY) and warn to populate the list.
-    //   * central (central == true): an empty CENTRAL allowlist is an authoritative
-    //     "trust no application" — fall through so every non-agent process is
-    //     untrusted (fail-secure LOCKDOWN). The agent's own binary stays trusted
-    //     (own_exe below), so it never blocks itself.
+    // No allow rules means no application grants in either authority mode.
+    // Keep the legacy restricted-PID representation for blocklist compatibility;
+    // a missing PID never authorizes a read in the driver's allowlist mode.
     if allow.is_empty() {
         if central {
             tracing::warn!(
@@ -260,18 +283,17 @@ pub fn compute_untrusted_pids(
             // every identifiable process untrusted.
         } else {
             tracing::warn!(
-                "read-deny allowlist posture with an EMPTY sanctioned-reader list — pushing no \
-                 PIDs (populate the trusted-reader allowlist before it can enforce)"
+                "read-deny allowlist posture with an EMPTY sanctioned-reader list — no \
+                 application receives a read grant; configure the required application identities"
             );
-            return Some(Vec::new());
+            return Some(ReaderSnapshot { restricted: Vec::new(), grants: Vec::new() });
         }
     }
 
     // Enable SeDebugPrivilege once (best-effort): when the guard runs elevated /
     // as SYSTEM this lets `OpenProcess` identify SYSTEM- and higher-integrity
-    // processes (e.g. a remote-access tool's privileged helper). Without it those
-    // come back with an empty image path and are skipped — so they would never be
-    // pushed and never denied. No-op when not elevated.
+    // processes (e.g. a remote-access tool's privileged helper). An unidentified
+    // process receives no allowlist grant even without this privilege.
     use std::sync::atomic::{AtomicBool, Ordering};
     static SEDEBUG_OK: AtomicBool = AtomicBool::new(false);
     {
@@ -287,8 +309,8 @@ pub fn compute_untrusted_pids(
                 );
             } else {
                 tracing::warn!(
-                    "guard is NOT elevated — SeDebugPrivilege was not granted; SYSTEM/high-\
-                     integrity processes cannot be identified and will NOT be enforced. Run the \
+                    "guard is NOT elevated — SeDebugPrivilege was not granted; unidentified \
+                     SYSTEM/high-integrity processes cannot receive application grants. Run the \
                      guard as the LocalSystem service (run-endpoint) in production."
                 );
             }
@@ -300,20 +322,16 @@ pub fn compute_untrusted_pids(
     let has_pub_allow = allow.iter().any(ReaderMatch::needs_publisher);
     let has_pub_deny = deny.iter().any(ReaderMatch::needs_publisher);
 
-    // Auto-sanction the agent's OWN installed binary, independent of the admin
-    // allowlist. Sibling agent processes (notably the usb-monitor sealer, which
-    // legitimately reads files to seal them) run the SAME binary as a different
-    // subcommand → same image path. Without this they'd be untrusted and the
-    // driver would deny the very reads the sealer needs, breaking encrypt-on-write.
-    let own_exe = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.to_str().map(str::to_owned));
-
+    // The connected service is exempt in the driver. Helpers receive explicit
+    // creation-time grants from the supervisor; sharing the agent's image path
+    // does not authorize an arbitrary scan/classify/browser-host invocation.
     let mut set: HashSet<u32> = HashSet::new();
+    let mut grants = Vec::new();
+    let mut signers_this_scan = std::collections::HashMap::new();
 
     // Enumeration failure must NOT clear the driver's set (the push is a full
-    // replace). Signal it (None) so the pusher RETAINS the previous set — fail
-    // secure, never drop protection on a transient glitch.
+    // replace). None tells the pusher to revoke grants in allowlist mode;
+    // blocklist mode retains its existing restrictions.
     let processes = match enumerate_processes_with_image() {
         Some(p) => p,
         None => return None,
@@ -321,7 +339,7 @@ pub fn compute_untrusted_pids(
 
     let mut unidentifiable: u32 = 0;
     // Every process that is NOT sanctioned → untrusted (deny-by-default).
-    for (pid, image) in processes {
+    for (pid, image, created) in processes {
         if skip(pid) {
             continue;
         }
@@ -329,19 +347,13 @@ pub fn compute_untrusted_pids(
         // unidentifiable process is, by definition, not sanctioned. When the guard
         // is elevated, an unopenable process is genuinely protected/PPL (rare and
         // suspicious) → treat as UNTRUSTED (fail secure). When NOT elevated we
-        // cannot tell a benign SYSTEM service from a tool and pushing them all
-        // would deny the OS — so we skip them here, and the loud not-elevated
-        // warning above is the signal to fix the deployment.
+        // cannot tell a benign SYSTEM service from a tool, so omit it from this
+        // legacy PID list. It still receives no grant in driver allowlist mode.
         if image.is_empty() {
             unidentifiable += 1;
             if elevated {
                 set.insert(pid);
             }
-            continue;
-        }
-
-        // The agent's own binary (main guard + the sealer sibling) is always trusted.
-        if own_exe.as_deref().is_some_and(|own| image.eq_ignore_ascii_case(own)) {
             continue;
         }
 
@@ -366,8 +378,11 @@ pub fn compute_untrusted_pids(
         // Resolve the Authenticode signer at most once, and only when it can still
         // change the verdict: a publisher DENY could override even a cheap allow, or
         // (when not cheap-allowed) a publisher ALLOW could trust it. Cached per image.
-        let need_signer = has_pub_deny || (!cheap_allowed && has_pub_allow);
-        let publisher = if need_signer { cached_publisher(&image) } else { None };
+        let need_signer = deny.iter().any(|r| r.needs_publisher() && r.could_match_image(&image))
+            || (!cheap_allowed && allow.iter().any(|r| r.needs_publisher() && r.could_match_image(&image)));
+        let publisher = if need_signer {
+            signers_this_scan.entry(image.clone()).or_insert_with(|| cached_publisher(&image)).clone()
+        } else { None };
 
         // Publisher deny-override.
         if has_pub_deny
@@ -382,6 +397,7 @@ pub fn compute_untrusted_pids(
 
         // Trusted if allowed by a cheap rule or a publisher rule (and not denied above).
         if cheap_allowed {
+            if created != 0 { grants.push(ReaderGrant { pid, created, reserved: 0 }); }
             continue;
         }
         if has_pub_allow
@@ -390,6 +406,7 @@ pub fn compute_untrusted_pids(
                 .filter(|r| r.needs_publisher())
                 .any(|r| r.matches(&image, publisher.as_deref()))
         {
+            if created != 0 { grants.push(ReaderGrant { pid, created, reserved: 0 }); }
             continue;
         }
 
@@ -401,8 +418,8 @@ pub fn compute_untrusted_pids(
     // run the blocklist-style remote-tool / hypervisor-module scan here: it is
     // redundant (an un-allowlisted tool/VM worker is already flagged) and the
     // per-process module walk is O(processes x modules), which pushed the refresh
-    // cycle to ~25 s. Dropping it keeps the cycle ~1-2 s so a new untrusted
-    // process is denied almost immediately. (If a site allowlists a remote tool
+    // cycle to ~25 s. Dropping it keeps grant refreshes responsive; a new process
+    // is already restricted before any scan approves it. (If a site allowlists a remote tool
     // or VM host, that is an explicit trust decision — don't.)
 
     if unidentifiable > 0 {
@@ -414,7 +431,7 @@ pub fn compute_untrusted_pids(
         );
     }
 
-    Some(set.into_iter().collect())
+    Some(ReaderSnapshot { restricted: set.into_iter().collect(), grants })
 }
 
 /// The SESSION IDs of every **remote (RDP) session**. The pusher ships these to the
@@ -527,16 +544,16 @@ fn enable_debug_privilege() -> bool {
     }
 }
 
-/// Enumerate every process as `(pid, full_image_path)`. A process we cannot open
-/// (protected / exited) yields an EMPTY path — the caller treats that as "cannot
-/// identify ⇒ do not push" (fail toward availability). Windows-only.
+/// Enumerate `(pid, full_image_path, creation_time)`. A process we cannot open
+/// (protected / exited) yields an empty path and cannot receive an allowlist
+/// grant. Windows-only.
 #[cfg(windows)]
-fn enumerate_processes_with_image() -> Option<Vec<(u32, String)>> {
+pub(crate) fn enumerate_processes_with_image() -> Option<Vec<(u32, String, u64)>> {
     use windows::core::PWSTR;
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::ProcessStatus::EnumProcesses;
     use windows::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+        GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
@@ -574,8 +591,14 @@ fn enumerate_processes_with_image() -> Option<Vec<(u32, String)>> {
         if pid == 0 {
             continue;
         }
+        let mut created = 0u64;
         let image = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
             Ok(handle) => {
+                let mut birth = windows::Win32::Foundation::FILETIME::default();
+                let mut exit = birth; let mut kernel = birth; let mut user = birth;
+                if unsafe { GetProcessTimes(handle, &mut birth, &mut exit, &mut kernel, &mut user) }.is_ok() {
+                    created = ((birth.dwHighDateTime as u64) << 32) | birth.dwLowDateTime as u64;
+                }
                 let mut buf = vec![0u16; 1024];
                 let mut size = buf.len() as u32;
                 let r = unsafe {
@@ -597,14 +620,21 @@ fn enumerate_processes_with_image() -> Option<Vec<(u32, String)>> {
             }
             Err(_) => String::new(), // access denied (protected) / gone → unidentifiable
         };
-        out.push((pid, image));
+        out.push((pid, image, created));
     }
     Some(out)
 }
 
+/// `(pid, full_image_path)` of every running process; an unreadable one has an
+/// empty path. For naming a pid in audit logs from outside this library.
+#[cfg(windows)]
+pub fn process_images() -> Vec<(u32, String)> {
+    enumerate_processes_with_image().unwrap_or_default().into_iter()
+        .map(|(pid, image, _)| (pid, image)).collect()
+}
+
 /// Process-wide cache of image-path → Authenticode publisher (signer subject
-/// CN). A binary's signature does not change, so we verify each distinct image
-/// at most once. `None` = unsigned / untrusted / unverifiable (fail-safe: a
+/// CN), bound to the executable's complete digest. `None` means unverifiable (a
 /// publisher rule then does NOT sanction it). Windows-only.
 #[cfg(windows)]
 fn cached_publisher(image_path: &str) -> Option<String> {
@@ -614,12 +644,15 @@ fn cached_publisher(image_path: &str) -> Option<String> {
 
     // Bound the cache so a process spawning many uniquely-named binaries (e.g.
     // random temp paths) can't grow it without limit. A flat cap + clear is enough
-    // here — this is a verify-once accelerator, not a correctness store. (NOTE:
-    // keyed on path only, so a binary swapped at a cached path keeps its old
-    // verdict until the cap clears; keying on file identity is a follow-up.)
+    // here — a replacement at the same path has a different digest.
     const CACHE_CAP: usize = 4096;
 
-    let key = image_path.to_ascii_lowercase();
+    use sha2::{Digest, Sha256};
+    let (bytes, complete) = crate::detect::streams::read(std::path::Path::new(image_path), 64 * 1024 * 1024).ok()?;
+    if !complete { return None; }
+    let digest = Sha256::digest(&bytes);
+    let key = format!("{}:{:x}", image_path.to_ascii_lowercase(), digest);
+    drop(bytes);
     if let Ok(mut guard) = CACHE.lock() {
         let map = guard.get_or_insert_with(HashMap::new);
         if let Some(hit) = map.get(&key) {
@@ -629,11 +662,13 @@ fn cached_publisher(image_path: &str) -> Option<String> {
             map.clear();
         }
         let publisher = authenticode_publisher(image_path);
+        let (after, complete) = crate::detect::streams::read(std::path::Path::new(image_path), 64 * 1024 * 1024).ok()?;
+        if !complete { return None; }
+        if Sha256::digest(&after) != digest { return None; }
         map.insert(key, publisher.clone());
         publisher
     } else {
-        // Poisoned lock (a prior panic): compute without caching rather than fail.
-        authenticode_publisher(image_path)
+        None
     }
 }
 
@@ -653,7 +688,7 @@ fn cached_publisher(image_path: &str) -> Option<String> {
 ///
 /// Every handle is released on every path. Windows-only.
 #[cfg(windows)]
-fn authenticode_publisher(image_path: &str) -> Option<String> {
+pub(crate) fn authenticode_publisher(image_path: &str) -> Option<String> {
     // 1) Embedded signature.
     if file_signature_is_trusted(image_path) {
         if let Some(p) = signer_display_name(image_path) {
@@ -662,6 +697,19 @@ fn authenticode_publisher(image_path: &str) -> Option<String> {
     }
     // 2) System catalog (catalog-signed OS binaries).
     catalog_publisher(image_path)
+}
+
+/// Supplemental remote-host recognition only. Do not fetch certificate URLs
+/// or enumerate system catalogs on the background host-identity worker. An
+/// unavailable offline trust chain leaves a renamed image unrecognized; this
+/// function grants no reader permission and is not used by reader allowlists.
+#[cfg(windows)]
+pub(crate) fn embedded_authenticode_publisher_offline(image_path: &str) -> Option<String> {
+    if file_signature_is_trusted_with_network(image_path, false) {
+        signer_display_name(image_path)
+    } else {
+        None
+    }
 }
 
 /// Resolve the publisher of a **catalog-signed** file: hash the file, find the
@@ -781,12 +829,17 @@ fn catalog_publisher(image_path: &str) -> Option<String> {
 /// when the file has a valid, trusted Authenticode signature.
 #[cfg(windows)]
 fn file_signature_is_trusted(image_path: &str) -> bool {
+    file_signature_is_trusted_with_network(image_path, true)
+}
+
+#[cfg(windows)]
+fn file_signature_is_trusted_with_network(image_path: &str, allow_network: bool) -> bool {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Security::WinTrust::{
         WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_FILE_INFO,
         WINTRUST_DATA_0, WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE,
-        WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+        WTD_STATEACTION_VERIFY, WTD_UI_NONE, WTD_CACHE_ONLY_URL_RETRIEVAL,
     };
 
     let wide: Vec<u16> = image_path.encode_utf16().chain(std::iter::once(0)).collect();
@@ -807,6 +860,7 @@ fn file_signature_is_trusted(image_path: &str) -> bool {
         dwUnionChoice: WTD_CHOICE_FILE,
         Anonymous: WINTRUST_DATA_0 { pFile: &mut file_info },
         dwStateAction: WTD_STATEACTION_VERIFY,
+        dwProvFlags: if allow_network { Default::default() } else { WTD_CACHE_ONLY_URL_RETRIEVAL },
         ..Default::default()
     };
 
@@ -1183,7 +1237,7 @@ mod tests {
         // 3) Sample of live processes: (pid, publisher, image).
         eprintln!("[probe] --- live processes (up to 20) ---");
         let mut shown = 0;
-        for (pid, image) in enumerate_processes_with_image().unwrap_or_default() {
+        for (pid, image, _) in enumerate_processes_with_image().unwrap_or_default() {
             if image.is_empty() {
                 continue;
             }

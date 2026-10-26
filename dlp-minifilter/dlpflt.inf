@@ -15,7 +15,7 @@ Signature   = "$Windows NT$"
 Class       = "ContentScreener"
 ClassGuid   = {3e3f0674-c83c-4558-bb26-9820e1eba5c5}
 Provider    = %ProviderName%
-DriverVer = 08/25/2026,1.0.0.0
+DriverVer = 10/15/2026,1.0.0.0
 CatalogFile = dlpflt.cat
 PnpLockDown = 1
 
@@ -119,4 +119,5 @@ DiskName        = "DLP Minifilter Install Disk"
 DefaultInstance = "DlpFlt Instance"
 InstanceName    = "DlpFlt Instance"
 Altitude        = "265000"
+
 

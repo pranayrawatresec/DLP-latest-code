@@ -115,10 +115,20 @@ static SHARED: RwLock<Option<Arc<Shared>>> = RwLock::new(None);
 /// that unloads the engine — can install or drop the cache without owning the
 /// worker.
 pub fn set_verdict_cache(cache: Option<Arc<VerdictCache>>) {
+    if let Err(error) = try_set_verdict_cache(cache) {
+        tracing::warn!(error=%error, "ML cache publication deferred; retaining active cache");
+    }
+}
+pub fn try_set_verdict_cache(cache: Option<Arc<VerdictCache>>) -> Result<()> {
+    let prior = verdict_cache();
+    if prior.as_ref().zip(cache.as_ref()).is_some_and(|(a, b)| Arc::ptr_eq(a, b)) ||
+        (prior.is_none() && cache.is_none()) { return Ok(()); }
+    let _publication = crate::readstate::begin(true)?;
     match CACHE.write() {
         Ok(mut w) => *w = cache,
         Err(e) => *e.into_inner() = cache,
     }
+    Ok(())
 }
 
 /// The process-wide verdict cache, if one has been published.
@@ -200,15 +210,20 @@ struct Job {
     /// The driver's ≤4 MiB prefix, COPIED out of the message loop's reusable
     /// buffer before it is handed here (contract P3).
     content: Vec<u8>,
+    path: Option<std::path::PathBuf>,
     /// Basename only — extraction picks its format from the extension. Never a
     /// full path, and never logged.
     filename: String,
     /// The file was longer than the hashed prefix. Reporting only (C2).
     truncated: bool,
+    /// Short on-demand reads can overtake bulk discovery, without changing
+    /// content coverage or the resulting prediction.
+    urgent: bool,
 }
 
 struct Inner {
     q: VecDeque<Job>,
+    urgent_burst: usize,
     /// Keys queued or in flight — the in-flight dedupe (a file read in a loop is
     /// classified once).
     pending: HashSet<CacheKey>,
@@ -217,6 +232,8 @@ struct Inner {
     /// never a decision input.
     barren: HashSet<CacheKey>,
     barren_order: VecDeque<CacheKey>,
+    partial: HashSet<CacheKey>,
+    barren_version: String,
     /// Running total of `Job::content` bytes sitting in `q`. Maintained on every
     /// push and pop so the budget check is O(1) on the enqueue path, which runs
     /// on the kguard message loop and must not walk the queue.
@@ -298,6 +315,7 @@ pub fn open_and_start(
     stop: Option<Arc<AtomicBool>>,
 ) -> Result<Arc<VerdictCache>> {
     let cache = Arc::new(VerdictCache::open(dir, max_entries)?);
+    try_set_verdict_cache(Some(cache.clone()))?;
     start(cache.clone(), capacity, stop);
     Ok(cache)
 }
@@ -305,7 +323,10 @@ pub fn open_and_start(
 /// Publish `cache` process-wide and start the single background classifier on
 /// it. Calling it twice is a no-op with a warning — one worker, by design.
 pub fn start(cache: Arc<VerdictCache>, capacity: usize, stop: Option<Arc<AtomicBool>>) {
-    set_verdict_cache(Some(cache.clone()));
+    if let Err(error) = try_set_verdict_cache(Some(cache.clone())) {
+        tracing::warn!(error=%error, "ML worker start deferred because cache publication was rejected");
+        return;
+    }
 
     {
         let existing = match SHARED.read() {
@@ -322,9 +343,12 @@ pub fn start(cache: Arc<VerdictCache>, capacity: usize, stop: Option<Arc<AtomicB
     let s = Arc::new(Shared {
         inner: Mutex::new(Inner {
             q: VecDeque::new(),
+            urgent_burst: 0,
             pending: HashSet::new(),
             barren: HashSet::new(),
             barren_order: VecDeque::new(),
+            partial: HashSet::new(),
+            barren_version: String::new(),
             queued_bytes: 0,
             shutdown: false,
         }),
@@ -403,18 +427,37 @@ pub fn enqueue_keyed(
     filename: String,
     truncated: bool,
 ) -> bool {
+    enqueue_job(key, content, filename, truncated, None, false)
+}
+
+pub fn enqueue_read_path(key: CacheKey, path: std::path::PathBuf, filename: String, size: u64) -> bool {
+    enqueue_job(key, Vec::new(), filename, false, Some(path), size <= 64 * 1024)
+}
+
+pub fn enqueue_read_bytes(key: CacheKey, content: Vec<u8>, filename: String, truncated: bool) -> bool {
+    let urgent = !truncated && content.len() <= 64 * 1024;
+    enqueue_job(key, content, filename, truncated, None, urgent)
+}
+
+fn enqueue_job(key: CacheKey, content: Vec<u8>, filename: String, truncated: bool, path: Option<std::path::PathBuf>, urgent: bool) -> bool {
     let s = match shared() {
         Some(s) => s,
         None => return false,
     };
 
     let mut dropped_oldest = false;
+    let version = model_version_for_cache();
     {
         let mut g = s.inner.lock().unwrap_or_else(|p| p.into_inner());
         if g.shutdown {
             return false;
         }
+        refresh_barren(&mut g, &version);
+        if g.partial.contains(&key) && verdict_cache().and_then(|c| c.get(&key, &version)).is_none() {
+            g.partial.remove(&key); g.barren.remove(&key); g.barren_order.retain(|k| *k != key);
+        }
         if g.pending.contains(&key) || g.barren.contains(&key) {
+            if urgent { promote_read(&mut g, key); }
             s.deduped.fetch_add(1, Ordering::Relaxed);
             return false;
         }
@@ -435,7 +478,8 @@ pub fn enqueue_keyed(
             return false;
         }
 
-        // Full ⇒ drop the OLDEST (contract P3). Newer bytes are the ones a user
+        // Full => drop the oldest bulk job, or oldest read if all are urgent.
+        // Newer bytes are the ones a user
         // is actually waiting on; the dropped one will be re-offered by its next
         // read, because a NOVERDICT/miss caches nothing in the driver either.
         //
@@ -445,7 +489,10 @@ pub fn enqueue_keyed(
         while (g.q.len() >= s.capacity || g.queued_bytes + size > s.max_queued_bytes)
             && !g.q.is_empty()
         {
-            if let Some(old) = g.q.pop_front() {
+            // Preserve a waiting short read ahead of bulk discovery. The
+            // oldest bulk job is retried by the existing coverage producers.
+            let index = g.q.iter().position(|j| !j.urgent).unwrap_or(0);
+            if let Some(old) = g.q.remove(index) {
                 g.queued_bytes = g.queued_bytes.saturating_sub(old.content.len());
                 g.pending.remove(&old.key);
                 dropped_oldest = true;
@@ -453,7 +500,7 @@ pub fn enqueue_keyed(
         }
         g.pending.insert(key);
         g.queued_bytes += size;
-        g.q.push_back(Job { key, content, filename, truncated });
+        g.q.push_back(Job { key, content, filename, truncated, path, urgent });
     }
     s.cv.notify_one();
 
@@ -461,11 +508,11 @@ pub fn enqueue_keyed(
         let n = s.dropped.fetch_add(1, Ordering::Relaxed) + 1;
         // Counts only. A dropped job is lost COVERAGE, so this is warn-level:
         // it means files are being read faster than they can be classified.
-        tracing::warn!(
+        if n == 1 || n % 256 == 0 { tracing::warn!(
             dropped = n,
             capacity = s.capacity,
             "ml classify queue full — dropped the oldest pending classification"
-        );
+        ); }
     }
     s.queued.fetch_add(1, Ordering::Relaxed);
     true
@@ -573,6 +620,7 @@ pub fn drain_for_test(timeout: Duration) -> bool {
 }
 
 fn worker_loop(s: Arc<Shared>, cache: Arc<VerdictCache>) {
+    crate::background::lower_priority();
     loop {
         let job = {
             let mut g = s.inner.lock().unwrap_or_else(|p| p.into_inner());
@@ -581,7 +629,7 @@ fn worker_loop(s: Arc<Shared>, cache: Arc<VerdictCache>) {
                     tracing::info!("ml classify worker stopping");
                     return;
                 }
-                if let Some(j) = g.q.pop_front() {
+                if let Some(j) = next_job(&mut g) {
                     // Keep the byte budget honest: the bytes leave the queue here.
                     g.queued_bytes = g.queued_bytes.saturating_sub(j.content.len());
                     break j;
@@ -595,13 +643,15 @@ fn worker_loop(s: Arc<Shared>, cache: Arc<VerdictCache>) {
         };
 
         let key = job.key;
+        let generation = model_version_for_cache();
         let outcome = classify_job(&s, &cache, job);
 
         {
             let mut g = s.inner.lock().unwrap_or_else(|p| p.into_inner());
             g.pending.remove(&key);
-            if matches!(outcome, Outcome::Barren) {
+            if g.barren_version == generation && matches!(outcome, Outcome::Barren | Outcome::StoredPartial) {
                 remember_barren(&mut g, key);
+                if matches!(outcome, Outcome::StoredPartial) { g.partial.insert(key); }
             }
         }
 
@@ -614,9 +664,30 @@ fn worker_loop(s: Arc<Shared>, cache: Arc<VerdictCache>) {
     }
 }
 
+fn promote_read(g: &mut Inner, key: CacheKey) {
+    if let Some(job) = g.q.iter_mut().find(|job| job.key == key) {
+        job.urgent = true;
+    }
+}
+
+fn next_job(g: &mut Inner) -> Option<Job> {
+    // Three short reads, then one older bulk job when available. Bulk coverage
+    // retains progress even with continuous interactive demand.
+    let index = if g.urgent_burst < 3 {
+        g.q.iter().position(|j| j.urgent)
+    } else {
+        g.q.iter().position(|j| !j.urgent)
+    }.unwrap_or(0);
+    let job = g.q.remove(index)?;
+    g.urgent_burst = if job.urgent { g.urgent_burst.saturating_add(1) } else { 0 };
+    Some(job)
+}
+
 enum Outcome {
     /// An entry was written.
     Stored,
+    /// Partial prediction retained as UNKNOWN, without retrying identical work.
+    StoredPartial,
     /// No answer, and none is possible from these bytes.
     Barren,
     /// No answer, but the model might give one later (not loaded yet, load
@@ -626,20 +697,34 @@ enum Outcome {
 
 /// extract → classify → put. A failure at any step writes NOTHING (F2).
 fn classify_job(s: &Arc<Shared>, cache: &Arc<VerdictCache>, job: Job) -> Outcome {
-    let text = match crate::detect::extract_text(&job.content, &job.filename) {
-        Ok(e) => e.text,
+    let mut job = job;
+    if let Some(path) = job.path.take() {
+        let read = match super::cache::read_for_classification(&path, 64 * 1024 * 1024) {
+            Ok(read) => read, Err(_) => return Outcome::Transient,
+        };
+        if read.key != job.key || read.truncated { return Outcome::Transient; }
+        job.content = read.content;
+        job.truncated = false;
+    }
+    crate::detect::fullcache::classify(&job.content, &job.filename, !job.truncated);
+    let (text, complete) = match crate::detect::extract_text(&job.content, &job.filename) {
+        Ok(e) => (e.text, e.complete),
         // Unextractable content (an image, an encrypted archive) is an outcome,
         // not a fault — exactly as `decide::ml_for_bytes` treats it.
         Err(_) => {
             s.unextractable.fetch_add(1, Ordering::Relaxed);
-            return Outcome::Barren;
+            return if job.truncated { Outcome::Transient } else { Outcome::Barren };
         }
     };
 
+    if cache.get(&job.key, &model_version_for_cache()).is_some_and(|v| !v.truncated) {
+        return Outcome::Stored;
+    }
     match super::classify(&text) {
         Ok(p) => {
             let version = model_version_for_cache();
-            let verdict = CachedVerdict::from_prediction(&p, &version, job.truncated);
+            let model_complete = super::engine::active().is_some_and(|engine| engine.covers_text(&text));
+            let verdict = CachedVerdict::from_prediction(&p, &version, job.truncated || !complete || !model_complete);
             match cache.put(job.key, verdict) {
                 Ok(()) => {
                     s.classified.fetch_add(1, Ordering::Relaxed);
@@ -652,7 +737,7 @@ fn classify_job(s: &Arc<Shared>, cache: &Arc<VerdictCache>, job: Job) -> Outcome
                         tokens = p.tokens,
                         "background classification cached"
                     );
-                    Outcome::Stored
+                    if job.truncated || !complete || !model_complete { Outcome::StoredPartial } else { Outcome::Stored }
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "ml verdict cache put failed");
@@ -676,12 +761,19 @@ fn classify_job(s: &Arc<Shared>, cache: &Arc<VerdictCache>, job: Job) -> Outcome
     }
 }
 
+fn refresh_barren(g: &mut Inner, version: &str) {
+    if g.barren_version != version {
+        g.barren.clear(); g.barren_order.clear(); g.partial.clear();
+        g.barren_version = version.to_owned();
+    }
+}
 fn remember_barren(g: &mut Inner, key: CacheKey) {
     if g.barren.insert(key) {
         g.barren_order.push_back(key);
         while g.barren_order.len() > MAX_BARREN {
             if let Some(old) = g.barren_order.pop_front() {
                 g.barren.remove(&old);
+                g.partial.remove(&old);
             }
         }
     }
@@ -700,9 +792,12 @@ mod tests {
         // without racing the process-wide singleton other tests may own.
         let inner = Inner {
             q: VecDeque::new(),
+            urgent_burst: 0,
             pending: HashSet::new(),
             barren: HashSet::new(),
             barren_order: VecDeque::new(),
+            partial: HashSet::new(),
+            barren_version: String::new(),
             queued_bytes: 0,
             shutdown: false,
         };
@@ -736,8 +831,10 @@ mod tests {
             g.q.push_back(Job {
                 key,
                 content: vec![i],
+                path: None,
                 filename: "f.txt".into(),
                 truncated: false,
+                urgent: false,
             });
         }
         assert_eq!(g.q.len(), 2, "capacity is a hard bound");
@@ -751,19 +848,26 @@ mod tests {
     fn barren_set_is_bounded_fifo() {
         let mut g = Inner {
             q: VecDeque::new(),
+            urgent_burst: 0,
             pending: HashSet::new(),
             barren: HashSet::new(),
             barren_order: VecDeque::new(),
+            partial: HashSet::new(),
+            barren_version: String::new(),
             queued_bytes: 0,
             shutdown: false,
         };
         let first = VerdictCache::key_for(b"first");
         remember_barren(&mut g, first);
+        g.partial.insert(first);
         for i in 0..MAX_BARREN {
             remember_barren(&mut g, VerdictCache::key_for(format!("k{i}").as_bytes()));
         }
         assert_eq!(g.barren.len(), MAX_BARREN);
         assert!(!g.barren.contains(&first), "the oldest key is evicted first");
+        assert!(!g.partial.contains(&first), "partial deduplication must be bounded too");
+        refresh_barren(&mut g, "new-model");
+        assert!(g.barren.is_empty() && g.partial.is_empty(), "a new model must be allowed to inspect again");
     }
 
     #[test]
@@ -771,5 +875,20 @@ mod tests {
         // The process-wide worker is not started in unit tests.
         assert!(!enqueue(b"anything".to_vec(), "f.txt".into()));
         assert_eq!(stats(), QueueStats::default());
+    }
+
+    #[test]
+    fn on_demand_promotion_preserves_bulk_progress_and_exact_jobs() {
+        let mut g = Inner { q: VecDeque::new(), urgent_burst: 0,
+            pending: HashSet::new(), barren: HashSet::new(), barren_order: VecDeque::new(),
+            partial: HashSet::new(), barren_version: String::new(), queued_bytes: 0, shutdown: false };
+        for i in 0..6u8 {
+            g.q.push_back(Job { key: VerdictCache::key_for(&[i]), content: vec![i], path: None,
+                filename: "f.txt".into(), truncated: false, urgent: false });
+        }
+        for i in 2..6u8 { promote_read(&mut g, VerdictCache::key_for(&[i])); }
+        let selected: Vec<u8> = std::iter::from_fn(|| next_job(&mut g)).map(|j| j.content[0]).collect();
+        assert_eq!(selected, vec![2, 3, 4, 0, 5, 1], "short reads overtake bulk, which receives a regular turn");
+        assert!(g.q.is_empty());
     }
 }

@@ -1,0 +1,112 @@
+CAPTURE CACHED-WGC FIX - 2026-10-13
+
+CURRENT RESULT
+
+FOLLOW-UP LIVE TEST: FAILED. The VM was unlocked and actual Win+Shift+S captures
+still contained readable protected text. ETW confirmed frame acquisition before
+the hook DLL loaded. See CAPTURE_LIVE_TEST_RESULTS_20261013.txt. The cached-WGC
+regressions below passed, but they do not resolve this process-start race. The
+remaining text records the earlier build/deployment state before live testing.
+
+The reproduced cached Windows Graphics Capture (WGC) discovery bypass is fixed
+in source, tested and deployed to DESKTOP-1BT5V9D. Actual protected Win+Shift+S
+acceptance remains PENDING: after the update reboot the VM is at its lock
+screen. Sign-in is needed to complete the desktop test. This is not evidence
+that the user's readable Snipping Tool screenshot is now prevented.
+
+The previous ScreenClippingHost crash is still unresolved. A subsequent test
+with the old production build successfully produced a cropped image containing
+readable PUBLIC SCREENSHOT TEST text, without a new crash. Its output was
+saved as before-fix-snip.png. The cached-WGC defect was independently reproduced;
+it has not been proven to be the exact path used by that Snipping Tool capture.
+
+CODE CORRECTIONS
+
+1. Discover and instrument WGC factory and frame-pool method implementations
+   even when an application cached its factory/pool before DLL injection.
+   Discovery uses an empty 1x1 free-threaded pool and never starts a capture
+   session or acquires screen pixels. Only that internal discovery thread may
+   create its probe under a restricted policy; application calls still enforce.
+2. Discover WGC after GraphicsCapture.dll loads, including while policy is Off,
+   so later Off/Audit/Enforce transitions apply to those shared implementations.
+3. Preserve DXGI device creation in Session 0 when adapter output enumeration
+   reports DXGI_ERROR_NOT_CURRENTLY_AVAILABLE. Use the base IDXGIFactory API so
+   discovery also handles factories exposing that interface. Other unexpected
+   enumeration/instrumentation errors retain their existing failure behavior.
+4. Add dedicated x64/x86 cached-object and late-load regression fixtures, and
+   regenerate the production native hash pins before rebuilding the Rust agent.
+
+Source: dlp-agent\native\capture\capture_hook.cpp
+Tests:  dlp-agent\native\capture\capture_cached_wgc_tests.cpp
+Build:  dlp-agent\native\capture\build.cmd
+Pins:   dlp-agent\src\capture\native-pins.json
+
+VALIDATION
+
+- Both architectures built successfully with /W4 /WX.
+- Release Rust agent build succeeded.
+- Host: six native scenarios passed, 232 checks total (38 existing API/policy
+  checks plus 39 cached-WGC and 39 late-load checks, for each architecture).
+- Windows 10 VM, isolated Session 0: all four cached/late-load scenarios passed,
+  156 checks total. These tests use empty pools, not captured desktop frames.
+- The desktop/GDI fixture requires an interactive desktop. Its Session 0 result
+  is not an acceptance result. Live interactive test DLL runs can be contaminated
+  by the production agent injecting its own DLL; those results are not counted
+  as independent final regression passes.
+- Verified all six installed production files against their SHA256 manifest.
+- Verified preserved agent.toml and identity.sealed checksums during install.
+- Post-install: DLPAgent, dlpflt and BFE running; DLPAgent startup Automatic;
+  console Enforce version 6, observer ready, no policy sync error.
+- No protected reader is open at the locked desktop. No debugger or temporary
+  installer task remains. The temporary per-app WER dump setting was removed.
+
+DEPLOYMENT
+
+New agent SHA256:
+AFFB986FD0E01553CCC0A9EF26F9B2E287A40E7CE7C52C9FB836E30649DC2B9D
+New x64 hook SHA256:
+B06371116CC8326F6B147B9C5165FD004DE3502D9F07C449B2CF18B54E9911FB
+New x86 hook SHA256:
+B4C238BFA184B074259CDB0A527EDD510B10A14FBAC070A71F8C37AD0DD31BA1
+Retained driver SHA256:
+58B2C3CF4143C6EC0DAAE54C3441F52E833E5890FCA783B976C68998959E5CE0
+
+Agent and capture payloads installed at approximately 11:01 UTC on October 13.
+The initial startup task timed out during preflight before file replacement.
+It was removed; a buffered-checksum installer completed the update with the
+agent stopped. All services were then restored. The packaged installer now
+includes that buffered checksum implementation. The driver was not rebuilt or
+replaced because these defects are in user-mode capture instrumentation.
+
+VM-specific package (do not rerun its prior-version installer on this updated VM):
+D:\DLP_GUIDE\dlp-agent\packaging\capture-cached-wgc-update-20261013
+Verified original binaries:
+C:\ProgramData\DLP-Capture-Fix-20261013\backup
+
+REMAINING ACCEPTANCE
+
+After signing in, compare actual Win+Shift+S output with no protected reader,
+with a synthetic file open in C:\DLP-Capture-Test (including repeated captures),
+and after closing the protected reader. Inspect the new image pixels and app
+crash events. No image or a crash alone is not a passing enforcement result.
+A prepared test script opens only its own synthetic Notepad fixtures:
+D:\DLP_VM_TESTS\capture-fix-20261013\live-snip-acceptance.ps1
+It has not yet run; the VM must have an unlocked interactive desktop.
+
+The current scope remains all files under configured protected directories,
+including clean/unknown files. Fingerprint/ML-only capture gating is not added.
+Process injection/module polling races and uncovered capture implementations
+remain; universal custom-tool protection is still false. Inventory failures
+remain visible instead of being presented as successful universal coverage.
+
+EVIDENCE DIRECTORY
+D:\DLP_VM_TESTS\capture-fix-20261013
+  host-native-tests-final.txt
+  vm-cached-tests-final.json
+  before-fix-snip.png / snip-completed.json
+  install-buffered-result.json
+  verify-installed.json
+  dump-cleanup.json
+
+Microsoft reference for Session 0 output enumeration:
+https://learn.microsoft.com/en-us/windows/desktop/api/dxgi/nf-dxgi-idxgiadapter-enumoutputs

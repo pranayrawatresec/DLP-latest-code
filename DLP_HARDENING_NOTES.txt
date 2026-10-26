@@ -1,0 +1,159 @@
+DLP source hardening - 2026-10-05
+
+This change protects reads and improves classification across the existing
+agent, driver, browser extension and management console. It is not a claim that
+all seven proposed architectural controls are now complete. No updated driver,
+agent, extension, database migration or enforcement policy was deployed to the
+VM during this coding turn. The earlier VM results describe the old binaries.
+
+What changed
+
+1. In driver allowlist mode, an absent permission is restricted from the first
+   read. Approved application grants contain PID plus process creation time.
+   PID reuse, exit, reader-policy replacement and enumeration failure cannot
+   preserve an old approval. The connected service and supervised clipboard
+   helper have explicit service permissions. Running another instance of the
+   agent executable does not inherit those helper permissions.
+
+2. Application approval now combines publisher with executable location and
+   name. Publisher-only and name-only entries do not grant sensitive reads.
+   A compound directory rule must identify an executable name. Legacy exact
+   executable path rules remain supported for compatibility and need review
+   where other users can modify that executable. The revised migration 024 adds
+   database support for application identities without adding or deleting rules.
+   Approve applications explicitly through the audited console. Installations
+   that already applied the original seed-changing 024 retain their existing
+   policies. Arbitrary Windows utilities are not approved just because their
+   publisher is Microsoft.
+
+3. Failed, unsupported, partial and truncated inspection stays unknown. The
+   driver never caches a timeout or scan failure as clean or sensitive. Positive
+   evidence can still block partial input; a partial negative cannot clear it.
+   Existing audit/off settings and fail-block policy remain explicit choices.
+
+4. Extraction uses byte signatures, bounded ZIP/CAB inspection, NTFS named
+   data-stream enumeration and bounded Base64/hex decoding, including PEM
+   wrappers and recognized encoded runs in text. Renamed supported content uses
+   the same fingerprint and ML pipeline. Archive inflation has a shared budget
+   across nested members. Unknown members or exhausted limits remain incomplete.
+
+5. Driver stream contexts bind the actual volume instance and stream. Writes,
+   paging writes, file-information changes and overwrite/supersede opens
+   invalidate verdicts. Writable mappings do not reuse cached verdicts. A clean
+   carrier's file number no longer authorizes its sensitive ADS. Wire v4 carries
+   a bounded whole-stream SHA-256 separately from its inline content prefix.
+   ML and fingerprint caches use exact content snapshots. Old ML cache records
+   and version-1 scan checkpoints/completion records are invalidated.
+
+6. Managed browser input, paste/drop, fetch and XHR paths hold captured content
+   until a decision, with bounded size and no-send behavior on inspection errors.
+   Later body edits, stale file selections and XHR reopen cannot send different
+   bytes under a previous approval. This is application cooperation, not a
+   tamper-resistant boundary for arbitrary website JavaScript or every browser
+   process. The Windows clipboard listener still handles already-published data;
+   it checks multiple known representations and clears before incident reporting.
+
+7. An encrypted-file exception requires full authenticated envelope decryption,
+   a current key and the configured USB encryption destination. Names, magic
+   headers and partial envelopes do not prove protection. Authentication receipts
+   are bound to exact ciphertext and the current keyring; key changes revoke them.
+
+ML and data at rest
+
+Weights, tokenizer, taxonomy, chunk geometry and inference arithmetic are
+unchanged. Fingerprints and ML continue to combine as independent signals; ML
+cannot downgrade a fingerprint hit. The model's character limit, chunk limits,
+archive limits and input truncation now affect inspection coverage explicitly.
+An empty main stream cannot clear incomplete ML coverage of another stream.
+
+The creation watcher and at-rest walker enumerate streams and classify bounded
+whole snapshots off the synchronous read callback. Cached labels are reevaluated
+against the current policy thresholds. Cold read misses enqueue background work;
+there is no ONNX inference inside the synchronous kernel-read reply. Whole-file
+fingerprint work also runs when ML is disabled.
+
+A completed walk means traversal of its configured eligible files and scopes,
+not successful classification of every file or stream. Review skipped, refused,
+unreadable and incomplete counts. Format/OS directory exclusions remain in place;
+renamed unsupported extensions may need on-demand classification. Old completion
+records cannot establish readiness after this upgrade. Run a new full at-rest
+scan and confirm the current model's completion record and queue health.
+
+Inspection limits stay explicit: the driver ships at most 4 MiB inline and
+computes a whole-stream hash up to 64 MiB; path extraction reads up to 100 MiB,
+with shared archive inflation and member/depth/text bounds. Browser bodies must
+fit 4 MiB, and the model's 200,000-character bound also counts as partial
+coverage. A bound is an unknown result, never evidence of clean content.
+Authenticated encryption receipts can authorize larger inline-truncated
+envelopes only when the driver's complete ciphertext hash matches the receipt
+and the destination/key rules also approve the export.
+
+Deployment requirements
+
+- Deploy a matching agent and signed minifilter together: both use scan wire v4
+  (1104-byte request header) and creation-time reader grants. An older driver
+  does not implement pending reader permissions. This workspace build is unsigned.
+- Apply management migration 024 and deploy the matching console/frontend and
+  extension. Review actual installed Office, Notepad, Defender and viewer
+  identities and approve the required readers explicitly. The schema migration
+  does not grant new application permissions.
+- Select protected folders and the approved readers there. Enforce unknown reads
+  with read-deny failBlock for those scopes. ML denyUnclassified additionally
+  requires a live policy, a running classifier and current at-rest coverage.
+  Explicit fail-open/audit policies still permit unknown operations; the source
+  change does not silently override those policies on the installed VM.
+- Validate first-launch behavior for sanctioned readers as well as untrusted
+  tools. A new sanctioned PID is restricted until its approval reaches the
+  driver, so an early sensitive open can be denied and require retry. Transparent
+  waiting for application approval is not implemented by this patch.
+
+Limits that still need architectural enforcement
+
+The existing USB/share write path scans after writing; deletion or in-place
+sealing cannot remove the plaintext exposure window. Windows clipboard change
+notifications also occur after publication. Closing these windows requires a
+managed export/clipboard broker or an isolated document workflow that controls
+release before bytes reach an outside consumer. A native clipboard listener and
+a cleanup callback cannot supply that guarantee.
+
+The existing WFP connection controls do not inspect arbitrary TLS request
+payloads. Browser hooks do not cover workers, every transport or hostile page
+code. Preventing unapproved tools from reading protected sources addresses those
+tools' direct file uploads, but is not universal network payload inspection.
+
+An approved application can still read plaintext. Separately enforceable
+read/transform/export capabilities and classification inheritance for arbitrary
+custom encryption/transformation are not implemented. Denying broad publisher
+trust removes utility exemptions; it cannot stop every operation inside an
+approved Office process. Unrecognized clipboard formats, steganography, custom
+encoding and some embedded Office parts also require a controlled workflow or
+additional format handlers. No content parser can identify every custom cipher.
+
+The v1 encryption envelope restores one default stream. Sealing a carrier with
+named streams now reports an enforcement failure and preserves the original,
+rather than encrypting only its main stream and silently deleting the ADS.
+A managed export needs a stream-preserving container before such files can be
+exported intact. The legacy post-write monitor still cannot guarantee removal
+of plaintext on an enforcement failure.
+
+Validation and remaining VM checks
+
+The Rust regression suite, browser/policy parser tests, frontend production
+build/lint, driver build and driver static analysis passed locally. The real
+V6.2.01 model reproduced all 11 golden cases within 1e-4 (worst observed delta
+7.285e-6), including split/monolithic agreement. Targeted integration checks also
+exercise ML-only transformed content and ADS with the real model.
+
+Before deployment is treated as verified, replay the synthetic VM cases with the
+new paired binaries: immediate/delayed/renamed tools; more/certutil/makecab;
+clean-carrier ADS before and after mutation; nested/renamed archives and encoded
+text; cold and warm ML-only reads; model/queue failures; clipboard representations;
+browser bodies; USB/share copies; forged/tampered envelopes; PID reuse; and normal
+Explorer/Office/Defender operation. Validate read-only/writable mappings, image
+loading, performance and the section-allocation attributes on the target Windows
+10 build. Build success and static analysis do not replace these runtime checks.
+
+Windows API references explaining the enforcement boundaries:
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-addclipboardformatlistener
+https://learn.microsoft.com/en-us/windows-hardware/drivers/ifs/flt-parameters-for-irp-mj-acquire-for-section-synchronization
+https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/fltkernel/ns-fltkernel-_flt_parameters

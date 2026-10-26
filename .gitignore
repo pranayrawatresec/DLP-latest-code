@@ -38,6 +38,7 @@
 # Per-directory tool state and Python bytecode.
 .claude-flow/
 __pycache__/
+/dlp-agent/native/out/
 
 # Business documents kept beside the repo, not part of it.
 /DLP-RFP.pdf

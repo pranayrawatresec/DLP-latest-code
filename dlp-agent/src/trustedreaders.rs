@@ -9,15 +9,12 @@
 //! > A process is treated as an **untrusted reader** (pushed to the driver,
 //! > subject to read-deny) unless it matches the admin-authored
 //! > **sanctioned-reader allowlist** — a small, stable set of applications
-//! > allowed to read sensitive content locally (Office, the PDF reader, the OS,
-//! > AV, backup, the DLP agent itself), identified by **Authenticode publisher**,
-//! > **image path prefix**, or **image base name**.
+//! > allowed to read sensitive content locally, identified by the application's
+//! > publisher together with its executable path or install folder and name.
 //!
-//! Why publisher/path over image name: the name alone is trivially spoofed
-//! (`rustdesk.exe` → `notepad2.exe`), so the robust identity is the code-signing
-//! **publisher** ("malware cannot sign as Microsoft") or a non-user-writable
-//! **path** (`C:\Program Files\…`, `C:\Windows\…`). Name matching is offered too
-//! for cases the site controls tightly (e.g. paired with WDAC/AppLocker).
+//! A publisher identifies a signer; it does not authorize every utility that
+//! signer ships. A name alone is spoofable. Identity matchers remain usable for
+//! deny overrides, while read grants require specific application constraints.
 //!
 //! This module is **pure and cross-platform**: it holds the rule types (local
 //! TOML `[[trusted_readers]]` and the server-sync wire shape) plus the matching
@@ -30,9 +27,8 @@ use serde::Deserialize;
 
 /// Whether a reader rule GRANTS trust (`Allow`) or is a deny-OVERRIDE (`Deny`).
 /// A deny rule blocks a process from reading sensitive content EVEN IF an allow
-/// rule (e.g. a publisher) would otherwise trust it — deny wins. This is how an
-/// admin keeps a broad publisher trusted (Office, Explorer) yet carves out its
-/// exfil channels (Teams, OneDrive) by name/path. Defaults to `Allow` so an
+/// application rule would otherwise trust it — deny wins. An admin can approve
+/// specific readers and revoke a matching application by name/path. Defaults to `Allow` so an
 /// omitted/unknown value (older config, older server) preserves prior behaviour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -56,15 +52,28 @@ pub enum ReaderMatch {
     Path(String),
     /// Image base name, e.g. `winword.exe`.
     Name(String),
+    /// Every supplied identity constraint must match, rather than the previous
+    /// publisher-first rule silently ignoring name/path constraints.
+    All(Vec<ReaderMatch>),
 }
 
 impl ReaderMatch {
+    /// Reject nonmatching paths/names before signature I/O. Publisher matching
+    /// is deferred until the specific image could satisfy this rule.
+    pub fn could_match_image(&self, image_path: &str) -> bool {
+        match self {
+            Self::Publisher(_) => true,
+            Self::All(rules) => !rules.is_empty() && rules.iter().all(|r| r.could_match_image(image_path)),
+            _ => self.matches(image_path, None),
+        }
+    }
     /// Does deciding this matcher require the (expensive) Authenticode signer
     /// lookup? Only [`ReaderMatch::Publisher`] does — so the classifier can test
     /// the cheap path/name matchers first and only verify a signature when a
     /// publisher rule might still sanction the process.
     pub fn needs_publisher(&self) -> bool {
-        matches!(self, ReaderMatch::Publisher(_))
+        match self { ReaderMatch::Publisher(_) => true,
+            ReaderMatch::All(rules) => rules.iter().any(Self::needs_publisher), _ => false }
     }
 
     /// Does this matcher sanction a process with the given image path and
@@ -79,6 +88,7 @@ impl ReaderMatch {
             }
             ReaderMatch::Path(prefix) => path_has_prefix(image_path, prefix),
             ReaderMatch::Name(name) => eq_ci(base_name(image_path), name),
+            ReaderMatch::All(rules) => !rules.is_empty() && rules.iter().all(|r| r.matches(image_path, publisher)),
         }
     }
 }
@@ -147,6 +157,9 @@ fn path_has_prefix(image_path: &str, prefix: &str) -> bool {
     if pfx.len() == 2 && pfx.as_bytes()[1] == b':' && pfx.as_bytes()[0].is_ascii_alphabetic() {
         return false;
     }
+    // An exact executable rule cannot become a directory grant just because
+    // Windows permits a directory itself to have an .exe suffix.
+    if pfx.ends_with(".exe") { return path == pfx; }
     match path.strip_prefix(&pfx) {
         Some(rest) => rest.is_empty() || rest.starts_with('\\'),
         None => false,
@@ -154,12 +167,10 @@ fn path_has_prefix(image_path: &str, prefix: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Local TOML rule ([[trusted_readers]]) — mirrors UsbRule's "first present
-// matcher wins" ergonomics so the config style is familiar.
+// Local TOML rule: every populated identity constraint must match.
 // ---------------------------------------------------------------------------
 
-/// One `[[trusted_readers]]` entry from `agent.toml`. Exactly one matcher field
-/// should be set; priority when several are present is publisher → path → name.
+/// One `[[trusted_readers]]` entry from `agent.toml`. Fields combine with AND.
 /// A rule with no matcher is dropped (never a catch-all — an empty allowlist in
 /// the allowlist posture would make EVERY process untrusted, so a malformed
 /// rule must not silently become one).
@@ -184,18 +195,13 @@ pub struct TrustedReaderRule {
 }
 
 impl TrustedReaderRule {
-    /// Resolve to a normalized [`ReaderMatch`], choosing the matcher by
-    /// priority. `None` when the rule carries no (non-empty) matcher.
+    /// Resolve all normalized constraints; an empty rule never matches.
     pub fn to_match(&self) -> Option<ReaderMatch> {
-        if let Some(p) = non_empty(&self.publisher) {
-            Some(ReaderMatch::Publisher(p))
-        } else if let Some(p) = non_empty(&self.path) {
-            Some(ReaderMatch::Path(p))
-        } else if let Some(n) = non_empty(&self.name) {
-            Some(ReaderMatch::Name(n))
-        } else {
-            None
-        }
+        let mut rules = Vec::new();
+        if let Some(p) = non_empty(&self.publisher) { rules.push(ReaderMatch::Publisher(p)); }
+        if let Some(p) = non_empty(&self.path) { rules.push(ReaderMatch::Path(p)); }
+        if let Some(n) = non_empty(&self.name) { rules.push(ReaderMatch::Name(n)); }
+        match rules.len() { 0 => None, 1 => rules.pop(), _ => Some(ReaderMatch::All(rules)) }
     }
 }
 
@@ -263,6 +269,9 @@ impl SyncedReader {
             "publisher" => TrustedReaderRule { publisher: val, ..Default::default() },
             "path" => TrustedReaderRule { path: val, ..Default::default() },
             "name" => TrustedReaderRule { name: val, ..Default::default() },
+            // The value is JSON so the existing server/storage schema can carry
+            // compound identities without weakening older single-match rules.
+            "application" => serde_json::from_str::<TrustedReaderRule>(&self.value).unwrap_or_default(),
             _ => TrustedReaderRule::default(),
         };
         rule.kind = self.kind;
@@ -407,14 +416,18 @@ mod tests {
     // --- rule resolution + priority ----------------------------------------
 
     #[test]
-    fn rule_priority_publisher_then_path_then_name() {
+    fn application_constraints_are_all_required() {
         let r = TrustedReaderRule {
             publisher: Some("Microsoft Corporation".into()),
             path: Some(r"C:\Windows".into()),
             name: Some("x.exe".into()),
             ..Default::default()
         };
-        assert_eq!(r.to_match(), Some(ReaderMatch::Publisher("Microsoft Corporation".into())));
+        let matcher = r.to_match().unwrap();
+        assert!(matcher.matches(r"C:\Windows\x.exe", Some("Microsoft Corporation")));
+        assert!(!matcher.matches(r"C:\Windows\System32\curl.exe", Some("Microsoft Corporation")));
+        assert!(!matcher.matches(r"C:\Users\user\x.exe", Some("Microsoft Corporation")));
+        assert!(!matcher.matches(r"C:\Windows\x.exe", None));
 
         let only_path = TrustedReaderRule {
             publisher: Some("   ".into()), // blank ⇒ skipped
@@ -440,24 +453,27 @@ mod tests {
     fn resolve_split_partitions_allow_and_deny_and_deny_overrides() {
         // A broad publisher allow + a name deny carve-out (the Teams/OneDrive case).
         let rules = vec![
-            TrustedReaderRule { publisher: Some("Microsoft Corporation".into()), ..Default::default() },
+            TrustedReaderRule { publisher: Some("Microsoft Corporation".into()),
+                path: Some(r"C:\Program Files".into()), name: Some("WINWORD.EXE".into()), ..Default::default() },
+            TrustedReaderRule { publisher: Some("Microsoft Corporation".into()),
+                path: Some(r"C:\Program Files\WindowsApps".into()), name: Some("ms-teams.exe".into()), ..Default::default() },
             TrustedReaderRule { name: Some("ms-teams.exe".into()), kind: ReaderKind::Deny, ..Default::default() },
         ];
         let (allow, deny) = resolve_split(&rules);
-        assert_eq!(allow, vec![ReaderMatch::Publisher("Microsoft Corporation".into())]);
+        assert_eq!(allow.len(), 2);
         assert_eq!(deny, vec![ReaderMatch::Name("ms-teams.exe".into())]);
 
-        // Teams: matches the allow (publisher) AND the deny (name) → deny wins.
+        // Teams: matches its application allow AND the identity deny → deny wins.
         let teams = r"C:\Program Files\WindowsApps\MSTeams\ms-teams.exe";
         let allowed = is_sanctioned(teams, Some("Microsoft Corporation"), &allow);
-        let denied = is_sanctioned(teams, Some("Microsoft Corporation"), &deny);
+        let denied = deny.iter().any(|r| r.matches(teams, Some("Microsoft Corporation")));
         assert!(allowed && denied, "Teams matches both lists");
         assert!(allowed && !denied == false, "effective trust must be false (deny wins)");
 
         // Word: matches allow, not deny → stays trusted.
         let word = r"C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE";
         assert!(is_sanctioned(word, Some("Microsoft Corporation"), &allow));
-        assert!(!is_sanctioned(word, Some("Microsoft Corporation"), &deny));
+        assert!(!deny.iter().any(|r| r.matches(word, Some("Microsoft Corporation"))));
     }
 
     // --- synced wire conversion + persistence round-trip -------------------
@@ -472,6 +488,7 @@ mod tests {
         for (mt, expected) in cases {
             let sr = SyncedReader { match_type: mt.into(), kind: ReaderKind::Allow, value: match &expected {
                 ReaderMatch::Publisher(v) | ReaderMatch::Path(v) | ReaderMatch::Name(v) => v.clone(),
+                ReaderMatch::All(_) => unreachable!("single-matcher fixture"),
             }};
             assert_eq!(sr.to_rule().to_match(), Some(expected));
         }

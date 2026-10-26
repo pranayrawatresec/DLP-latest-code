@@ -26,20 +26,22 @@ import { relativeTime, formatDateTime } from '../lib/format'
 // --- presentation helpers ---------------------------------------------------
 
 const TYPE_LABELS = {
+  application: 'Application',
   publisher: 'Publisher',
   path: 'Install path',
   name: 'App name',
 }
 const TYPE_TONES = {
+  application: 'green',
   publisher: 'green', // strongest identity
   path: 'blue',
   name: 'amber', // weakest / spoofable — flagged so it stands out in the list
 }
 const TYPE_HINTS = {
   publisher:
-    'The code-signing publisher, e.g. "Adobe Inc." — malware cannot forge a signature. Note: Microsoft signs under three names ("Microsoft Windows", "Microsoft Windows Publisher", "Microsoft Corporation"); to cover the OS this way, add all three — or just add a "C:\\Windows" install-path rule.',
+    'Identifies the code-signing publisher. An allow rule also needs an application path; a publisher alone does not grant sensitive-file access.',
   path:
-    'An install-path prefix, e.g. "C:\\Program Files\\Adobe" or "C:\\Windows". Strong when the folder is not user-writable. Best way to cover the OS and Office.',
+    'Match applications inside an install path. Allow rules should use Application to pair the path with its signer and executable.',
   name:
     'The executable name, e.g. "winword.exe". Weakest — pair with app-control (WDAC/AppLocker).',
 }
@@ -53,23 +55,34 @@ function typeBadge(t) {
   return <Badge tone={TYPE_TONES[t] || 'gray'}>{TYPE_LABELS[t] || t}</Badge>
 }
 
+function identityLabel(reader) {
+  if (reader.matchType !== 'application') return reader.value;
+  try {
+    const identity = JSON.parse(reader.value);
+    return [identity.name, identity.path, identity.publisher].filter(Boolean).join(' · ');
+  } catch { return reader.value; }
+}
+
 // --- add-application modal --------------------------------------------------
 
 function AddReaderModal({ groupId, groupLabel, kind = 'allow', onClose }) {
   const [createReader, { isLoading: saving }] = useCreateTrustedReaderMutation()
 
   const isDeny = kind === 'deny'
-  // Trust rules default to Publisher (strongest identity). Block rules default to
+  // Trust rules require a compound application identity. Block rules default to
   // App name — it catches an app across per-user / machine-wide / MSIX installs,
   // and name-spoofing (the usual weakness of a name rule) barely matters for a
   // block: renaming to evade the block only helps if the renamed binary is still
   // trusted by another rule.
-  const [matchType, setMatchType] = useState(isDeny ? 'name' : 'publisher')
+  const [matchType, setMatchType] = useState(isDeny ? 'name' : 'application')
   const [value, setValue] = useState('')
+  const [publisher, setPublisher] = useState('')
+  const [appPath, setAppPath] = useState('')
+  const [appName, setAppName] = useState('')
   const [note, setNote] = useState('')
   const [error, setError] = useState('')
 
-  const canSubmit = value.trim().length > 0 && !saving
+  const canSubmit = (matchType === 'application' ? publisher.trim() && appPath.trim() && (appName.trim() || /\.exe$/i.test(appPath.trim())) : value.trim()) && !saving
 
   async function submit() {
     setError('')
@@ -77,7 +90,9 @@ function AddReaderModal({ groupId, groupLabel, kind = 'allow', onClose }) {
       await createReader({
         kind,
         matchType,
-        value: value.trim(),
+        value: matchType === 'application'
+          ? JSON.stringify({ publisher: publisher.trim(), path: appPath.trim(), ...(appName.trim() ? { name: appName.trim() } : {}) })
+          : value.trim(),
         note: note.trim() || undefined,
         groupId: groupId ?? null,
       }).unwrap()
@@ -109,7 +124,7 @@ function AddReaderModal({ groupId, groupLabel, kind = 'allow', onClose }) {
       title={isDeny ? 'Add blocked application' : 'Add trusted application'}
       description={
         isDeny
-          ? 'A blocked application is denied the read of sensitive content EVEN IF a trust rule (e.g. a publisher) would otherwise allow it. Use it to carve an exfiltration channel (Teams, OneDrive, a browser) out of a broad publisher trust.'
+          ? 'A block rule overrides an application grant for sensitive files. Clean files remain subject to the normal content policy.'
           : 'Applications on this list may read sensitive files locally. Everything else is treated as an untrusted reader and denied the read of sensitive content on endpoints (in the allowlist posture).'
       }
       footer={
@@ -129,18 +144,6 @@ function AddReaderModal({ groupId, groupLabel, kind = 'allow', onClose }) {
         </div>
       )}
 
-      {isDeny && (
-        <div className="mb-4">
-          <InlineAlert tone="amber">
-            <b>Blocking closes the default leak, not a determined insider.</b> A blocked app
-            installed and run normally can no longer read sensitive files. It cannot stop someone
-            who copies or renames a publisher-trusted binary to escape the block while still matching
-            the publisher trust — that needs app-control (WDAC/AppLocker) or not trusting the
-            publisher at all. Prefer an <b>App name</b> rule (e.g. <code className="font-mono">ms-teams.exe</code>)
-            so it catches the app across per-user, machine-wide and Store installs.
-          </InlineAlert>
-        </div>
-      )}
 
       <div className="mb-4 text-xs text-gray-500">
         Adding to <span className="font-medium text-gray-700">{groupLabel}</span>
@@ -148,21 +151,26 @@ function AddReaderModal({ groupId, groupLabel, kind = 'allow', onClose }) {
 
       <Field label="Identify the application by">
         <div className="inline-flex gap-1 rounded-lg bg-gray-100 p-1">
-          {typeBtn('publisher', 'Publisher')}
-          {typeBtn('path', 'Install path')}
-          {typeBtn('name', 'App name')}
+          {typeBtn('application', 'Application')}
+          {isDeny && typeBtn('publisher', 'Publisher')}
+          {isDeny && typeBtn('path', 'Install path')}
+          {isDeny && typeBtn('name', 'App name')}
         </div>
       </Field>
 
-      <Field label={TYPE_LABELS[matchType]} htmlFor="tr-value" hint={TYPE_HINTS[matchType]}>
-        <Input
-          id="tr-value"
-          value={value}
-          onChange={(e) => setValue(e.target.value)}
-          placeholder={TYPE_PLACEHOLDERS[matchType]}
-          className={matchType === 'name' || matchType === 'path' ? 'font-mono' : ''}
-        />
-      </Field>
+      {matchType === 'application' ? <>
+        <Field label="Code-signing publisher" htmlFor="tr-publisher" hint="The verified signer of this application's executable.">
+          <Input id="tr-publisher" value={publisher} onChange={e => setPublisher(e.target.value)} placeholder="e.g. Microsoft Corporation" />
+        </Field>
+        <Field label="Installed application path" htmlFor="tr-path" hint="Use the executable's full path or its protected install folder.">
+          <Input id="tr-path" value={appPath} onChange={e => setAppPath(e.target.value)} placeholder="e.g. C:\Program Files\Microsoft Office" />
+        </Field>
+        <Field label="Executable name" htmlFor="tr-name" hint="Required when the path is an install folder; optional when it names the executable.">
+          <Input id="tr-name" value={appName} onChange={e => setAppName(e.target.value)} placeholder="e.g. WINWORD.EXE" />
+        </Field>
+      </> : <Field label={TYPE_LABELS[matchType]} htmlFor="tr-value" hint={TYPE_HINTS[matchType]}>
+        <Input id="tr-value" value={value} onChange={e => setValue(e.target.value)} placeholder={TYPE_PLACEHOLDERS[matchType]} />
+      </Field>}
 
       {matchType === 'name' && !isDeny && (
         <div className="mb-2">
@@ -210,7 +218,10 @@ function ReadersTable({ rows, canWrite, onRemove }) {
             <tr key={r.id} className="hover:bg-gray-50">
               <td className="px-4 py-3 whitespace-nowrap">{typeBadge(r.matchType)}</td>
               <td className="px-4 py-3">
-                <code className="font-mono text-xs text-gray-900 break-all">{r.value}</code>
+                <code className="font-mono text-xs text-gray-900 break-all">{identityLabel(r)}</code>
+                {(r.kind || 'allow') === 'allow' && r.matchType !== 'application'
+                  && !(r.matchType === 'path' && /\.exe$/i.test(r.value))
+                  && <div className="text-xs text-amber-700 mt-1">Needs an application rule to grant sensitive-file access.</div>}
               </td>
               <td className="px-4 py-3 max-w-[16rem] truncate text-gray-600" title={r.note || ''}>
                 {r.note || <span className="text-gray-300">—</span>}
@@ -260,7 +271,7 @@ export default function TrustedReaders() {
 
   // Split the list by disposition: trusted (allow) readers vs blocked (deny)
   // overrides. Deny wins on the endpoint, so a blocked app is denied even when a
-  // trust rule (e.g. a publisher) would otherwise allow it.
+  // application approval would otherwise allow it.
   const trusted = readers.filter((r) => (r.kind || 'allow') !== 'deny')
   const blocked = readers.filter((r) => r.kind === 'deny')
   const removingIsDeny = removing?.kind === 'deny'
@@ -357,8 +368,8 @@ export default function TrustedReaders() {
         <div>
           <h2 className="text-sm font-semibold text-gray-900">Blocked applications</h2>
           <p className="text-xs text-gray-500">
-            Denied the read of sensitive content <b>even if</b> a trust rule (e.g. a publisher) would
-            otherwise allow them — e.g. block Teams/OneDrive while “Microsoft Corporation” stays trusted.
+            Denied the read of sensitive content <b>even if</b> an application approval would
+            otherwise allow it. Blocking one application keeps your other application approvals intact.
           </p>
         </div>
         {canWrite && (
@@ -376,7 +387,7 @@ export default function TrustedReaders() {
           <EmptyState
             icon={<AppWindowIcon className="h-6 w-6" />}
             title="No blocked applications"
-            description="Optionally block trusted-by-publisher apps that can take data off the machine (Teams, OneDrive, consumer cloud). By App name is best — e.g. ms-teams.exe, OneDrive.exe."
+            description="Add explicit deny rules for applications such as Teams or OneDrive. These rules take precedence over matching application approvals."
             action={
               canWrite && (
                 <Button variant="secondary" onClick={() => setAddKind('deny')}>
@@ -413,7 +424,7 @@ export default function TrustedReaders() {
           title={removingIsDeny ? 'Unblock this application?' : 'Remove this trusted application?'}
           description={
             removingIsDeny
-              ? 'It will no longer be blocked. If a trust rule (e.g. a publisher) allows it, it will again be able to read sensitive content on endpoints.'
+              ? 'This deny rule will be removed. In allowlist mode, the application still needs an explicit approval to read sensitive content. Other matching deny rules and policies continue to apply.'
               : 'It will no longer be allowed to read sensitive content on endpoints. If it legitimately opens sensitive files (an editor, antivirus, backup), removing it can disrupt normal work — remove only tools that should not read protected data.'
           }
           footer={

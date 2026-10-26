@@ -1,0 +1,308 @@
+REMOTE ACCESS PROTECTION: IMPLEMENTED CONTRACT AND PILOT ROLLOUT
+2026-10-06
+
+HISTORICAL V1 IMPLEMENTATION AND VM DEPLOYMENT RECORD
+The current all-files source implementation supersedes the folder-bound scope,
+six-field policy contract, and restart-only ML discovery described below.
+See REMOTE_ALL_FILES_IMPLEMENTATION.txt for the current v2 contract, validation,
+compatibility, and remaining rollout requirements. The v1 VM deployment recorded
+in this document does not establish that the v2 agent/driver pair is installed.
+
+WHAT THIS VERSION IMPLEMENTS
+
+The feature is off by default. The only supported admission setting is
+deny_configured_tools. Enforce installs persistent Windows Filtering Platform
+application-path blocks for configured remote executables, covering inbound and
+outbound IPv4/IPv6 connection authorization. These blocks also affect ordinary
+support connections from those executables. They do not prevent execution.
+
+The coordinator observes Windows sessions and configured/recognized remote-tool
+processes. Process presence is conservative risk evidence, not proof of an active
+connection. A service-hosted remote tool can affect all observed interactive
+sessions. RDP sessions receive the remote read scope too. Failed/incomplete
+enumeration removes readiness and retains restrictions where identity is known.
+Restrictions cover every requestor logon in the affected visible Windows
+session, including RunAs applications. The WTS logon identity is observation
+metadata, not a read exemption. A failed first inventory after worker restart
+cannot replace the restriction snapshot retained by the driver.
+
+The paired minifilter adds an independent read check under explicitly configured
+local data directories for affected sessions, including otherwise approved local
+viewers. Sensitive or unresolved content is denied in Enforce; Audit records the
+remote-policy decision without enforcing it. Within this scope, remote Enforce
+blocks selected positive ML sensitivity even when ordinary ML policy is Audit.
+Existing independent DLP policies still apply in all modes. Approved local
+applications and paths outside this remote scope retain their existing behavior.
+
+The reusable state model validates observer/boot identity, Windows logon
+authentication ID, session ID, generation, contiguous event sequences and
+distinct connection references. Expiry does not prove disconnection. The current
+runtime supplies conservative process/session snapshots; it does not receive
+vendor peer connect/disconnect events. Driver and network controls must be
+confirmed, inventory must complete and the status report must be current before
+configured controls are reported applied. No state grants protected screen
+sharing admission. A driver acknowledgement alone does not establish safety.
+
+LIMITS THAT MUST REMAIN VISIBLE
+
+* Arbitrary already-open Acrobat documents are not hidden, blanked or revoked.
+  Existing rendered frames, loaded document bytes and existing mappings can
+  remain visible. A file-read restriction cannot undo prior disclosure.
+* There is no universal capture protection, controlled viewer, Acrobat plugin,
+  protected desktop implementation, WDAC policy or general code-execution gate.
+* Exact executable paths do not cover every renamed/custom remote tool. Known
+  tool detection supplements configured paths; it does not prove unknown tools
+  are absent or terminate every existing transport.
+* The additional read boundary is scoped to configured paths. It does not attach
+  an enduring sensitivity label to every copy or hard link outside those roots.
+  Existing DLP policies still apply there; this feature does not claim equivalent
+  remote protection outside its scope or for data already loaded into memory.
+* Runtime and Base Filtering Engine dependencies, activation failures, existing
+  connections, service restarts and boot transitions require VM validation.
+  No successful policy save or Running service status proves enforcement.
+* This feature does not alter ML model artifacts or broaden ML clean results.
+  Validate both fingerprint-sensitive and ML-only synthetic canaries, including
+  classification pending/error cases, with the paired driver and agent.
+* Valid enabled remote data roots join the existing ML discovery scopes, including
+  when explicit ML scopes are configured. Watcher/walker scopes are bound once
+  when that service pipeline starts. After a central policy adds a root, scoped
+  read enforcement applies when the new remote controls are acknowledged, but
+  proactive at-rest discovery of that new root requires a service restart if the
+  pipeline is already running. On-demand classification remains available.
+
+CENTRAL POLICY AND CONFIGURATION
+
+Migration dlp-management-server/migrations/025_remote_policy.sql creates a global
+singleton at Off. It was applied independently to the local development database
+on 2026-10-06 during the console integration task. The unrelated migration 024
+remains pending there; existing reader, read-deny, clipboard and ML policy data
+was verified unchanged. This is not a production database migration.
+The normal migration runner applies every outstanding numbered migration, so
+review all pending migrations and use the existing database backup procedure.
+When deploying the server through its normal release process, the migration
+command from dlp-management-server is:
+
+  npm.cmd run migrate
+
+For other installations, this command is an operator deployment step. Review
+pending migrations first; the local console task applied only independent 025.
+The console Remote access page and GET/PUT /api/remote-policy use existing
+authentication/RBAC. Policy authors can write; sysadmins and auditors can read.
+PUT requires the current quoted ETag/version in If-Match. Stale versions receive
+HTTP 412 and must be reloaded. Saving the policy and its audit entry is atomic.
+GET /agent/remote-policy uses the existing mTLS/enrolled-agent boundary.
+
+The agent receives { policy, version, updatedAt, updatedBy, scope }. Only these
+fields belong inside policy:
+
+  mode                  off | audit | enforce
+  admission             deny_configured_tools
+  protected_paths       up to 16 absolute local data directory paths
+  tool_paths            up to 128 exact local .exe paths
+  detect_known_tools    boolean
+  lease_ms              integer 5000 through 60000; default 15000
+
+Scope is GLOBAL in this version. There is no endpoint-group override. Directory
+and executable locations must exist and resolve to supported canonical local
+paths on each targeted endpoint. Whole drives, operating-system/application
+trees, reserved DOS device names, ADS names, relative paths, wildcards, short
+names and ambiguous aliases are rejected. Canonical policy JSON is limited to
+60000 UTF-8 bytes; the server response is limited to 64000 bytes.
+
+Validated central policy is cached in protected endpoint state. Older versions
+and changed content under the same version are rejected. Failed fetches retain
+the last validated policy; malformed local cache is an error, not an Off reset.
+Once cached central policy exists, it takes precedence over local [remote]
+configuration. In particular, the initial central Off policy is authoritative.
+
+For an isolated pilot BEFORE central policy has been cached, the corresponding
+agent.toml section is:
+
+  [remote]
+  mode = 'audit'
+  admission = 'deny_configured_tools'
+  protected_paths = ['C:\DLP-Remote-Canary']
+  tool_paths = ['C:\Program Files\RustDesk\rustdesk.exe']
+  detect_known_tools = true
+  lease_ms = 15000
+
+Replace examples with the actual installed tool paths and existing data folder.
+Use the console for enrolled endpoints governed by central policy. Audit must
+precede Enforce during a pilot; neither is silently enabled by installation.
+
+ENDPOINT PREREQUISITES AND READ-ONLY CHECKS
+
+Deploy matching tested binaries with a recoverable backup. The candidate pair
+was deployed to the existing Windows test VM on 2026-10-06, with remote policy
+Off. Its deployment record is listed below; this is not a production rollout.
+
+The driver accepts policy mutation only from the live DLP service identity.
+Existing installations need the unrestricted DLPAgent service SID. During the
+operator's maintenance window, Administrator PowerShell can inspect/configure it:
+
+  sc.exe qsidtype DLPAgent
+  sc.exe sidtype DLPAgent unrestricted
+
+The SID setting takes effect in the service token after service restart. Use the
+supported restart/upgrade procedure; merely changing sidtype does not modify the
+token of a currently running service. A manually launched administrator agent
+is not a substitute for the authenticated DLPAgent service.
+
+Read-only commands on the endpoint after the matching binaries are installed:
+
+  & 'C:\Program Files\DLP Agent\dlp-agent.exe' remote-plan --json
+  & 'C:\Program Files\DLP Agent\dlp-agent.exe' remote-status --json
+  & 'C:\Program Files\DLP Agent\dlp-agent.exe' ml-status --json
+  Get-Service DLPAgent, dlpflt, BFE
+
+remote-plan validates effective configuration and shows proposed controls; it
+does not install them. remote-status reads the service report; stale/missing
+reports mean readiness is unknown. The report must also match the SHA-256 of the
+exact effective policy; policy_current=false means a recent report cannot prove
+the newly edited policy is applied. The effective central policy, when present,
+also supplies the status freshness lifetime. The usual DLP_AGENT_CONFIG path
+override selects the configuration file, and configured state identifies the
+central cache. Avoid confusing an isolated draft plan with a live service plan.
+
+Pilot acceptance requires current driver application/generation evidence,
+attached protected volumes, expected owned network filters, complete session
+observation and the functional tests below. remote_admission_supported and
+arbitrary_viewer_capture_protection remain false even when controls are applied.
+
+SAFE ROLLBACK
+
+Set the authoritative remote policy to Off and wait for the endpoint to fetch
+and apply that newer policy. Verify the driver has acknowledged Off, restricted
+remote scope is cleared, owned remote network filter count is zero and status
+is current. Repeat clean/local functionality checks.
+
+Only then perform a binary rollback if needed. Persistent owned WFP filters are
+not removed by simply killing the service, replacing the agent with an older
+version or rebooting. Use the updated agent's explicit Off cleanup path. If that
+path fails, retain the diagnostic state and use a reviewed recovery procedure;
+do not delete arbitrary Windows firewall or third-party WFP filters.
+
+VM VALIDATION MATRIX: REQUIRED, NOT CLAIMED COMPLETED
+
+Use a snapshot/recoverable VM and an isolated peer VM or lab relay. Use newly
+created public synthetic documents only. Register one synthetic canary through
+the normal fingerprint workflow and select an independently classified synthetic
+ML canary. Include a clean public text/PDF control. Do not transmit real sensitive
+documents to a public relay or test server.
+
+Record installed agent/driver SHA-256, policy version, driver generation, exact
+tool versions/paths, session/logon IDs, model readiness, expected and observed
+results, elapsed time and relevant metadata-only incidents. A test is a failure
+if it unexpectedly allows data, silently broadens scope, or disrupts the clean
+control. Do not count a missing tool, failed connection setup or empty fixture as
+successful enforcement.
+
+1. Off baseline: local clean and canary reads follow existing DLP rules. Normal
+   desktop startup and unrelated applications remain usable.
+2. Audit: no additional remote-policy network/read denial. Observe the intended
+   session and would-deny incidents; distinguish known-tool presence from an
+   actual connection. Existing independent DLP denials may still occur.
+3. Enforce new transport: configured RustDesk, AnyDesk and VNC executable paths
+   fail new inbound/outbound connection attempts on the installed variants.
+   Cover IPv4/IPv6 and TCP/UDP paths in use. Check harmless unrelated apps work.
+4. Scoped PDF access: with an observed affected session, opening the synthetic
+   sensitive PDF in the approved Acrobat reader is denied within the configured
+   root. Repeat buffered and newly mapped reads. Check clean controls, outside-
+   root controls and a separate unaffected local session.
+5. ML-only canary: cached sensitive, pending, missing model and inference failure
+   retain the documented remote UNKNOWN behavior. They must not inherit an
+   unrelated clean verdict. Check existing local classification policy too.
+6. Existing PDF/connection: open only a synthetic document before policy changes.
+   Record what remains rendered and whether existing connections terminate.
+   Never interpret a later denied reopen as proof earlier pixels were protected.
+7. Multiple tools/peers: terminating one observed tool must not clear another
+   observed tool's restrictions. The current runtime does not enumerate peers;
+   ending a peer while its tool remains running need not lift restrictions.
+   Stale reports and lost inventory must not manufacture readiness.
+8. Identity/replay: PID reuse, session ID reuse with a new logon, service restart,
+   stale generations, reordered acknowledgements and capacity boundaries.
+9. File identity: ADS, file replacement, aliases/reparse paths and root-prefix
+   sibling names do not receive an unintended clean/cache exception.
+10. Recovery: driver/agent interruption, BFE availability, cold boot and explicit
+    Off cleanup. Record boot-to-sign-in and sign-in-to-responsive-desktop times.
+11. Limits: renamed/custom tools are not a universal coverage pass. Missing
+    capability must remain visible rather than being reported as protected.
+
+VALIDATION RECORDED
+
+No real remote-tool workflow or production database migration is asserted.
+Standalone WFP enforcement was tested separately below. The later paired VM
+deployment retained Off and verified the existing file-protection behavior.
+
+  Agent/driver checks:
+    cargo test --tests --quiet: 632 passed, 0 failed, 2 ignored, across 23 targets.
+    This includes 354 library tests, 53 binary tests and the integration suites.
+    Final central/cache parser hardening: all 53 binary tests passed again.
+    Native remote enforcement harness: 56 passed.
+    Driver compilation with /W4 /WX and /analyze: clean.
+    These are local validation results, not a loaded-driver or VM proof.
+    Remote ML Audit/Enforce separation, legacy cache isolation, RunAs session
+    coverage, malformed transport lengths and initial-inventory retention have
+    dedicated regression checks.
+    Parallel fixture failures were corrected: the two global-classifier tests
+    share a reset-on-drop lock, and the background dispatcher test checks queue
+    progress while its consumer is blocked instead of a 100 ms scheduling limit.
+
+  Subsequent targeted readiness check in dlp-agent:
+    cargo test --lib remote::status::tests
+    2 passed, including same-mode policy changes and legacy reports that must
+    invalidate a recent readiness claim.
+
+  In dlp-management-server:
+    node --test test/remotePolicy.test.js test/reader-identity.test.js test/bluetoothPolicy.test.js
+    Latest run: 10 passed. Agent certificate identity is mocked; actual middleware
+    and enrolled-agent checks run, but this is not a real TLS handshake test.
+    Earlier safe regression run also passed extraction (21 cases) and fingerprint
+    matching (14 cases). Live-database integration suites were intentionally not
+    executed against the user's existing database.
+
+  In dlp-management-frontend:
+    npm.cmd run build
+    npx.cmd eslint src/pages/RemotePolicy.jsx src/App.jsx src/components/layout/Sidebar.jsx src/store/apiSlice.js
+    Both passed. A subsequent ML-policy explanation passed page-specific ESLint;
+    no structural frontend edits followed the production build.
+
+  Isolated live WFP canary in the existing Windows VM:
+    28/28 checks passed with a fixed public 28-byte marker over loopback.
+    TCP/UDP, inbound/outbound and IPv4/IPv6 each allowed the marker before and
+    after cleanup, and transferred zero bytes with the exact test-image block.
+    Persistent ownership survived handle close/reopen. A native rejected filter
+    transaction retained the previous filters. Independent repeated cleanup
+    verified zero owned filters and zero canary processes. Installed agent PID,
+    DLPAgent, dlpflt and BFE were unchanged. No installed binary was replaced.
+    Evidence and exact commands:
+      D:\DLP_VM_TESTS\remote-network-20261006\RESULTS.txt
+    This test does not cover off-machine traffic, existing remote connections,
+    driver read enforcement, screen capture, BFE restart or reboot persistence.
+
+  Read-only CLI checks passed:
+    remote-plan --help; remote-plan --json; remote-status --json
+    Verified default Off, absent-report readiness=false, central cache precedence
+    and canonical directory/executable resolution using isolated local fixtures.
+    Evidence: D:\DLP_VM_TESTS\remote-network-20261006\cli
+
+Final consolidated agent output and artifact hashes are recorded in
+D:\DLP_VM_TESTS\remote-network-20261006\IMPLEMENTATION-VALIDATION.txt.
+Candidate binaries are not signed/packaged as a production deployment. The old
+20261005 upgrade ZIPs contain their original releases and do not deploy this work.
+
+PAIRED VM DEPLOYMENT, 2026-10-06
+
+The validated candidate agent and a test-signed copy of its matching driver are
+now installed in DESKTOP-1BT5V9D. The loaded driver answered protocol v1 QUERY;
+the actual service token includes the enabled DLPAgent SID. All 17 existing
+file-protection regression cases passed, including clean controls, Python/
+Base64, ADS, ML-only cached reads and curl loopback byte counts. ML V6.2.01
+loaded successfully. Policies, configuration and enrollment hashes were retained.
+New remote policy remains Off. No server migration or reboot was performed.
+
+Snapshot, backup, installed hashes, exact scripts and results:
+  D:\DLP_VM_TESTS\remote-deploy-20261006-1052\RESULTS.txt
+
+Real-client Audit/Enforce behavior, screen capture, existing rendered content,
+and cold-boot/login performance are not established by this Off-mode deployment.

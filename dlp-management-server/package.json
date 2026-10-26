@@ -22,6 +22,10 @@
     "test:readers": "node test/trustedReaders.test.js",
     "test:groups": "node test/groups.test.js",
     "test:mlpolicy": "node test/mlPolicy.test.js",
+    "test:remote": "node --test test/remotePolicy.test.js",
+    "test:capture": "node --test test/capturePolicy.test.js",
+    "test:capture:db": "node --test test/capturePolicy.db.test.js",
+    "test:remote:db": "node --test test/remotePolicy.db.test.js",
     "e2e:detection": "node scripts/detection-e2e.js"
   },
   "dependencies": {

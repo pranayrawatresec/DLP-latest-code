@@ -105,6 +105,7 @@ impl std::error::Error for KeyringError {}
 
 /// In-memory keyring: every KEK this agent may seal/open with, which one new
 /// seals use, and which ids have been crypto-shredded.
+#[derive(Clone)]
 pub struct Keyring {
     keys: HashMap<String, Kek>,
     /// Ids that were destroyed — kept forever so lookups fail `KeyDestroyed`
@@ -115,6 +116,15 @@ pub struct Keyring {
 }
 
 impl Keyring {
+    pub(crate) fn fingerprint(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(self.active_key_id.as_bytes());
+        let mut keys: Vec<_> = self.keys.iter().collect();
+        keys.sort_by_key(|(id, _)| *id);
+        for (id, key) in keys { hash.update((id.len() as u64).to_le_bytes()); hash.update(id.as_bytes()); hash.update(key.bytes()); }
+        hash.finalize().into()
+    }
     pub fn new(active_key_id: impl Into<String>) -> Self {
         Keyring {
             keys: HashMap::new(),

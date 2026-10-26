@@ -31,7 +31,7 @@
 //!
 //! 1. **A files-per-minute budget** ([`RateLimiter`], default
 //!    [`DEFAULT_FILES_PER_MINUTE`]). A hard ceiling on the only expensive thing
-//!    the walker does — reading a ≤4 MiB prefix off disk. It is a token bucket
+//!    the walker does — reading a bounded stream snapshot. It is a token bucket
 //!    with a small burst so a sparse directory tree still moves, and it is fed an
 //!    INJECTED clock, so the limiter is unit-tested without a single sleep.
 //! 2. **Queue backpressure**. If the background classifier's queue is already
@@ -39,7 +39,7 @@
 //!    inference; adding files to the pile only makes the user's fans louder and
 //!    risks evicting newer work. Pause until it drains. This is the closest
 //!    thing to an honest "is the machine busy?" signal that costs nothing.
-//! 3. **I/O contention, measured by our own reads**. If reading one prefix took
+//! 3. **I/O contention, measured by our own reads**. If reading one snapshot took
 //!    longer than [`WalkConfig::slow_read_ms`], the disk is serving somebody else
 //!    — the user. Charge the bucket extra tokens so the walker naturally yields
 //!    to a busy disk and speeds back up when it goes quiet. A proxy, not a
@@ -51,17 +51,13 @@
 //! the cursor (scope, pending directories, counts) is checkpointed to the state
 //! directory with a temp-file + rename swap, so a crash can lose progress but can
 //! never leave a half-written checkpoint. A resumed or repeated sweep is cheap by
-//! construction: an already-cached, non-stale key costs one ≤4 MiB hash and
+//! construction: an already-cached, non-stale key costs one bounded whole hash and
 //! nothing else — no extraction, no forward pass.
 //!
 //! What it must never do
 //! ---------------------
-//! * **Never hash the whole file** — the key is the SHA-256 of the first
-//!   [`cache::MAX_HASHED_BYTES`] bytes and not one byte more (contract C1), so
-//!   this module goes through [`cache::read_prefix_for_hashing`] exactly like the
-//!   watcher does. A key built from a whole file can never match the key the read
-//!   path builds from the driver's prefix, and the cache would look healthy while
-//!   hitting zero times.
+//! * **Never alias a full verdict to a prefix.** Whole-stream SHA-256 from wire
+//!   v4 meets the exact snapshot hashed by this producer. Partial negatives miss.
 //! * **Never raise an incident** (F5). A sweep classifies; it does not detect.
 //!   Per-file incidents from a background walk would flood the console on day one.
 //! * **Never run inference here.** The walker hands bytes to [`super::queue`] and
@@ -103,8 +99,8 @@ use super::watch::{
 /// 120/min ≈ 2/s. At that rate a 60 000-document profile is fully swept in about
 /// eight hours of uptime — one working day, which is the right order for "the
 /// estate is covered, you may enable denyUnclassified" — while costing at most a
-/// couple of 4 MiB reads per second, i.e. below the noise floor of an ordinary
-/// desktop's own I/O. It is a config knob because a file server and a laptop
+/// couple of bounded stream reads per second. The slow-read and queue budgets
+/// also yield under load. It is a config knob because a file server and a laptop
 /// deserve different answers.
 pub const DEFAULT_FILES_PER_MINUTE: u32 = 120;
 
@@ -166,7 +162,9 @@ pub const WALK_SLICE_MS: u64 = 250;
 
 /// On-disk cursor. Bumped only if the shape changes incompatibly; an unknown
 /// version is discarded like any other unreadable checkpoint.
-pub const CHECKPOINT_VERSION: u32 = 1;
+// Whole-stream cache identities, ADS and complete coverage supersede the old
+// prefix-only sweep. Old completion/cursor records cannot arm this rollout.
+pub const CHECKPOINT_VERSION: u32 = 2;
 
 /// Cursor file name, inside the agent's state directory.
 pub const CHECKPOINT_FILE: &str = "ml-walk.checkpoint.json";
@@ -462,6 +460,12 @@ pub struct WalkCheckpoint {
     /// The configured scope list at the time the sweep started. If the
     /// configuration has since changed the cursor is meaningless — discarded.
     pub scopes_all: Vec<PathBuf>,
+    /// Priority folders visited before full-volume roots. Included in resume
+    /// identity so a policy update cannot silently ignore new priorities.
+    #[serde(default)]
+    pub priority_scopes: Vec<PathBuf>,
+    #[serde(default)]
+    pub volume_ids: Vec<String>,
     /// Scopes not yet started.
     pub scopes_pending: Vec<PathBuf>,
     /// The scope being walked.
@@ -503,13 +507,36 @@ pub struct SweepCompletion {
     pub duration_secs: u64,
     pub model_version: String,
     pub scopes: Vec<PathBuf>,
+    /// GUID identity for all-volume sweeps. Legacy directory-only records use
+    /// an empty list and cannot establish coverage for a new all-volume policy.
+    #[serde(default)]
+    pub volume_ids: Vec<String>,
     pub counts: SweepCounts,
 }
 
 impl SweepCompletion {
     /// Does this completion establish coverage for `model_version`?
     pub fn covers_model(&self, model_version: &str) -> bool {
-        self.model_version == model_version
+        self.version == CHECKPOINT_VERSION && self.model_version == model_version
+    }
+
+    /// A sweep for a smaller estate does not establish coverage after a scope
+    /// expansion or newly mounted disk. Compare Windows paths without casing or
+    /// enumeration-order noise; no filesystem reads or alias resolution here.
+    pub fn covers_scopes(&self, scopes: &[PathBuf]) -> bool {
+        fn keys(paths: &[PathBuf]) -> Vec<Vec<String>> {
+            let mut keys: Vec<_> = paths.iter()
+                .map(|p| super::filter::split_segments(&p.to_string_lossy()))
+                .collect();
+            keys.sort();
+            keys.dedup();
+            keys
+        }
+        keys(&self.scopes) == keys(scopes)
+    }
+
+    pub fn covers_volumes(&self, volume_ids: &[String]) -> bool {
+        self.volume_ids == volume_ids
     }
 
     /// Files actually looked at by the sweep — the "covering N files" number.
@@ -640,6 +667,10 @@ pub struct WalkConfig {
     /// producers must agree, or the walker's "complete" would be a claim about a
     /// different estate than the one the watcher keeps fresh.
     pub scopes: Vec<PathBuf>,
+    /// Optional folders to visit before the complete estate. They share this
+    /// walker's throttle and verdict queue; cached/queued work is deduplicated.
+    pub priority_scopes: Vec<PathBuf>,
+    pub volume_ids: Vec<String>,
     /// Where the cursor and the completion record live.
     pub state_dir: PathBuf,
     pub files_per_minute: u32,
@@ -665,6 +696,8 @@ impl WalkConfig {
         let state_dir = state_dir.as_ref().to_path_buf();
         WalkConfig {
             scopes,
+            priority_scopes: Vec::new(),
+            volume_ids: Vec::new(),
             filter: FilterConfig::with_state_dir(&state_dir),
             state_dir,
             files_per_minute: DEFAULT_FILES_PER_MINUTE,
@@ -889,6 +922,14 @@ impl Walker {
                 tracing::warn!("ml walker: scope configuration changed — restarting the sweep");
                 return None;
             }
+            if cp.priority_scopes != self.cfg.priority_scopes {
+                tracing::info!("ml walker: priority folders changed — restarting the sweep");
+                return None;
+            }
+            if cp.volume_ids != self.cfg.volume_ids {
+                tracing::info!("ml walker: volume identity changed — restarting the sweep");
+                return None;
+            }
             if cp.model_version != model_version {
                 tracing::warn!("ml walker: model version changed — restarting the sweep");
                 return None;
@@ -963,7 +1004,8 @@ impl Walker {
                     sweep_seq: seq,
                     started_at: unix_now(),
                     scopes_all: self.cfg.scopes.clone(),
-                    scopes_pending: self.cfg.scopes.iter().cloned().collect(),
+                    scopes_pending: self.cfg.priority_scopes.iter()
+                        .chain(self.cfg.scopes.iter()).cloned().collect(),
                     dirs: self.fresh_frontier(seq, std::iter::empty()),
                     ..Cursor::default()
                 };
@@ -1291,45 +1333,25 @@ impl Walker {
             return (outcome, 0);
         }
 
-        // CONTRACT C1: the first min(size, 4 MiB) bytes and not one more — the
-        // exact prefix the driver hashes and ships on the read path. Hashing the
-        // whole file would produce keys the read path can never match.
-        // The KEY stays on the prefix; the bytes handed to the extractor may reach
-        // further for a container format whose parser needs the file's tail (see
-        // `cache::read_for_classification`) — without that, no .docx or .pdf over
-        // 4 MiB could ever be classified, on any trigger.
+        // Read every data stream within collective limits; hash exactly the
+        // bytes handed to the extractor. A clean carrier never clears its ADS.
         let started = Instant::now();
-        let read = cache::read_for_classification(path, self.cfg.filter.max_file_bytes as usize);
+        let reads = cache::read_streams_for_classification(path, self.cfg.filter.max_file_bytes as usize);
         let read_ms = started.elapsed().as_millis() as u64;
-        let prepared = match read {
-            Ok(v) => v,
-            Err(_) => return (WatchOutcome::Unreadable, read_ms),
-        };
-        let (content, truncated) = (prepared.content, prepared.truncated);
-        if content.is_empty() {
-            return (
-                WatchOutcome::Skipped(filter::SkipReason::Empty),
-                read_ms,
-            );
+        let reads = match reads { Ok(v) => v, Err(_) => return (WatchOutcome::Unreadable, read_ms) };
+        if reads.is_empty() { return (WatchOutcome::Skipped(filter::SkipReason::Empty), read_ms); }
+        let file_name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let mut outcome = WatchOutcome::AlreadyClassified;
+        for prepared in reads {
+            if self.cache.get(&prepared.key, model_version).is_some_and(|v| !v.truncated) { continue; }
+            let submitted = self.sink.submit(ClassifyJob {
+                key: prepared.key, content: prepared.content, truncated: prepared.truncated,
+                file_name: file_name.clone(),
+            });
+            outcome = post_read_outcome(false, submitted);
+            if !submitted { break; }
         }
-
-        let key = prepared.key;
-        if self.cache.get(&key, model_version).is_some() {
-            // The cheap second pass: one hash, no extraction, no forward pass.
-            return (post_read_outcome(true, false), read_ms);
-        }
-
-        let file_name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let submitted = self.sink.submit(ClassifyJob {
-            key,
-            content,
-            truncated,
-            file_name,
-        });
-        (post_read_outcome(false, submitted), read_ms)
+        (outcome, read_ms)
     }
 
     /// Persist the cursor. `force` distinguishes a scheduled checkpoint from the
@@ -1415,6 +1437,8 @@ impl Walker {
             full: c.full,
             model_version: queue::model_version_for_cache(),
             scopes_all: c.scopes_all.clone(),
+            priority_scopes: self.cfg.priority_scopes.clone(),
+            volume_ids: self.cfg.volume_ids.clone(),
             scopes_pending: c.scopes_pending.iter().cloned().collect(),
             current_scope: c.current_scope.clone(),
             pending_dirs: if truncated { Vec::new() } else { dirs },
@@ -1448,6 +1472,7 @@ impl Walker {
                 duration_secs: completed_at.saturating_sub(c.started_at),
                 model_version: queue::model_version_for_cache(),
                 scopes: c.scopes_all.clone(),
+                volume_ids: self.cfg.volume_ids.clone(),
                 counts: c.counts,
             };
             (c.full, completion)
@@ -1468,7 +1493,7 @@ impl Walker {
         // endpoint that has actually been covered (see
         // `detect::decide::deny_unclassified`). A console switch cannot know
         // whether THIS machine has been swept; this is how it finds out.
-        crate::detect::decide::set_sweep_completed(true);
+        super::discovery::publish_coverage(&completion.scopes, &completion.volume_ids, true);
         if let Err(e) = save_completion(&self.cfg.state_dir, &completion) {
             tracing::warn!(error = %e, "ml walker: could not persist sweep completion record");
         }
@@ -1521,6 +1546,8 @@ impl Walker {
 /// A clean stop persists the cursor and returns; it never leaves a half-written
 /// checkpoint (temp + rename), and never abandons progress it could have kept.
 pub fn run(walker: Arc<Walker>, stop: Arc<AtomicBool>) {
+    crate::background::lower_priority();
+    if !crate::background::wait_for_discovery(&stop) { return; }
     let slice = Duration::from_millis(WALK_SLICE_MS);
     let mut next_full_sweep_at: u64 = 0; // unix seconds; 0 ⇒ sweep now
 

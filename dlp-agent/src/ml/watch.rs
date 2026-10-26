@@ -28,11 +28,9 @@
 //!
 //! What it must never do
 //! ---------------------
-//! * **Never hash the whole file.** The cache key is the SHA-256 of the first
-//!   `MAX_HASHED_BYTES` only (contract C1) — the exact bytes the driver ships on
-//!   the read path. Hashing more produces a key the read path can never match,
-//!   and the cache would look healthy while hitting zero times. Hence
-//!   [`cache::read_prefix_for_hashing`], never `fs::read`.
+//! * **Never alias a whole-file verdict to a prefix.** Hash the exact bounded
+//!   stream snapshot, matching the driver's wire v4 whole-content identity.
+//!   A partial negative cannot clear bytes that were never classified.
 //! * **Never raise an incident** (F5). Classifying a file is not a detection.
 //!   Per-file incidents from a background sweep would flood the console and
 //!   train reviewers to ignore it.
@@ -89,7 +87,7 @@ pub const WAIT_SLICE_MS: u32 = 250;
 
 /// One unit of work for the background classifier.
 ///
-/// The bytes are the PREFIX the cache key was computed from, so the consumer
+/// The bytes are the exact snapshot the cache key was computed from, so the consumer
 /// must not re-read the file: re-reading could see different content and would
 /// store an answer under a key nothing looks up.
 ///
@@ -100,8 +98,7 @@ pub const WAIT_SLICE_MS: u32 = 250;
 pub struct ClassifyJob {
     pub key: CacheKey,
     pub content: Vec<u8>,
-    /// The file was longer than [`cache::MAX_HASHED_BYTES`]; the answer will
-    /// describe a prefix.
+    /// The bounded read omitted bytes; the answer describes only a prefix.
     pub truncated: bool,
     pub file_name: String,
 }
@@ -121,7 +118,7 @@ pub trait ClassifySink: Send + Sync {
 /// The production sink: the bounded background classifier in [`super::queue`].
 ///
 /// The key is passed through rather than recomputed — the watcher already
-/// hashed this prefix to do its cache lookup, and hashing 4 MiB twice per file
+/// hashed this snapshot to do its cache lookup, and hashing it twice per file
 /// is the one avoidable cost on this path.
 ///
 /// `false` from the queue is not necessarily "full": it also covers a duplicate
@@ -642,50 +639,30 @@ impl CreationWatcher {
             return outcome;
         }
 
-        // CONTRACT C1: the KEY is always the first min(size, 4 MiB) bytes and not
-        // one more — the exact prefix the driver hashes and ships on the read path.
-        // The bytes we EXTRACT from may reach further: a >4 MiB .docx or .pdf has
-        // its central directory / xref at the end, so a prefix does not parse at
-        // all and the file would be permanently unclassifiable. `read_for_classification`
-        // keeps the key on the prefix and escalates only those formats.
-        let prepared = match cache::read_for_classification(path, self.cfg.filter.max_file_bytes as usize) {
+        // Whole-stream identities match driver wire v4. Named streams have
+        // independent keys, and incomplete reads remain incomplete.
+        let reads = match cache::read_streams_for_classification(path, self.cfg.filter.max_file_bytes as usize) {
             Ok(v) => v,
-            Err(_) => {
-                self.stats.unreadable.fetch_add(1, Ordering::Relaxed);
-                return WatchOutcome::Unreadable;
-            }
+            Err(_) => { self.stats.unreadable.fetch_add(1, Ordering::Relaxed); return WatchOutcome::Unreadable; }
         };
-        let (content, truncated) = (prepared.content, prepared.truncated);
-        if content.is_empty() {
-            // Raced with a truncation between stat and open.
-            self.stats.skipped.fetch_add(1, Ordering::Relaxed);
-            return WatchOutcome::Skipped(SkipReason::Empty);
+        if reads.is_empty() { return WatchOutcome::Skipped(SkipReason::Empty); }
+        let file_name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let mut outcome = WatchOutcome::AlreadyClassified;
+        for prepared in reads {
+            if self.cache.get(&prepared.key, model_version).is_some_and(|v| !v.truncated) {
+                self.stats.already_classified.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            let submitted = self.sink.submit(ClassifyJob {
+                key: prepared.key, content: prepared.content, truncated: prepared.truncated,
+                file_name: file_name.clone(),
+            });
+            if submitted { self.stats.enqueued.fetch_add(1, Ordering::Relaxed); }
+            else { self.stats.refused.fetch_add(1, Ordering::Relaxed); }
+            outcome = post_read_outcome(false, submitted);
+            if !submitted { break; }
         }
-
-        let key = prepared.key;
-        if self.cache.get(&key, model_version).is_some() {
-            self.stats
-                .already_classified
-                .fetch_add(1, Ordering::Relaxed);
-            return post_read_outcome(true, false);
-        }
-
-        let file_name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let submitted = self.sink.submit(ClassifyJob {
-            key,
-            content,
-            truncated,
-            file_name,
-        });
-        if submitted {
-            self.stats.enqueued.fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.stats.refused.fetch_add(1, Ordering::Relaxed);
-        }
-        post_read_outcome(false, submitted)
+        outcome
     }
 
     /// Record a lost-notification event for `scope` and mark it for the walker.
@@ -740,6 +717,7 @@ pub fn spawn(
 
 #[cfg(windows)]
 pub fn run_scope(watcher: &CreationWatcher, scope: &Path, stop: &AtomicBool) {
+    crate::background::lower_priority();
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows::Win32::Storage::FileSystem::{

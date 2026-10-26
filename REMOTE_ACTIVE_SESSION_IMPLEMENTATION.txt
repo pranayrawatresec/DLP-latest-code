@@ -1,0 +1,290 @@
+REMOTE ACTIVE-SESSION SENSITIVE-READ PROTECTION - 2026-10-07
+
+This change adds an explicit active_session trigger to the existing remote file
+read controls. Existing policies retain running_host behavior. Implementation and
+isolated tests are complete only to the extent recorded below; this change has
+now been deployed to the test VM; see deployment evidence below. No live
+RustDesk, TightVNC, RDP, or other vendor connection has been validated with this
+new trigger. Earlier deployment notes in the other
+REMOTE_* files concern earlier behavior and are not acceptance evidence here.
+
+Capability correction after the VM test: RustDesk 1.4.9+67 rejects the prior
+external main-pipe query. The current source reports RustDesk as Unsupported
+and does not attempt that query. Connected-only RustDesk protection is not
+implemented by this correction. Historical test/build/deployment records below
+describe the earlier artifact; they are not proof of RustDesk compatibility.
+
+Policy and compatibility
+
+  trigger = running_host | active_session
+  admission = allow_connections is required for active_session, including Off.
+
+Omitting trigger in a complete historical policy means running_host. No saved
+policy is automatically switched to active_session. The console selector edits
+a draft; saving remains versioned, globally scoped, permission checked and audited.
+The existing sensitive-read preset preserves the selected trigger and does not
+silently opt existing policies into active-session behavior.
+
+For enabled policies, executable paths are optional when admission permits
+connections and detect_known_tools=true. Paths remain required when blocking
+configured tools or when automatic detection is disabled. Selected-directory
+scope still requires protected_paths. All-files scope can omit those paths.
+Other existing EDM, IDM, ML, reader and network policies continue to apply.
+
+New agents request management contract 4 and persist cache schema 4. This requires
+the updated management server and agent. Complete old server documents and cache
+schemas 1-3 retain running_host semantics. Contract-4 delivery and schema-4 caches
+require the trigger field. The server refuses enabled active-session or automatic
+pathless policies to contract 1-3 agents with 426 and requiredContract=4; it never
+silently substitutes host-presence enforcement. Earlier admission/scope gates
+remain intact. Off can be projected for older agents to clear old controls.
+Only equivalent Off projections permit same-version cache representation upgrades;
+rollback and enabled same-version content changes are rejected.
+
+Migration 028_remote_active_session.sql changes the document CHECK only. Existing
+rows, versions, authors, timestamps and column defaults remain unchanged. Absent
+stored trigger is interpreted as running_host. The migration was applied to the
+live management schema during the authorized VM deployment, with an exact
+before/after equality check of the authored policy rows. Its isolated PostgreSQL test
+creates a temporary schema within a rolled-back transaction.
+
+There is no new minifilter wire format. Active-session decisions select which
+existing protocol-3 session and exact process identities are sent to the driver.
+The currently compatible protocol-3 driver remains required for service-process
+read coverage; an older driver cannot establish readiness for that behavior.
+
+Coverage by detection mode
+
+running_host automatically recognizes incoming-capable hosts from the existing
+known-tool registry: RustDesk, AnyDesk, TeamViewer, RealVNC, TightVNC, UltraVNC,
+Chrome Remote Desktop, Splashtop and LogMeIn/GoTo. Explicit executable paths and
+the existing verified signed-identity fallback also remain available. Automatic
+discovery covers the registry's supported identities, not every possible custom,
+renamed, injected, inaccessible or future remote tool. Outbound-only viewer names
+are excluded from automatic host detection. An explicitly configured viewer still
+activates running_host protection by operator choice.
+
+active_session has narrower, source-specific coverage:
+
+  RustDesk: Unsupported. The prior external count-query adapter is disabled;
+  no vendor IPC request is attempted. Stock 1.4.9 requires the main-pipe client
+  executable to match RustDesk even when the client runs as LocalSystem. Our
+  previous protocol fixtures did not validate this vendor authorization boundary.
+  Unsupported describes the absence of a validated integration in this agent;
+  it is not inferred from FileVersion or a transient pipe-close error and never
+  means Idle. Previous confirmed restrictions remain in the session ledger.
+  Connected-only coverage requires a validated vendor-approved read-only API
+  or cooperative authenticated integration. Running-host recognition is unchanged.
+  https://github.com/rustdesk/rustdesk/blob/1.4.9/src/ipc.rs#L483-L491
+  https://github.com/rustdesk/rustdesk/blob/1.4.9/src/ipc/auth.rs#L624-L654
+
+  TightVNC: the stock service or user-session control pipe is queried using the
+  read-only GET_CLIENT_LIST command. Its complete list contains authenticated,
+  initialized clients in the normal protocol phase. A positive list activates
+  protection and a complete empty list establishes Idle. View-only and normal
+  clients with file-transfer capability are included; actual transfer behavior
+  still requires vendor acceptance tests. Unsupported protocol versions and
+  incomplete, malformed or unavailable replies are Unknown.
+  Native-pipe fixtures have passed; live TightVNC session acceptance testing has
+  not been completed. The fixtures alone do not establish vendor compatibility.
+  Primary reference: official TightVNC 2.8.90 source, ControlProto.h,
+  ControlClient.cpp and RfbClientManager::getClientsInfo.
+  https://www.tightvnc.com/download/2.8.90/tightvnc-2.8.90-src-gpl.zip
+
+  Native Windows RDP: protocol 2 plus WTSActive activates the observed session.
+  If the logon token cannot be resolved, its session restriction remains with
+  unknown logon identity and readiness stays incomplete. A mere listener or disconnected protocol history
+  does not. Unknown/transitional evidence preserves an existing RDP restriction;
+  definitive disconnect, logoff or a new logon identity can clear its old evidence.
+  WTS service notifications request prompt refresh; normal polling still applies.
+  https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/ne-wtsapi32-wts_connectstate_class
+
+  AnyDesk, TeamViewer, RealVNC, UltraVNC and other known/custom hosts currently
+  report Unsupported for active-session queries. Their known process identities
+  remain useful in running_host mode. No verified active-session adapter for
+  these products is included. Online presence, a listening socket, a TCP transport
+  connection or an incomplete log is not accepted as an authenticated session.
+  AnyDesk's documented --get-status reports online status; licensed cloud APIs
+  and vendor logs need additional completeness/freshness validation before use.
+  https://support.anydesk.com/command-line-interface-for-windows
+  https://support.anydesk.com/rest-api
+
+Lifecycle, Unknown state and operational limits
+
+Provider state is Active, Idle, Unknown or Unsupported. Active carries a nonzero
+connection count. Missing, stale, invalid or unavailable telemetry never becomes
+Idle. Host identity is PID plus creation time; late replies from a previous PID
+incarnation cannot activate or clear its replacement. Multiple peers and hosts
+are aggregated; one disconnect cannot clear another active host's restriction.
+
+A previously confirmed Active host remains restricted through Unknown, Unsupported,
+telemetry expiration and incomplete inventories. Fresh full-state Idle, verified
+process exit or verified identity replacement clears that host's retained evidence.
+An initially Unknown/Unsupported host has no prior active evidence to retain and
+may receive no active-session restriction. This is an explicit coverage gap, not
+a verified local/idle decision. Choose running_host when presence-based conservative
+coverage is required for products without an active-session integration.
+
+After an agent service restart, driver acknowledgements expose counts rather than
+recoverable identities. If the driver retains a nonempty snapshot and fresh session
+reconciliation is incomplete, the new worker preserves the driver snapshot instead
+of replacing it with an empty initial Unknown result. Restrictions may consequently
+persist until the source/inventory gap is resolved or an explicit policy change
+clears the feature. This does not reconstruct missing identities or remove the
+initial gap on a machine with no retained snapshot.
+
+Active host processes are themselves restricted using exact creation identities.
+An ordinary host is also mapped to its Windows desktop session. A service host or
+host with no authoritative desktop mapping conservatively restricts all enumerated
+interactive desktops while active/retained. It does not claim a verified mapping to
+one remote user's desktop and does not cover every possible delegated service broker.
+The local user in an affected session receives the same read restriction.
+
+Vendor queries run on two bounded workers, with a bounded queue and per-query
+deadline. Local named-pipe server ownership is matched to the observed PID and
+creation identity. Replies are parsed with length/count limits; peer addresses
+are not retained. Providers issue read-only queries and do not launch vendor
+commands or change vendor configuration. These controls do not make a custom
+lookalike executable an authenticated trusted vendor identity.
+
+Active-session observation uses approximately one-second polling/refresh spacing,
+plus process inventory, worker queue, vendor query and scheduling time. Notifications
+can shorten a wait. This is not a guaranteed maximum detection latency. A connection
+and a read can occur between samples. There is no before-first-frame, before-first-
+read or zero-leak guarantee. Unsupported hosts and channels remain explicit gaps.
+
+The driver applies the existing EDM/IDM/ML fresh-read decisions to affected readers,
+including approved viewers such as Edge and Acrobat. unknown_action concerns FILE
+classification; it is separate from Unknown SESSION telemetry. Unknown-file Audit
+can allow unclassified sensitive content. Unknown-file Block can deny application
+resources. Ordinary local DLP denials remain independently effective.
+
+Already-open handles, mapped bytes, decoded PDF pages, rendered documents and
+application memory are not revoked. Existing clipboard content, screenshots,
+printing and arbitrary capture channels are not secured by this new-read gate.
+A sensitive document opened before a remote session may remain visible. No
+arbitrary Edge/Acrobat screen blanking is implemented.
+
+Status and review
+
+Use the matching agent's remote-status --json command and inspect fresh,
+policy_current, trigger, session_detection_complete, session_sources,
+native_rdp_active_sessions, restricted_sessions and restricted_processes alongside
+driver/network readiness.
+Provider source rows report state, sample age, retained restriction and a reason.
+Detailed rows are capped at 64 with bounded reason text; session_source_count and
+session_sources_truncated make this reporting limit explicit. Enforcement still
+evaluates every tracked host and refuses an over-capacity driver snapshot.
+Native RDP has a separate active-session list rather than a vendor source row.
+Missing or incompatible report fields cannot establish
+active-session readiness. Unknown providers keep aggregate readiness false even
+when the currently observed driver snapshot has been applied successfully.
+
+network_filters=0 means this subsystem's verified owned filters are absent only
+when network_state_verified/network_policy_applied establish that fact. Other
+firewall and DLP rules may still block connections. Saving in the console confirms
+the central policy, not delivery, source health or endpoint enforcement.
+
+Manual regression and acceptance cases after a separately reviewed deployment
+
+1. Preserve the current policy/version and record ordinary local behavior using
+   a known EDM/IDM-sensitive sample, a clean control and an ML-only sample where
+   the model is available. Confirm agent/server compatibility and protocol 3.
+   After saving a policy, run dlp-agent.exe remote-status --json on the endpoint.
+   Require fresh=true, policy_current=true and trigger=active_session, then check
+   session_sources and its provider state before interpreting a file test. A save
+   acknowledgement or an arbitrary wait does not prove endpoint delivery.
+   An Unsupported RustDesk source is a coverage gap, not an idle-test pass.
+2. Start supported hosts with no peer. Require fresh complete Idle before expecting
+   ordinary local fresh opens. Exercise outgoing viewer-only use separately.
+3. Connect and authorize TightVNC view-only/control and native RDP.
+   Confirm the provider or native session becomes active, the affected desktop and
+   host process are restricted, owned connection-denial filters are absent, and
+   keyboard/mouse plus clean-file opens remain usable.
+4. After status confirms activation, freshly open sensitive files through Edge,
+   Acrobat, command-line readers and the vendor's transfer feature. Verify actual
+   bytes at a controlled test receiver, not just a process exit code. Test
+   TightVNC transfer-capable sessions separately. RustDesk desktop and transfer
+   sessions are unsupported and must not be passed as verified detection.
+5. Connect two peers, disconnect one, and then the final peer. Keep the host running.
+   Restriction must remain for the surviving peer; fresh full-state Idle should
+   restore ordinary local reads when no other host/RDP/local policy requires denial.
+6. Repeat with two vendors, user and service instances, multiple Windows users,
+   view-only access and service-mediated transfers. Verify conservative all-desktop
+   scope when the service cannot identify the exposed desktop.
+7. Interrupt telemetry during a confirmed active session; expire a sample, deny
+   pipe access, supply malformed/oversized replies and make enumeration incomplete.
+   Confirm Unknown and retained restrictions. Repeat from startup with no earlier
+   active sample to demonstrate the disclosed initial gap.
+8. Stop/restart hosts, reuse PIDs, reconnect quickly, disconnect/reconnect RDP,
+   log off/on, and restart the agent service with driver restrictions present.
+   Confirm old replies do not control a new process and the restart guard preserves
+   a nonempty driver snapshot while evidence is unresolved.
+9. Test unsupported RustDesk/AnyDesk/TeamViewer/RealVNC/UltraVNC with no configured paths.
+   Confirm automatic host discovery but Unsupported active-session capability;
+   do not record these products as covered by active-session enforcement.
+10. Test Audit, Off, both triggers, absent legacy trigger, pathless automatic mode,
+    configured-only mode, save conflicts, older-agent 426 responses, and cache
+    rollback/same-version rejection. Confirm no legacy enabled policy is reinterpreted.
+11. Open a sensitive document before connection and demonstrate that displayed or
+    cached content remains visible. Include cold viewer launch, clean files,
+    classifier unavailability, unknown-file choices, unsupported formats and shares.
+    Measure connection-to-enforcement delay without turning a measurement into a
+    no-race guarantee.
+
+Historical validation recorded before the RustDesk capability correction
+
+Policy/server tests: 14 unit/isolated HTTP tests passed, covering contract4 delivery,
+older-agent refusal, safe Off projections, defaults, strict validation, versioning,
+authorization and audit rollback. The real PostgreSQL migration regression passed
+in an isolated temporary schema and rolled back all changes. Frontend production
+build and targeted RemotePolicy.jsx lint passed after the provider/Unknown copy
+clarification. Twelve mocked browser regressions passed: explicit trigger selection,
+legacy preservation/no autosave, optional paths, invalid admission combinations in
+every mode, selected-scope roots, preset preservation, large versions, failed saves,
+conflicts/reload, background refetch, read-only permissions and narrow-screen copy.
+Every browser API request was intercepted; no live policy writes occurred.
+Harness, result JSON and desktop/mobile screenshots:
+  D:\DLP_VM_TESTS\remote-active-session-build-20261007\frontend-browser-checks.cjs
+  D:\DLP_VM_TESTS\remote-active-session-build-20261007\frontend-browser-results.json
+Coordinated Rust checks passed:
+  - 100 distinct remote tests (full 98-test suite, then the updated 23-test
+    session suite including two added regression cases).
+  - 8 policy/check-in tests.
+  - 44 kernel-interface decision tests.
+  - 7 EDM/IDM bundle tests and 13 ML read-path tests.
+Total: 172 distinct Rust checks. Native Windows named-pipe fixtures are included
+in the remote suite; these are interoperability/ownership fixtures, not live
+vendor compatibility tests. Final session tests also cover configured-only
+RustDesk delegation and bounded status output under malicious error text.
+
+Release build passed: cargo build --release --bin dlp-agent.
+Binary: D:\DLP_GUIDE\dlp-agent\target\release\dlp-agent.exe
+SHA256: 9F89474CD7AA12D68D8F63654932D084781A2B9393A6835BA7FD64D23E465946
+Size: 14092288 bytes. Built at 2026-10-07 10:35:52 UTC.
+No driver source or wire protocol change was needed for this trigger. No new
+driver artifact was built. During the subsequent authorized deployment, this
+agent was installed on DESKTOP-1BT5V9D and the existing protocol3 driver retained.
+Migration028 was applied and the management agent listener reloaded; saved policy
+version7 remained unchanged. The VM received cache schema4 and passed service,
+ML-loadability, clean-read, exact-hash and remote-control health checks. The
+running_host trigger remains enabled; active_session was not activated globally.
+Deployment evidence and maintenance/rollback details:
+  D:\DLP_VM_TESTS\remote-active-session-deploy-20261007\RESULTS.txt
+None of these checks substitutes for the live vendor/session acceptance cases above.
+
+RustDesk capability correction validation - 2026-10-07
+
+  cargo test --lib remote -- --test-threads=1: 98 passed. This includes known
+  identity/configured-path Unsupported routing, retained-active behavior, and
+  unchanged TightVNC native-pipe fixtures. No rejected RustDesk IPC is attempted.
+  npx.cmd eslint src/pages/RemotePolicy.jsx: passed.
+  npm.cmd run build (frontend): passed.
+  Twelve mocked browser regressions passed, including the corrected unsupported
+  RustDesk and TightVNC live-test limitations on the mobile policy editor.
+  Browser API calls were intercepted; no live policy writes occurred.
+  D:\DLP_VM_TESTS\remote-rustdesk-capability-fix-20261007\frontend-browser-results.json
+
+These source corrections have not been built into a new release agent or deployed
+to the VM. They correct capability reporting and stop unsupported queries; they
+do not implement connected-only RustDesk protection.

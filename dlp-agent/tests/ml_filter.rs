@@ -295,13 +295,14 @@ fn every_allowlisted_extension_is_one_the_extractor_accepts() {
 }
 
 #[test]
-fn formats_the_extractor_refuses_are_not_allowlisted() {
+fn excluded_binary_formats_are_not_walked_but_renamed_text_is_inspected() {
     for ext in ["exe", "dll", "png", "jpg", "mp4", "iso", "doc", "xls", "docm", "7z"] {
         assert!(
             !extension_supported(ext),
             ".{ext} must not be allowlisted — the extractor cannot read it"
         );
-        let err = extract_text(b"dlp filter probe", &format!("probe.{ext}"))
+        assert!(extract_text(b"readable renamed document", &format!("probe.{ext}")).is_ok());
+        let err = extract_text(b"\0\xff binary probe", &format!("probe.{ext}"))
             .expect_err("extractor should refuse an unsupported format");
         assert_eq!(err.reason, Reason::UnsupportedFormat);
     }

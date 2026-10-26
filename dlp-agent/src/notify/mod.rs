@@ -49,6 +49,19 @@ pub fn on_block_for_incident(cfg: &NotifyConfig, inc: &UsbIncident) {
     dispatch(&cfg.aumid, &title, &body);
 }
 
+/// Tells the user a sensitive open is being verified. Called only when the wait
+/// is already noticeable; silent under the same policy as block toasts.
+pub fn on_capture_wait(cfg: &NotifyConfig) {
+    if !cfg.enabled || cfg.mode == NotifyMode::Covert {
+        return;
+    }
+    dispatch(
+        &cfg.aumid,
+        &cfg.org_name,
+        "Verifying screen-capture protection before opening this file...",
+    );
+}
+
 /// Render a toast in the CURRENT session — used by the `dlp-agent toast`
 /// subcommand that the Session-0 service spawns into the user session, and
 /// usable directly when the agent already runs interactively.

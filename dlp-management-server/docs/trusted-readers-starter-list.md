@@ -1,134 +1,99 @@
-# Trusted-reader allowlist — starter list & curation guide
+# Trusted readers: application approvals and migration
 
-The **trusted-reader allowlist** is the set of applications permitted to *read*
-sensitive content locally on an endpoint. With read-deny enabled, every process
-that does **not** match an allowlist entry is treated as an untrusted reader and
-the kernel minifilter denies it the read of in-scope sensitive files.
+With read protection in **Enforce + Allowlist**, applications need a matching
+sensitive-read grant. A matching deny rule overrides that grant. Other controls,
+including remote-session protection, can independently deny a read.
 
-An **empty** allowlist (or a `central`-authority list with no entries) means
-*nothing* is trusted — the machine is unusable the moment protection turns on,
-because even the app that owns a file (Word opening its own `.docx`) is denied.
-Migration `015_seed_starter_trusted_readers.sql` therefore ships a safe baseline;
-this guide explains it and how to curate the rest.
+A verified publisher identifies who signed an executable; it does not authorize
+every application that publisher signs to read sensitive data. The current agent
+therefore does **not** grant sensitive reads from publisher-only, executable-name-only,
+or directory-only allow rules. Removing an application from **Blocked applications**
+removes its explicit deny; it does not create an approval.
 
-## What ships by default (migration 015, global scope)
+## Approving an application in the console
 
-| Type | Value | Covers |
-|---|---|---|
-| publisher | `Microsoft Windows` | The OS: Explorer, Notepad/WordPad, Photos, the search indexer, inbox apps |
-| publisher | `Microsoft Corporation` | Office, **Edge (browser + built-in PDF viewer)**, Teams, OneDrive, **Microsoft Defender (AV)** |
-| publisher | `Microsoft Windows Publisher` | Inbox/Store components and system tooling |
-| path | `C:\Program Files\DLP Agent` | The DLP agent's own install tree |
+Use **Trusted applications → Application identity** and supply:
 
-On a Microsoft-centric endpoint this baseline already covers the **browser**,
-**PDF viewer**, and **antivirus** (all Edge/Defender). The seed is idempotent
-(`ON CONFLICT DO NOTHING`) and **never overwrites** an entry an admin already
-added — re-running migrations is safe.
+| Field | Required value |
+|---|---|
+| Code-signing publisher | The verified signer's common name (CN) |
+| Installed application path | The full executable path, or a specific installation directory |
+| Executable name | Required for a directory path; optional for a full `.exe` path |
 
-## Why publisher rules (and the match order)
+All supplied constraints must match the **same process image**. Separate publisher
+and name rules do not combine into an application approval. Matching is
+case-insensitive, and directory paths match at path-component boundaries.
 
-The agent decides an application's identity in priority order **publisher →
-path → name**:
+For example, approve Edge only after verifying its actual installation and signer:
 
-- **`publisher`** — the Authenticode **signer common-name (CN)**, e.g.
-  `Microsoft Corporation`. Spoof-resistant: a renamed piece of malware cannot
-  sign as Microsoft, so it can never inherit this trust. **Prefer this.**
-- **`path`** — an image-path prefix, matched at a path-component boundary
-  (`C:\Program Files\Adobe` matches `...\Adobe\Acrobat\...` but not
-  `...\AdobeEvil`). Use for unsigned-but-trusted tools in a
-  non-user-writable directory.
-- **`name`** — the image base name (`winword.exe`). **Weakest** — anything
-  renamed to that name is trusted. The console flags name rules with an amber
-  caution. Avoid unless paired with app-control (WDAC/AppLocker).
-
-## Vendors to enable per deployment (NOT seeded)
-
-Add these from the console (Trusted Applications → Add) only if the site uses
-them. Values are the current Authenticode signer CNs — **verify on your own
-build** (signers change with corporate renames):
-
-| App | Type | Value |
-|---|---|---|
-| Adobe Acrobat / Reader | publisher | `Adobe Inc.` (older builds: `Adobe Systems Incorporated`) |
-| Google Chrome | publisher | `Google LLC` |
-| Mozilla Firefox | publisher | `Mozilla Corporation` |
-| 7-Zip | publisher | `Igor Pavlov` |
-| Notepad++ | publisher | `Notepad++` |
-| CrowdStrike (AV/EDR) | publisher | `CrowdStrike, Inc.` |
-| SentinelOne (AV/EDR) | publisher | `Sentinel Labs, Inc.` |
-| Symantec / Broadcom (AV) | publisher | `Broadcom Inc.` |
-| Veeam (backup) | publisher | `Veeam Software Group GmbH` |
-| Commvault (backup) | publisher | `Commvault Systems, Inc.` |
-| Veritas / NetBackup (backup) | publisher | `Veritas Technologies LLC` |
-
-### How to find the exact signer CN for an app
-
-On a machine that has the app installed, in PowerShell:
-
-```powershell
-(Get-AuthenticodeSignature "C:\Program Files\Adobe\Acrobat DC\Acrobat\Acrobat.exe").SignerCertificate.Subject
-# CN=Adobe Inc., OU=Acrobat DC, O=Adobe Inc., L=San Jose, S=California, C=US, ...
+```json
+{
+  "publisher": "Microsoft Corporation",
+  "path": "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe"
+}
 ```
 
-Use the **CN=** value (`Adobe Inc.`) as the `publisher` rule value.
+This is an example identity, not an automatic approval or a guarantee that the
+path exists on an endpoint. Edge's executable name is `msedge.exe`.
 
-## Curation principles
+On an endpoint, inspect the signature for the actual executable:
 
-1. **Least privilege.** Trust the specific apps a site actually uses, not broad
-   categories. Every trusted reader is one more program allowed to pull
-   sensitive bytes locally.
-2. **Publisher over path over name.** Only drop to `path` for unsigned trusted
-   tools in a protected directory; only drop to `name` with app-control backing.
-3. **Scope with groups where it helps.** A reader can be global (every group) or
-   scoped to one endpoint group — e.g. trust a niche engineering tool only for
-   the engineering group, not the whole estate.
-4. **Review periodically.** Remove apps that are decommissioned; the smaller the
-   list, the smaller the local-read surface.
-5. **The agent is self-trusted in the kernel** (its own I/O is skipped), so it
-   does not strictly need an allowlist entry; the seeded path rule only covers
-   auxiliary tooling shipped alongside it.
+```powershell
+$ApplicationPath = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
+$ApplicationSignature = Get-AuthenticodeSignature -LiteralPath $ApplicationPath
+$ApplicationSignature.Status
+$ApplicationSignature.SignerCertificate.Subject
+```
 
-## Blocked applications (deny-override)
+Verify that the status is `Valid`, then use the subject's `CN` value as the
+publisher. An unavailable or unverified signer cannot satisfy a publisher
+constraint. Choose administrator-controlled installation directories and approve
+only applications the deployment needs.
 
-Publisher trust is coarse: trusting `Microsoft Corporation` (for Office, Explorer,
-Defender) also trusts every other app that vendor signs — including the built-in
-**exfiltration channels**: Teams, OneDrive, Edge, Outlook. A file a trusted app is
-allowed to read can be taken off the box by that same app (a Teams chat, a OneDrive
-sync, a browser upload). The **Blocked applications** list (console → Trusted
-applications → *Blocked applications*, `kind = deny`) carves those apps out of a
-broad publisher trust:
+After saving, confirm the endpoint has synchronized the rule, close all processes
+of the application, and reopen a sensitive test file. Compare with a clean file.
+Check incident reasons if access still fails: another deny or remote policy may
+apply. An application read approval does not by itself restrict uploads,
+clipboard access, or other export channels.
 
-> Effective trust on the endpoint = **matches an allow rule AND matches NO deny
-> rule.** A deny rule wins over any allow — so `Microsoft Corporation` stays
-> trusted for Office while `ms-teams.exe` is blocked.
+## Database migration and existing installations
 
-We deliberately **seed no deny rules** (an opinionated block could break a site
-that legitimately shares via Teams internally). Enable the ones a site wants from
-this list. **Prefer `name`** for a block — it catches the app across per-user
-(`%LOCALAPPDATA%`), machine-wide (`C:\Program Files`), and Store/MSIX
-(`C:\Program Files\WindowsApps`) installs, and a name rule's usual weakness
-(spoofing) barely matters for a *deny*.
+The management database must have
+`024_application_reader_identity.sql` applied before it can store
+`matchType: application`. Without it, the API may validate the identity but
+PostgreSQL rejects the insert with `trusted_readers_match_type_check`.
 
-| App (why it's an exfil channel) | matchType | value |
-|---|---|---|
-| Microsoft Teams (new / MSIX) | name | `ms-teams.exe` |
-| Microsoft Teams (classic) | name | `Teams.exe` |
-| OneDrive (auto-sync to cloud) | name | `OneDrive.exe` |
-| Microsoft Edge (web upload) | name | `msedge.exe` |
-| Google Chrome (web upload) | name | `chrome.exe` |
-| Slack | name | `slack.exe` |
-| Dropbox | name | `Dropbox.exe` |
-| Google Drive | name | `GoogleDriveFS.exe` |
-| Outlook (classic desktop) | name | `outlook.exe` |
+The revised migration is **schema-only**: it adds `application` to the accepted
+match types. It does not insert application approvals, delete existing rules, or
+change group assignments. Apply it through the migration workflow, which records
+the filename in `schema_migrations` in the same transaction.
 
-### The security limit — state it to the customer
+Migration 015 historically seeded Microsoft publisher rules and the DLP install
+directory. Those entries remain visible, but they do not grant sensitive reads
+with the current agent. Curate explicit application identities through the
+console; upgrading the schema does not approve Edge, Office, or other readers.
 
-Deny-override closes the **default** leak: the exfil app installed and run normally
-can no longer read sensitive files. It **cannot** stop a determined insider who
-**copies or renames a publisher-trusted binary** to escape a name/path deny while
-still matching the publisher allow — that residual hole is inherent to publisher
-trust. Fully closing it needs **application control (WDAC/AppLocker)** pinning what
-may run, or not trusting the publisher at all (drop the publisher allow and list
-only the specific signed apps a site needs). Blocking `OneDrive.exe` is the
-highest-value single entry: it auto-syncs to the cloud with no user action, making
-it a silent, continuous channel.
+An earlier version of migration 024 replaced those starter entries with
+application grants. Installations that already applied that version retain their
+existing policies: the migration runner skips recorded filenames and the revised
+file does not undo earlier changes. Review those approvals in the console.
+
+Legacy **exact executable path** allow rules still grant sensitive reads without
+requiring a publisher. This compatibility behavior does not extend to directory
+or name-only rules. Review such entries carefully; the path must be protected
+against executable replacement. Prefer the publisher-constrained application
+identity for new signed-application approvals.
+
+## Deny rules and deployment scope
+
+Publisher, path, and executable-name matchers remain usable as deny rules. A
+matching deny wins even when an application identity otherwise grants access.
+For example, a deny for `msedge.exe` prevents the approved Edge identity from
+granting sensitive reads. Name-based denies depend on the executable retaining
+that name; they are not a substitute for application control.
+
+Global rules apply to every endpoint group; group-specific rules apply to that
+group. The endpoint's reader-authority policy determines whether local rules are
+merged with central rules or only central rules are used. Review both the policy
+and the effective approvals before enabling enforcement. Schema migration adds
+no new approvals automatically.

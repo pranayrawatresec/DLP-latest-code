@@ -1,0 +1,72 @@
+WINDOWS TEST VM RECOVERY - 2026-10-13
+
+Target: DESKTOP-1BT5V9D, VMware Windows 10 x64.
+Recovered directly with the user's authorization after the VM was restored to
+the October 6 snapshot. No re-enrollment or identity replacement was needed.
+
+CRASH EVIDENCE
+VMware's 07:06:47 UTC log reports host disk error 112, freeSpace=0, while
+writing Windows 10 x64-000003.vmdk on host C:. At 07:09:36 UTC the session
+was aborted after Cancel was selected. This establishes host disk exhaustion
+as the recorded failure; it does not establish a DLP driver bugcheck.
+The user subsequently restored snapshot 19 before this recovery.
+At the final installation check host C: had approximately 50 GiB free.
+
+RESTORED COMPONENTS
+Agent: October 13 console + AppContainer capture-policy permission fix.
+ SHA256 DDAECF4FC1863294C2D84B40B4B2BD314704921A3E7584AA1DB1C5C2E04B58D4
+Driver: paired October 12 test-signed capture minifilter.
+ C:\Windows\System32\drivers\dlpflt-capture-20261012-58b2c3cf.sys
+ SHA256 58B2C3CF4143C6EC0DAAE54C3441F52E833E5890FCA783B976C68998959E5CE0
+Capture: x64/x86 hook DLLs, injectors and updated x64 policy publisher.
+ML: V6.2.01 model, tokenizer, split models and ONNX Runtime verified.
+All 21 recovery payload files matched their recorded checksums. Existing ML
+files matched and were retained. Driver signature was Valid on the VM.
+
+POST-REBOOT CHECKS (completed 08:25:29 UTC / 13:55:29 IST)
+- DLPAgent, dlpflt and BFE Running after Windows restarted.
+- Agent Auto start; driver System start; unrestricted agent service SID.
+- Driver attached to four volumes, including C: and D:.
+- Installed agent and driver checksums correct.
+- Existing sealed identity and agent.toml preserved byte for byte.
+- Management server received fresh capture policy Off, console version 5.
+- ML model V6.2.01 loaded with no load error.
+- Seven checks passed: capture-status, remote-status command, ml-status,
+  ordinary command, clean fixture read, sensitive fixture read denial,
+  repeated sensitive read denial. A successful remote-status command does
+  not attest remote enforcement coverage.
+- Existing global remote policy remained unchanged. Its early post-boot
+  report had UnknownLogon and incomplete provider coverage; remote-session
+  enforcement was not validated by this recovery.
+
+CURRENT TEST STATE
+Screen capture is OFF in the management console, version 5. This was saved
+with a version increment and the server's audit chain under maintenance actor
+local-maintenance:vm-recovery-20261013. Do not expect screenshot blocking while
+Off. Audit also permits captures. Capture enforcement remains unverified.
+The current capture implementation selects all files in configured folders;
+fingerprint/ML-only screenshot selection is still not implemented.
+
+Fixture: C:\DLP-Capture-Test\public-test.txt
+Guest rollback backup: C:\ProgramData\DLP-Recovery-20261013
+  SYSTEM/Administrators only; old agent/driver, service registry exports,
+  top-level enrollment/configuration/state files. Existing logs retained.
+Temporary guest payload folder and ZIP are removed after successful checks;
+the host recovery package remains available.
+
+Evidence and recovery scripts:
+ D:\DLP_VM_TESTS\vm-recovery-20261013
+ verification.json       post-reboot results
+ finish-result.json      installation and model/enrollment checks
+ postboot-services.txt   startup settings and loaded filter
+ vmware-crash-0709.log   preserved original VMware failure log
+ cleanup-result.json     temporary staging cleanup and final status
+
+During installation, Start-Process returned a null ExitCode to the first
+verification wrapper. No service was started at that point. The wrapper was
+corrected to use System.Diagnostics.Process, validation resumed, and the
+post-reboot checks above passed. The initial failed attempt is retained in
+install-progress.json; do not treat it as the final outcome.
+
+No agent/kernel source changes were made for this recovery. The verified
+release binaries were redeployed. These remain VM test builds.

@@ -63,6 +63,13 @@ pub struct Config {
     #[serde(default)]
     pub netfilter: NetfilterConfig,
 
+    /// Independent remote-access controls. Absent/off preserves local behavior.
+    #[serde(default)]
+    pub remote: crate::remote::RemotePolicy,
+    /// Runtime-only policy error: keep existing remote controls on cache faults.
+    #[serde(skip)]
+    pub remote_policy_error: Option<String>,
+
     /// Optional endpoint-notification settings (`[notify]`). Controls the native
     /// Windows "blocked by DLP" toast the agent shows the end user on any block.
     /// An absent section yields the safe default: toasts ON, standard verbosity.
@@ -967,6 +974,8 @@ impl Config {
                 kguard: KguardConfig::default(),
                 clipboard: ClipboardConfig::default(),
                 netfilter: NetfilterConfig::default(),
+                remote: crate::remote::RemotePolicy::default(),
+                remote_policy_error: None,
                 notify: NotifyConfig::default(),
                 crypto: CryptoConfig::default(),
                 webupload: WebuploadConfig::default(),
@@ -1025,6 +1034,13 @@ impl Config {
         format!("{}/agent/clipboard-policy", self.server_url.trim_end_matches('/'))
     }
 
+    pub fn remote_policy_url(&self) -> String {
+        format!("{}/agent/remote-policy", self.server_url.trim_end_matches('/'))
+    }
+    pub fn capture_policy_url(&self) -> String {
+        format!("{}/agent/capture-policy", self.server_url.trim_end_matches('/'))
+    }
+
     /// Agent-facing ML document-classification policy endpoint (enabled,
     /// thresholds, action, fail-block, selected label ids). Served over the same
     /// mTLS listener as check-in; metadata only — the MODEL itself is shipped by
@@ -1033,48 +1049,16 @@ impl Config {
         format!("{}/agent/ml-policy", self.server_url.trim_end_matches('/'))
     }
 
-    /// THE scope list for the ML at-creation watcher and the at-rest walker.
-    ///
-    /// ONE SCOPE LIST, NOT TWO. The read-deny watch-set (`[kguard] watch_paths`,
-    /// itself pushed down from the console read-deny policy) already says which
-    /// fixed-volume files the driver classifies an untrusted reader against. The
-    /// whole point of this pipeline is to have an answer ready for exactly those
-    /// reads, so deriving from that set is not a convenience — a second,
-    /// independently-edited list would drift, and the drift would be silent and
-    /// one-directional: files inside the driver's watch-set but outside the
-    /// pipeline's scopes are read-adjudicated with nothing in the cache, which is
-    /// the coverage hole this feature exists to close. [`MlConfig::scopes`] is
-    /// therefore an OVERRIDE, empty by default, not the normal way to configure
-    /// this.
-    ///
-    /// Three translations are needed, because the two lists are not the same kind
-    /// of string:
-    ///
-    /// * **Volume-relative → absolute.** `watch_paths` entries are volume-
-    ///   relative (`\Users`), matched by the driver on whichever volume it is
-    ///   attached to. A user-mode watcher needs a real directory, so each entry
-    ///   is anchored to the SYSTEM drive — which is the only fixed volume the
-    ///   agent attaches (`readdenypolicy::attach_fixed_volume("C:")`), so it is
-    ///   also the only fixed volume whose reads ever up-call. Data on a second
-    ///   fixed volume needs the override, and needs the attach extended too.
-    /// * **Wildcards → their fixed prefix.** `\Users\*\OneDrive` becomes
-    ///   `C:\Users`: a superset, so coverage is never lost, and the per-file
-    ///   filter throws the extra away cheaply.
-    /// * **Nesting → the outermost.** `\Users` plus `\Users\Public` is one tree;
-    ///   watching it twice would double every notification and sweep it twice.
-    ///
-    /// With `watch_paths` empty (a site that has not turned on fixed-volume
-    /// scanning) the fallback is the user-profile root. It is the one directory
-    /// on a Windows endpoint that is certain to hold the documents this feature
-    /// is about, and an empty list would otherwise mean the producers never
-    /// start, the cache stays empty, and every read misses — a feature that looks
-    /// deployed and does nothing.
-    pub fn ml_scopes(&self) -> Vec<PathBuf> {
-        if !self.ml.scopes.is_empty() {
-            return prune_nested_scopes(self.ml.scopes.clone());
-        }
+    /// Legacy discovery scopes, preserved when remote protection is off.
+    /// Explicit ML scopes override the system-drive read-deny watch prefixes;
+    /// with neither configured, the profile root supplies the existing fallback.
+    /// Wildcards become fixed leading directories and nested scopes are pruned.
+    /// Active remote discovery is merged separately and never defines read trust.
+    fn ml_base_scopes(&self) -> Vec<PathBuf> {
         let drive = system_drive();
-        let scopes: Vec<PathBuf> = if self.kguard.watch_paths.is_empty() {
+        let scopes: Vec<PathBuf> = if !self.ml.scopes.is_empty() {
+            self.ml.scopes.clone()
+        } else if self.kguard.watch_paths.is_empty() {
             vec![PathBuf::from(format!("{drive}\\Users"))]
         } else {
             self.kguard
@@ -1084,6 +1068,79 @@ impl Config {
                 .collect()
         };
         prune_nested_scopes(scopes)
+    }
+
+    /// Background discovery roots, independent of the driver's read boundary.
+    /// All-files remote protection adds mounted supported local volumes, including
+    /// volumes without drive letters. Explicit directories remain discovery hints.
+    /// Network namespaces cannot be exhaustively enumerated; supported remote
+    /// reads are classified on demand, and explicit paths are swept when accessible.
+    pub fn ml_discovery_scopes(&self) -> Result<Vec<PathBuf>> {
+        self.ml_discovery_inventory().map(|(scopes, _)| scopes)
+    }
+
+    /// Paths plus volume identity. Replacing a disk at the same drive letter
+    /// changes this identity and must invalidate the previous discovery sweep.
+    pub fn ml_discovery_inventory(&self) -> Result<(Vec<PathBuf>, Vec<String>)> {
+        if !self.remote.mode.is_off() {
+            if let Some(error) = &self.remote_policy_error {
+                anyhow::bail!("remote discovery policy is unverified: {error}");
+            }
+            self.remote.validate().map_err(anyhow::Error::msg)?;
+        }
+        let (roots, volume_ids) = if self.remote_discovery_enabled()
+            && self.remote.scope == crate::remote::RemoteScope::AllSupportedFiles
+        {
+            let inventory = crate::remote::platform::supported_volume_inventory()?;
+            let errors = inventory.errors();
+            anyhow::ensure!(errors.is_empty(), "local volume coverage incomplete: {}", errors.join("; "));
+            let mut ids: Vec<_> = inventory.volumes.iter().filter(|v| v.supported)
+                .map(|v| v.guid.to_ascii_lowercase()).collect();
+            ids.sort();
+            ids.dedup();
+            (inventory.discovery_roots(), ids)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        Ok((self.ml_scopes_with_volume_roots(roots), volume_ids))
+    }
+
+    fn remote_discovery_enabled(&self) -> bool {
+        !self.remote.mode.is_off()
+            && self.remote_policy_error.is_none()
+            && self.remote.validate().is_ok()
+    }
+
+    fn ml_scopes_with_volume_roots(&self, roots: Vec<PathBuf>) -> Vec<PathBuf> {
+        let mut scopes = self.ml_base_scopes();
+        if self.remote_discovery_enabled() {
+            scopes.extend(self.remote.protected_paths.iter().map(PathBuf::from));
+            if self.remote.scope == crate::remote::RemoteScope::AllSupportedFiles {
+                scopes.extend(roots);
+            }
+        }
+        prune_nested_scopes(scopes)
+    }
+
+    /// Convenience for diagnostic callers that cannot return an inventory error.
+    /// Coverage decisions must use `ml_discovery_scopes`, which preserves failure.
+    pub fn ml_scopes(&self) -> Vec<PathBuf> {
+        self.ml_discovery_scopes().unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "ML volume inventory unavailable; coverage is unknown");
+            self.ml_scopes_with_volume_roots(Vec::new())
+        })
+    }
+
+    /// Visit these directories before the full-volume backfill, without spawning
+    /// a second walker or bypassing the existing rate limit and bounded queue.
+    pub fn ml_priority_scopes(&self) -> Vec<PathBuf> {
+        if self.remote_discovery_enabled()
+            && self.remote.scope == crate::remote::RemoteScope::AllSupportedFiles
+        {
+            prune_nested_scopes(self.remote.protected_paths.iter().map(PathBuf::from).collect())
+        } else {
+            Vec::new()
+        }
     }
 
     /// Produce an effective config whose `[usb]` section has the synced
@@ -1107,9 +1164,9 @@ impl Config {
     /// * `central == false` (`merge`, the default) — UNION of local + central: a
     ///   reader trusted either locally or centrally is trusted. Today's behaviour.
     /// * `central == true` — the console list is the WHOLE allowlist; local rules
-    ///   are dropped so HQ can revoke any endpoint-typed rule. The agent's own-exe /
-    ///   sibling-sealer trust lives in [`crate::exfil::compute_untrusted_pids`], NOT
-    ///   here, so central mode never makes the agent block itself.
+    ///   are dropped so HQ can revoke any endpoint-typed rule. The connected
+    ///   service has a driver exemption; supervised clipboard helpers receive
+    ///   explicit creation-time grants through [`crate::supervise::service_readers`].
     ///
     /// Pure — a clone with the reader list rebuilt; everything else is unchanged.
     pub fn with_synced_readers(&self, readers: &[SyncedReader], central: bool) -> Config {
@@ -1532,6 +1589,39 @@ watch_paths = [\"\\\\Users\", \"\\\\Data\"]
                 PathBuf::from(format!("{drive}\\Data")),
             ]
         );
+    }
+
+    #[test]
+    fn remote_roots_share_ml_discovery_without_changing_disabled_scope() {
+        let mut cfg: Config = toml::from_str(BASE).unwrap();
+        cfg.ml.scopes = vec![PathBuf::from(r"C:\ExistingData")];
+        let baseline = cfg.ml_scopes();
+        cfg.remote.protected_paths = vec![r"D:\RemoteData".into()];
+        cfg.remote.tool_paths = vec![r"C:\Tools\remote.exe".into()];
+        assert_eq!(cfg.ml_scopes(),baseline);
+        cfg.remote.mode = crate::remote::RemoteMode::Enforce;
+        assert_eq!(cfg.ml_scopes(),vec![PathBuf::from(r"C:\ExistingData"),PathBuf::from(r"D:\RemoteData")]);
+        cfg.remote_policy_error = Some("invalid cached authority".into());
+        assert_eq!(cfg.ml_scopes(),baseline);
+    }
+
+    #[test]
+    fn all_files_discovery_adds_every_volume_without_making_hints_a_boundary() {
+        let mut cfg: Config = toml::from_str(BASE).unwrap();
+        cfg.ml.scopes = vec![PathBuf::from(r"C:\ExistingData")];
+        cfg.remote.mode = crate::remote::RemoteMode::Enforce;
+        cfg.remote.scope = crate::remote::RemoteScope::AllSupportedFiles;
+        cfg.remote.tool_paths = vec![r"C:\Tools\remote.exe".into()];
+        cfg.remote.protected_paths = vec![r"D:\Priority".into()];
+        let volumes = vec![PathBuf::from(r"C:\"), PathBuf::from(r"D:\"),
+            PathBuf::from(r"\\?\Volume{0b1ec674-c5f8-46b7-a1a4-000000000001}\")];
+        let roots = cfg.ml_scopes_with_volume_roots(volumes.clone());
+        for volume in &volumes { assert!(roots.contains(volume)); }
+        assert!(!roots.contains(&PathBuf::from(r"D:\Priority")), "one watcher per outer scope");
+        assert_eq!(cfg.ml_priority_scopes(), vec![PathBuf::from(r"D:\Priority")]);
+        cfg.remote.protected_paths.clear();
+        assert_eq!(cfg.ml_scopes_with_volume_roots(volumes), roots,
+            "removing priority directories must not shrink all-files discovery");
     }
 
     #[test]

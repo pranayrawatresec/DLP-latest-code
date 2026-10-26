@@ -12,6 +12,7 @@
 #[cfg(windows)]
 pub struct SessionChild {
     proc: windows::Win32::Foundation::HANDLE,
+    reader_pid: Option<u32>,
     pub session: u32,
 }
 
@@ -37,6 +38,7 @@ impl SessionChild {
 #[cfg(windows)]
 impl Drop for SessionChild {
     fn drop(&mut self) {
+        if let Some(pid) = self.reader_pid { crate::supervise::unregister_reader(pid); }
         use windows::Win32::Foundation::CloseHandle;
         unsafe {
             let _ = CloseHandle(self.proc);
@@ -130,7 +132,19 @@ pub fn spawn_in_session(session: u32, args: &[&str]) -> anyhow::Result<SessionCh
 
         created.map_err(|e| anyhow!("CreateProcessAsUserW: {e}"))?;
         let _ = CloseHandle(pi.hThread);
-        Ok(SessionChild { proc: pi.hProcess, session })
+        let reader_pid = if args == ["clipboard-agent"] {
+            use windows::Win32::System::Threading::GetProcessTimes;
+            let mut birth = windows::Win32::Foundation::FILETIME::default();
+            let mut exit = birth; let mut kernel = birth; let mut user = birth;
+            if GetProcessTimes(pi.hProcess, &mut birth, &mut exit, &mut kernel, &mut user).is_ok() {
+                crate::supervise::register_reader(crate::exfil::ReaderGrant {
+                    pid: pi.dwProcessId, reserved: 0,
+                    created: ((birth.dwHighDateTime as u64) << 32) | birth.dwLowDateTime as u64,
+                });
+                Some(pi.dwProcessId)
+            } else { None }
+        } else { None };
+        Ok(SessionChild { proc: pi.hProcess, reader_pid, session })
     }
 }
 

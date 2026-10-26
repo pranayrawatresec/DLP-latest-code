@@ -187,13 +187,19 @@ impl BoundedSeen {
 /// `<name>.dlpenc.tmp`. The copy auditor skips these so sealing is idempotent
 /// and can never recurse on its own envelopes (pure, tested).
 fn is_sealed_envelope_path(path: &Path) -> bool {
-    match path.file_name().and_then(|s| s.to_str()) {
-        Some(name) => {
-            let lower = name.to_ascii_lowercase();
-            lower.ends_with(".dlpenc") || lower.ends_with(".dlpenc.tmp")
-        }
-        None => false,
+    let candidate = path.file_name().is_some_and(|name| {
+        let name = name.to_string_lossy().to_ascii_lowercase();
+        name.ends_with(".dlpenc") || name.ends_with(".dlpenc.tmp")
+    });
+    if !candidate { return false; }
+    // Do not overlook plaintext ADS attached to an authentic encrypted carrier.
+    if !crate::detect::streams::paths(path).is_ok_and(|streams| streams.len() == 1) { return false; }
+    match crate::detect::streams::read(path, crate::detect::extract::MAX_BUFFER_BYTES) {
+        Ok((bytes, true)) => crate::crypto::verified::key_id(&bytes).is_some()
+            || crate::crypto::verified::authenticate(&bytes),
+        _ => false,
     }
+
 }
 
 /// Max sharing-violation retries before a locked file is skipped (edge 4).
@@ -619,8 +625,9 @@ where
                 })
             }
             Err(e) => {
-                // Fail secure: the sealer keeps the plaintext on ANY failure;
-                // the copy is flagged, never silently left unprotected. The
+                // Preserve the original on failure and report that enforcement
+                // did not happen. The existing post-write flow leaves plaintext
+                // exposed until a managed export path handles the failure. The
                 // planned action was Encrypt but nothing was enforced → the
                 // TAKEN action stays Audited (never claim a seal that didn't
                 // happen). The note carries the error only — no content.
@@ -660,14 +667,24 @@ pub fn seal_file_in_place(
     agent_id: &str,
     now_unix: u64,
 ) -> anyhow::Result<SealOutcome> {
+    // The v1 envelope restores one default stream. Silently deleting a carrier
+    // after sealing just that stream would destroy its ADS rather than protect
+    // them. Keep the original and report the unsupported export explicitly.
+    if crate::detect::streams::paths(path)?.len() != 1 {
+        return Err(anyhow::anyhow!("named-data-streams-require-managed-export"));
+    }
     let name = path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .ok_or_else(|| anyhow::anyhow!("path has no file name"))?;
 
-    let plaintext = Zeroizing::new(std::fs::read(path)?);
+    let (bytes, complete) = crate::detect::streams::read(path, crate::detect::extract::MAX_BUFFER_BYTES)?;
+    let plaintext = Zeroizing::new(bytes);
+    if !complete { return Err(anyhow::anyhow!("seal-input-too-large")); }
     let envelope_bytes = envelope::seal(&plaintext, &name, kek, agent_id, now_unix)
         .map_err(|e| anyhow::anyhow!("envelope seal failed: {e}"))?;
+    // Register only authenticated complete output, before publication.
+    let _ = crate::crypto::verified::authenticate(&envelope_bytes);
     let plaintext_sha256 = hex(&Sha256::digest(plaintext.as_slice()));
     let sealed_sha256 = hex(&Sha256::digest(&envelope_bytes));
 
@@ -690,8 +707,8 @@ pub fn seal_file_in_place(
         let _ = std::fs::remove_file(&tmp_path);
         return Err(anyhow::anyhow!("renaming sealed sibling failed: {e}"));
     }
-    // Only now is the plaintext removed. A failure here still leaves the data
-    // protected AND present — surfaced as EnforcementFailed by the caller.
+    // Only now is the plaintext removed. A deletion failure leaves both the
+    // authenticated sibling and the original plaintext, and is EnforcementFailed.
     std::fs::remove_file(path)
         .map_err(|e| anyhow::anyhow!("sealed ok but plaintext delete failed: {e}"))?;
 

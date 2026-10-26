@@ -17,6 +17,8 @@ var encryptionRouter = require('./routes/encryption');
 var trustedReadersRouter = require('./routes/trustedReaders');
 var readDenyPolicyRouter = require('./routes/readDenyPolicy');
 var clipboardPolicyRouter = require('./routes/clipboardPolicy');
+var remotePolicyRouter = require('./routes/remotePolicy');
+var capturePolicyRouter = require('./routes/capturePolicy');
 var mlPolicyRouter = require('./routes/mlPolicy');
 var groupsRouter = require('./routes/groups');
 var { attachUser } = require('./middleware/auth');
@@ -51,6 +53,8 @@ app.use('/api/encryption', encryptionRouter);
 app.use('/api/trusted-readers', trustedReadersRouter);
 app.use('/api/read-deny-policy', readDenyPolicyRouter);
 app.use('/api/clipboard-policy', clipboardPolicyRouter);
+app.use('/api/remote-policy', remotePolicyRouter);
+app.use('/api/capture-policy', capturePolicyRouter);
 app.use('/api/ml-policy', mlPolicyRouter);
 
 // catch 404 and forward to error handler

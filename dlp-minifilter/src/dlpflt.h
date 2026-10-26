@@ -33,13 +33,17 @@ and are consumed by dlpflt.c and comms.c only.
  * ------------------------------------------------------------------------- */
 
 /* Wire protocol version. Bump on ANY change to the structs below. */
-#define DLP_MSG_VERSION      3
+#define DLP_MSG_VERSION      4
+#include "capture_control.h"
 
 /* Verdict values carried in DLP_SCAN_REPLY.Verdict. */
 #define DLP_VERDICT_ALLOW    0
 #define DLP_VERDICT_BLOCK    1
+#define DLP_VERDICT_PENDING  3  /* classification queued; deny/retry, cache nothing */
 #define DLP_VERDICT_NOVERDICT 2  /* agent could not classify (no bundle yet): the
                                   * caller fails safe AND seeds NOTHING (never clean) */
+#define DLP_VERDICT_RESCAN 5         /* metadata result evicted; request bytes */
+#define DLP_VERDICT_STABLE_UNKNOWN 4 /* UNKNOWN; native lease requires v2 invalidation */
 
 /* Scan reason carried in DLP_SCAN_REQUEST.Reserved (repurposed as "Reason";
  * NO wire layout change -- offset 4 was already an unused reserved ULONG that
@@ -51,6 +55,21 @@ and are consumed by dlpflt.c and comms.c only.
 #define DLP_REASON_WRITE     0
 #define DLP_REASON_READ      1
 #define DLP_REASON_BLUETOOTH 2
+#define DLP_REASON_READ_CACHED 3 /* unchanged stream; whole hash, no payload */
+#define DLP_REASON_REMOTE_READ 4
+#define DLP_REASON_REMOTE_AUDIT 5
+#define DLP_REASON_REMOTE_CACHED 6
+#define DLP_REASON_REMOTE_AUDIT_CACHED 7
+#define DLP_REASON_REMOTE_DENY_SENSITIVE 0x100u
+#define DLP_REASON_REMOTE_DENY_UNKNOWN 0x101u
+#define DLP_REASON_REMOTE_WOULD_SENSITIVE 0x102u
+#define DLP_REASON_REMOTE_WOULD_UNKNOWN 0x103u
+#define DLP_REASON_REMOTE_SCOPE_UNKNOWN 0x104u
+#define DLP_REASON_REMOTE_IDENTITY_UNKNOWN 0x105u
+#define DLP_INSPECTION_VERSION 0x49706c44u
+typedef struct _DLP_INSPECTION_PROTOCOL { ULONG Version; ULONG Protocol; } DLP_INSPECTION_PROTOCOL;
+#define DLP_READ_CHANGE_VERSION 0x4d706c44u
+typedef struct _DLP_READ_CHANGE { ULONG Version; ULONG Phase; ULONG Policy; ULONG Reserved; } DLP_READ_CHANGE;
 
 #define DLP_BLUETOOTH_VERSION 0x42706c44u
 #define DLP_BLUETOOTH_PROTOCOL 1u
@@ -100,6 +119,8 @@ typedef struct _DLP_BLUETOOTH_POLICY {
 
 #pragma pack(push, 8)
 
+#include "remote_control.h"
+
 /* Kernel -> user: "please score this file". Fixed header FOLLOWED IN THE SAME
  * message buffer by ContentLength bytes of file content (v2).
  *
@@ -124,6 +145,10 @@ typedef struct _DLP_SCAN_REQUEST {
                                            * header (<= DLP_MAX_CONTENT; may 0)*/
     ULONG     Truncated;                  /* 1 if the file exceeded the cap
                                            * (content is the first cap bytes) */
+    UCHAR     ContentHash[32];             /* whole stream when HashComplete */
+    ULONGLONG FileSize;
+    ULONG     HashComplete;
+    ULONG     HashPad;
 } DLP_SCAN_REQUEST, *PDLP_SCAN_REQUEST;
 
 /* User -> kernel: the verdict for a given FileId. */
@@ -171,6 +196,20 @@ typedef struct _DLP_CONFIG {
 #define DLP_EXFIL_VERSION    0x58706C44u   /* 'D''l''p''X' */
 /* Max PIDs carried in one full-replace update. */
 #define DLP_EXFIL_MSG_MAX    1024
+
+#define DLP_READER_VERSION   0x52706C44u
+typedef struct _DLP_READER_GRANT {
+    ULONG Pid;
+    ULONG Reserved;
+    ULONGLONG Created; /* GetProcessTimes / PsGetProcessCreateTimeQuadPart */
+} DLP_READER_GRANT, *PDLP_READER_GRANT;
+typedef struct _DLP_READER_UPDATE {
+    ULONG Version;
+    ULONG Allowlist;
+    ULONG Count;
+    ULONG Reserved;
+    DLP_READER_GRANT Grants[DLP_EXFIL_MSG_MAX];
+} DLP_READER_UPDATE, *PDLP_READER_UPDATE;
 
 /* User -> kernel: the current set of exfil-channel PIDs. */
 typedef struct _DLP_EXFIL_UPDATE {
@@ -247,11 +286,23 @@ typedef struct _DLP_DENY_DRAIN_REPLY {
 #define DLP_REPLY_TIMEOUT_MS          500u
 #define DLP_REPLY_TIMEOUT_MS_CEILING  60000u   /* 60 s hard ceiling */
 
-/* Circuit-breaker threshold (item 3, H5). After this many consecutive IPC
- * timeouts the driver stops up-calling and applies FailMode until a live reply
- * (or agent reconnect) clears the counter -- an agent stall never adds the IPC
- * timeout to every single file close. */
+/* Wait for the agent to hold a sensitive reader before its read is released.
+ * The first hold in a process starts a helper, loads the capture module into it
+ * and verifies the result: about 2-3 s measured on a development host, longer
+ * in a VM. A 2 s wait made every first open of a sensitive file in a new
+ * application fail closed. The agent bounds its own work below this
+ * (capture/windows.rs), so a reply normally beats the timeout; a missing reply
+ * still denies the read. Later reads in a held process do not wait. */
+#define DLP_CAPTURE_OBSERVE_TIMEOUT_MS 20000u
+
+/* After repeated IPC timeouts, apply failure policy between bounded recovery
+ * probes. Never latch the scanner out permanently: a healthy idle receive
+ * cannot produce the live reply needed to recover until we send a new request. */
 #define DLP_BREAKER_THRESHOLD    8
+#define DLP_BREAKER_RETRY_100NS   (2ULL * 1000 * 10000)
+#include "breaker.h"
+#include "native_unknown.h"
+#include "inspection_cache.h"
 
 /* Known-bad content-hash fast path (item 10). Bounded ring of SHA-256 digests
  * of content that the agent BLOCKED; a later copy of the same bytes blocks in
@@ -269,6 +320,12 @@ typedef struct _DLP_DENY_DRAIN_REPLY {
  * a scan candidate when opened for write; WRITE marks it Dirty; CLEANUP
  * inspects a dirty candidate exactly once. */
 typedef struct _DLP_STREAM_CONTEXT {
+    KSPIN_LOCK InspectionLock;
+    DLP_INSPECTION_CACHE Inspection;
+    volatile LONG ContentVersion;
+    volatile LONG VerdictVersion;
+    volatile LONG WritesInFlight;
+    volatile LONG WritableMapped;
     volatile LONG WriteCandidate;   /* opened with write access             */
     volatile LONG Dirty;            /* data written, or renamed-in          */
     volatile LONG Inspected;        /* CLEANUP already handled this stream  */
@@ -278,6 +335,20 @@ typedef struct _DLP_STREAM_CONTEXT {
      * so every subsequent read of the same open is an O(1) branch (no re-read, no
      * re-up-call). Interlocked. */
     volatile LONG ExfilVerdict;     /* DLP_EXFIL_UNKNOWN | _DENY | _ALLOW */
+    /* Remote authorization has its own verdict slots. A remote-only protected
+     * root must never turn a later local/out-of-legacy-scope read into a deny. */
+    volatile LONG RemoteVerdict;
+    volatile LONG RemotePositive;
+    volatile LONG RemoteEpoch;
+    volatile LONG RemoteClassifiedClean;
+    volatile LONG CaptureVerdict;
+    volatile LONG CapturePositive;
+    volatile LONG CaptureEpoch;
+    volatile LONG CaptureVersion;
+    volatile LONG CaptureClassifiedClean;
+    /* Exact ML-result publication generation used by this classification. */
+    LONG64 CaptureGeneration;
+    volatile LONG CaptureImmutable; /* 0 none, 1 pending, 2 committed share-deny lease */
     /* Read-deny cache-coherence gate. Set once when a write to this stream evicts
      * the file's cached read-deny verdict; re-armed (0) by the classifier after it
      * re-scores the new content. Ensures a file cached CLEAN then overwritten with
@@ -295,6 +366,13 @@ typedef struct _DLP_STREAM_CONTEXT {
     volatile LONG BluetoothPositive;
     volatile LONG BluetoothEpoch;
     volatile LONG ExfilPositive;
+    /* Native binaries remain UNKNOWN when extraction cannot inspect them.
+     * Memoize that result for this stream/version/epoch/extension, rather than
+     * rescanning the same DLL at every runtime read. Apply failure policy on
+     * every hit; never convert UNKNOWN into a clean or positive verdict. */
+    volatile LONG NativeUnknownKind;
+    volatile LONG NativeUnknownVersion;
+    volatile LONG NativeUnknownEpoch;
     /* NOTE: repeat-deny audit dedup is NOT here — a stream context is shared across
      * every open of a file, so it cannot count distinct opens/processes. That lives
      * in the per-open DLP_HANDLE_CONTEXT (DenyReported) instead. */
@@ -324,6 +402,8 @@ typedef struct _DLP_BADHASH_ENTRY {
  * hot CLEANUP path know the volume class without a fresh volume query. */
 typedef struct _DLP_INSTANCE_CONTEXT {
     ULONG VolumeClass;              /* DLP_VOL_REMOVABLE | _NETWORK | _FIXED */
+    ULONG SectorSize;               /* zero means noncached buffer sizing is unverified */
+    ULONG CaptureImmutableSupported; /* fixed local NTFS only in the bounded backend */
 } DLP_INSTANCE_CONTEXT, *PDLP_INSTANCE_CONTEXT;
 
 /* Per-OPEN context: one per FILE_OBJECT (stream handle). Unlike DLP_STREAM_CONTEXT
@@ -334,6 +414,11 @@ typedef struct _DLP_INSTANCE_CONTEXT {
  * silently, never reaching the audit ring. */
 typedef struct _DLP_HANDLE_CONTEXT {
     volatile LONG DenyReported;     /* 0 -> this open's deny not yet audited */
+    volatile LONG CaptureAdmitted;
+    ULONG CaptureReaderPid;
+    ULONG CaptureReaderSession;
+    LONG CaptureOpenEpoch;
+    ULONGLONG CaptureReaderCreated;
 } DLP_HANDLE_CONTEXT, *PDLP_HANDLE_CONTEXT;
 
 /* ========================================================================= *
@@ -368,6 +453,7 @@ typedef struct _DLP_EXFIL_ENTRY {
     volatile LONG Pid;          /* exfil-channel PID (0 = empty slot)            */
     LONG          Epoch;        /* gDlpData.ExfilEpoch snapshot at insert        */
     BOOLEAN       Valid;
+    ULONGLONG     Created;      /* process incarnation for allowlist grants */
 } DLP_EXFIL_ENTRY, *PDLP_EXFIL_ENTRY;
 
 /* One known-sensitive file id (cheapest repeat-read path -- no read, no
@@ -386,6 +472,18 @@ typedef struct _DLP_SENSFILE_ENTRY {
 typedef struct _DLP_FLT_DATA {
     PDRIVER_OBJECT DriverObject;
     PFLT_FILTER    Filter;
+    EX_PUSH_LOCK CaptureLock;
+    DLP_CAPTURE_CONFIG CaptureConfig;
+    WCHAR CaptureRegistryPath[512];
+    volatile LONG CaptureMode;
+    /* Mirrors CaptureConfig.Scope (DLP_CAPTURE_SCOPE_*) so the hot path can
+     * test it without CaptureLock, exactly as CaptureMode is read. Published
+     * with Mode at every apply site, so the pair is never torn. */
+    volatile LONG CaptureScope;
+    /* Mirrors CaptureConfig.UnknownAction (DLP_CAPTURE_UNKNOWN_*), published
+     * with Mode and Scope for the same reason. */
+    volatile LONG CaptureUnknownAction;
+    volatile LONG CaptureMaintenance; /* serialized policy/Off transition; no new admission */
 
     /* Communication port (comms.c). */
     PFLT_PORT      ServerPort;      /* listening port                        */
@@ -414,10 +512,10 @@ typedef struct _DLP_FLT_DATA {
      * Starts at 1; 0 is reserved for "never decided". */
     volatile LONG  Epoch;
 
-    /* Circuit breaker (item 3, H5). Consecutive IPC timeouts; at
-     * DLP_BREAKER_THRESHOLD the up-call is short-circuited to FailMode. A live
-     * reply resets it to 0. */
+    /* IPC failure streak and monotonic deadline for the next recovery probe.
+     * RetryAt is 8-aligned by the x64 structure layout for interlocked access. */
     volatile LONG  ConsecutiveTimeouts;
+    volatile LONG64 BreakerRetryAt;
 
     /* Known-bad content-hash table (item 10). Bounded ring, spinlock-guarded.
      * BadHashNext is the next insert slot (ring/LRU eviction). */
@@ -476,12 +574,17 @@ typedef struct _DLP_FLT_DATA {
      * DLP_CONFIG watch scope. */
     volatile LONG   BluetoothMode;
     volatile LONG   BluetoothReady; /* scanner negotiated this protocol */
+    volatile LONG   InspectionReady; /* metadata protocol negotiated by scanner */
+    volatile LONG64 InspectionGeneration;
+    volatile LONG   InspectionBusy;
+    volatile LONG   InspectionPolicyBusy;
     ULONG           ExfilReadBlockEnabled;  /* DLP_EXFILREAD_* (registry, default 0) */
     ULONG           ExfilReadFailBlock;     /* deny on unverifiable content (default 1) */
     KSPIN_LOCK      ExfilLock;
     DLP_EXFIL_ENTRY Exfil[DLP_EXFIL_MAX];
     volatile LONG   ExfilEpoch;             /* bumped on each full-replace push       */
     volatile LONG   ExfilCount;             /* live entries (diagnostics)             */
+    volatile LONG   ExfilAllowlist;         /* absence is restricted in this posture */
 
     /* Remote-session (RDP) read-deny set (agent-pushed, DLP_SESSION_UPDATE). A read
      * whose requestor lives in one of these sessions is gated exactly like an exfil
@@ -489,6 +592,11 @@ typedef struct _DLP_FLT_DATA {
     KSPIN_LOCK      SessionLock;
     ULONG           RemoteSessions[DLP_MAX_SESSIONS];
     volatile LONG   RemoteSessionCount;     /* valid entries [0..DLP_MAX_SESSIONS]    */
+    /* Independent remote controls. Not cleared by scanner disconnect or legacy
+     * policy refresh; only an authenticated increasing-generation replacement. */
+    EX_PUSH_LOCK RemoteControlLock;
+    DLP_REMOTE_UPDATE RemoteControl;
+    volatile LONG RemoteControlMode;
 } DLP_FLT_DATA, *PDLP_FLT_DATA;
 
 extern DLP_FLT_DATA gDlpData;
@@ -498,6 +606,8 @@ extern DLP_FLT_DATA gDlpData;
 /* Create / tear down the communication port. */
 NTSTATUS DlpCreateCommunicationPort(_In_ PFLT_FILTER Filter);
 VOID     DlpCloseCommunicationPort(VOID);
+NTSTATUS DlpRemoteControlReplace(_In_ const DLP_REMOTE_UPDATE *Update, _In_ ULONG WireProtocol);
+VOID DlpRemoteControlQuery(_Out_ DLP_REMOTE_ACK *Ack);
 
 /* Ask the connected service for a verdict on one file. Ships Path (for logging)
  * plus ContentLength bytes of file content (read in-kernel by the caller) so
@@ -511,8 +621,18 @@ NTSTATUS DlpQueryVerdict(_In_ PUNICODE_STRING Path,
                          _In_reads_bytes_opt_(ContentLength) PVOID Content,
                          _In_ ULONG ContentLength,
                          _In_ BOOLEAN Truncated,
-                         _In_ ULONG Reason,        /* DLP_REASON_WRITE | _READ */
+                         _In_ ULONG Reason,
+                        _In_reads_(32) const UCHAR *ContentHash,
+                        _In_ ULONGLONG FileSize, _In_ BOOLEAN HashComplete,        /* DLP_REASON_WRITE | _READ */
                          _Out_ PBOOLEAN Block);
+
+/* Call under CaptureLock exclusive before changing classification/scope policy.
+ * Live immutable mappings require controlled Off/session teardown first. */
+BOOLEAN DlpCaptureImmutableLeasesPresent(VOID);
+/* PASSIVE, no locks held. Caller owns policy serialization, publishes mode Off
+ * and CaptureMaintenance=1 under CaptureLock, and keeps maintenance set until
+ * durable Off publication finishes. Never called merely on viewer cleanup. */
+NTSTATUS DlpCaptureImmutableMaintenanceOff(VOID);
 
 /* Read FailMode from the driver's service registry path (DriverEntry). */
 VOID     DlpReadFailMode(_In_ PUNICODE_STRING RegistryPath);
@@ -529,6 +649,8 @@ VOID     DlpReadExfilPolicy(_In_ PUNICODE_STRING RegistryPath);
  * watch paths => the removable-only default stands. The runtime message still
  * full-replaces this seed. */
 VOID     DlpReadScanScope(_In_ PUNICODE_STRING RegistryPath);
+NTSTATUS DlpCapturePolicyLoad(_In_ PUNICODE_STRING RegistryPath);
+NTSTATUS DlpCapturePolicyStore(_In_ const DLP_CAPTURE_CONFIG *Config);
 
 /* ---- comms.c: scan-scope config accessors (Tier-1 extension) ---------- *
  * All read the config stored by the DLP_CONFIG message-notify callback.
@@ -572,6 +694,7 @@ VOID     DlpDenyReport(_In_ ULONG Pid, _In_ ULONGLONG FileId, _In_ ULONG Reason)
  * spinlock; DlpExfilReplace is the full-replace applied from the DLP_EXFIL_UPDATE
  * message-notify callback (comms.c). DlpExfilRemove drops an exited PID. */
 BOOLEAN  DlpExfilLookup(_In_ ULONG Pid);
+VOID     DlpReaderReplace(_In_ const DLP_READER_UPDATE *Update);
 VOID     DlpExfilReplace(_In_reads_(Count) const ULONG *Pids, _In_ ULONG Count);
 VOID     DlpExfilRemove(_In_ ULONG Pid);
 

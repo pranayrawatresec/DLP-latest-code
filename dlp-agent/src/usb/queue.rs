@@ -19,22 +19,40 @@ use std::path::{Path, PathBuf};
 
 const QUEUE_DIR: &str = "usb-incident-queue";
 const DEFAULT_CAP: usize = 1000;
+// Multiple endpoint workers share the same spool. Never hold the enqueue lock
+// during HTTP; only one flusher may send a queued record at a time.
+#[derive(Default)]
+struct QueueLocks { enqueue: std::sync::Mutex<()>, flush: std::sync::Mutex<()> }
+fn queue_locks(dir: &Path) -> std::sync::Arc<QueueLocks> {
+    use std::sync::{Arc, Mutex, OnceLock, Weak};
+    static LOCKS: OnceLock<Mutex<std::collections::HashMap<PathBuf, Weak<QueueLocks>>>> = OnceLock::new();
+    let mut locks = LOCKS.get_or_init(|| Mutex::new(Default::default())).lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(lock) = locks.get(dir).and_then(Weak::upgrade) { return lock; }
+    if locks.len() > 128 { locks.retain(|_, lock| lock.strong_count() != 0); }
+    let lock = Arc::new(QueueLocks::default());
+    locks.insert(dir.to_owned(), Arc::downgrade(&lock));
+    lock
+}
 
 /// A disk-backed, bounded FIFO of pending incident POST bodies.
 pub struct IncidentQueue {
     dir: PathBuf,
     cap: usize,
+    locks: std::sync::Arc<QueueLocks>,
 }
 
 impl IncidentQueue {
     /// Queue rooted at `<state_dir>/usb-incident-queue`.
     pub fn new(state_dir: &Path) -> Self {
-        IncidentQueue { dir: state_dir.join(QUEUE_DIR), cap: DEFAULT_CAP }
+        let dir = state_dir.join(QUEUE_DIR);
+        IncidentQueue { locks: queue_locks(&dir), dir, cap: DEFAULT_CAP }
     }
 
     #[cfg(test)]
     fn with_cap(state_dir: &Path, cap: usize) -> Self {
-        IncidentQueue { dir: state_dir.join(QUEUE_DIR), cap }
+        let mut queue = Self::new(state_dir);
+        queue.cap = cap;
+        queue
     }
 
     /// Ordered list of queued entry files (oldest first). Names are
@@ -64,6 +82,7 @@ impl IncidentQueue {
     /// Enqueue a ready-to-POST JSON body. If the queue is at capacity, the
     /// oldest entry is dropped (and logged) before the new one is written.
     pub fn enqueue(&self, json_body: &str) -> Result<()> {
+        let _guard = self.locks.enqueue.lock().unwrap_or_else(|p| p.into_inner());
         std::fs::create_dir_all(&self.dir)
             .with_context(|| format!("creating incident queue {}", self.dir.display()))?;
 
@@ -99,6 +118,7 @@ impl IncidentQueue {
     where
         F: FnMut(&str) -> Result<()>,
     {
+        let Ok(_guard) = self.locks.flush.try_lock() else { return 0; };
         let mut flushed = 0;
         for path in self.entries() {
             let body = match std::fs::read_to_string(&path) {

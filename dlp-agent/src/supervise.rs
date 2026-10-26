@@ -33,6 +33,22 @@ pub fn snapshot_config(shared: &Arc<RwLock<Config>>) -> Config {
     shared.read().unwrap_or_else(|p| p.into_inner()).clone()
 }
 
+// Only helpers created by the service are sanctioned automatically. Running the
+// same executable as an arbitrary CLI command does not acquire this role.
+static SERVICE_READERS: std::sync::Mutex<Vec<crate::exfil::ReaderGrant>> = std::sync::Mutex::new(Vec::new());
+pub(crate) fn register_reader(grant: crate::exfil::ReaderGrant) {
+    if grant.created == 0 { return; }
+    let mut readers = SERVICE_READERS.lock().unwrap_or_else(|p| p.into_inner());
+    readers.retain(|r| r.pid != grant.pid);
+    readers.push(grant);
+}
+pub(crate) fn unregister_reader(pid: u32) {
+    SERVICE_READERS.lock().unwrap_or_else(|p| p.into_inner()).retain(|r| r.pid != pid);
+}
+pub fn service_readers() -> Vec<crate::exfil::ReaderGrant> {
+    SERVICE_READERS.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
 /// Liveness + keyring signal shared (behind an `Arc`) between the sealer thread
 /// (writer) and the guard thread (reader) in `run-endpoint`.
 ///

@@ -1,0 +1,189 @@
+REMOTE HOST SENSITIVE-READ PROTECTION - 2026-10-07
+
+DEPLOYMENT UPDATE: The matching agent and test-signed protocol-3 driver were
+installed on test VM DESKTOP-1BT5V9D at 2026-10-07 09:33:43 UTC. Services, hashes,
+ML model loading and clean reads passed verification. Existing policy version 6
+still blocks configured tool connections; deployment did not change that policy.
+See D:\DLP_VM_TESTS\remote-host-deploy-20261007\RESULTS.txt for current VM evidence.
+Statements below about no deployment describe the earlier implementation task.
+
+Implemented behavior
+
+This extends the existing remote read gate and reuses the existing EDM, IDM,
+and cached ML classification decisions. It does not introduce a second content
+classifier or change the local reader allowlist rules.
+
+When Enforce is selected, a detected incoming-capable remote host restricts new
+sensitive-file reads in its Windows desktop session. An identified service host
+can expose any interactive desktop, so all observed interactive sessions are
+restricted conservatively. The remote host process itself is also restricted,
+including when its direct file-transfer reads originate from session 0.
+The driver matches that process using PID AND creation time; other services
+are not restricted just because they run in session 0.
+
+The remote read gate precedes the ordinary approved-reader exemption. Edge,
+Acrobat, cmd, PowerShell, curl, Python, and other readers in an affected session
+therefore receive the same content decision. This is about the process actually
+reading the bytes: blocking only rustdesk.exe would not stop an exposed Acrobat
+window from reading a document.
+
+All-supported-files scope retains its existing filesystem coverage. Optional
+scan folders prioritize discovery; they do not limit the enforcement scope.
+Existing Windows/agent/reentrancy/paging safety exclusions remain in place.
+
+Connection policy
+
+The management page has an explicit DRAFT preset:
+  Protect sensitive files; allow connections
+
+It selects:
+  mode = enforce
+  admission = allow_connections
+  scope = all_supported_files
+  unknown_action = audit
+
+The operator's paths, discovery preferences, and freshness setting are retained.
+Nothing is saved automatically. The existing server API, validation, authorization,
+optimistic concurrency, and endpoint synchronization are reused; no new database
+schema is required for this preset. Saving this page applies a GLOBAL policy.
+
+Under this choice, confirmed sensitive reads are denied and unresolved reads are
+allowed and reported as UNKNOWN. This preserves the distinction between unknown
+and clean, but is explicitly a coverage gap: an unsupported, pending, timed-out,
+or unavailable classification can allow sensitive content through. Strict unknown
+blocking is still available; it can also deny application resources and interfere
+with Windows or remote-tool startup in affected sessions. The preset is an explicit
+availability tradeoff, not a guarantee that every sensitive file will be stopped.
+
+The remote subsystem removes only its own connection-denial filters after the
+current configured-path observation and file controls have been applied. Other
+network policies, remote-tool kill/block policies, firewall rules, and local DLP
+denials still apply. Selecting Allow connections does not override those policies.
+
+Detection
+
+1. Exact configured executable paths, including harmless .\\, separator, case,
+   and extended DOS path variants. Configure each installed host instance.
+2. Known incoming-capable host image names. Outbound-only mstsc/VNC viewers do
+   not automatically mark the local desktop remote. An explicitly configured
+   viewer path still triggers protection by operator choice.
+3. Supplemental renamed-host recognition requires an offline-verified embedded
+   Authenticode signer AND matching signed original filename or narrow product
+   identity. A Microsoft or Google signature alone is never enough.
+4. Native Windows session evidence uses WTS protocol plus connection state;
+   disconnected RDP protocol history alone is not an active connection signal.
+   SCM session notifications request prompt refresh. Other host inventory is
+   polled; interval is lease/3 with a maximum 5-second pause, plus observation
+   and processing time. This is not a maximum guaranteed detection latency.
+
+Supplemental executable inspection uses a single background worker, bounded
+queue, per-poll admission budget, bounded identity/file caches, resource limits,
+and offline signature verification. It does not run inside the file-read callback.
+PID reuse is handled by creation identity. Unresolved observations preserve prior
+host evidence where possible; they do not prove that a host disappeared.
+
+Identity inspection can finish later than the PID inventory. Some unsigned,
+inaccessible, or oversized executables cannot be conclusively inspected. A custom
+or renamed unsigned host can remain undetected unless configured. The feature
+does not claim to recognize all possible remote-access software or injected code.
+
+Protocol and operational status
+
+Remote control protocol 3 carries up to 128 exact process identities in addition
+to the existing session restrictions. The new agent requires the matching driver
+for active remote protection. Update the agent and driver together before testing.
+The driver validates lengths, bounds, duplicate identities, reserved fields,
+generations, and compatibility. Unchanged observation heartbeats do not repeatedly
+replace the snapshot or invalidate the content verdict cache.
+
+Read endpoint status with Administrator PowerShell:
+  & 'C:\Program Files\DLP Agent\dlp-agent.exe' remote-status --json
+  & 'C:\Program Files\DLP Agent\dlp-agent.exe' ml-status --json
+
+Relevant status fields:
+  driver_protocol: must be 3 for the new process-identity support.
+  fresh / policy_current: report freshness and matching policy digest.
+  sensitive_read_controls_applied: the observed read-control snapshot is applied.
+  service_read_controls_applied: matching service-process controls are supported
+    and applied; this is not protection for every arbitrary delegated broker.
+  restricted_sessions / restricted_processes: applied affected desktop IDs/PIDs.
+  network_policy_applied / network_filters: verified state of this subsystem's
+    owned filters. Allow-connections expects zero such filters.
+  identity_pending: supplemental identity jobs that remain unresolved.
+  detection_inventory_complete: PID/session enumeration and queued supplemental
+    work completed. It does NOT assert identification of inaccessible processes.
+  inaccessible_processes: additional visibility gap, even if enumeration completed.
+  configured_controls_applied: aggregate configured-control readiness; false while
+    discovery is pending or required components are unavailable. Even true is not
+    a universal remote-tool or screen-capture safety guarantee.
+
+Old/missing report fields cannot preserve the new aggregate readiness claim.
+Supplemental jobs for unrelated binaries do not indefinitely retain legacy WFP
+blocks when the operator explicitly selected Allow connections. Those WFP blocks
+only cover configured paths, which are inspected immediately when accessible.
+
+Downgrade: BEFORE replacing this agent with a legacy agent, explicitly clear remote
+controls using the NEW compatible agent/policy and verify the Off state. Legacy
+protocol queries cannot represent active v3 process restrictions and are rejected.
+An old agent cannot reliably query the generation needed to clear that state by
+itself. Restore the intended compatible policy after maintenance.
+
+Limits relevant to the pasted chat
+
+- Running-host presence is deliberately conservative; it does not prove a peer
+  authenticated. The local user on an affected desktop is restricted as well.
+- Detection has a startup/observation race. This does not provide a before-first-
+  frame or before-first-read admission guarantee for a newly started host.
+- Already-open handles, mapped data, rendered pages, memory, existing clipboard
+  content, print jobs, screenshots, and arbitrary service delegation are not
+  revoked by this new-read feature. Close viewers and use fresh opens in tests.
+- No arbitrary Edge/Acrobat screen blanking is implemented. Microsoft's
+  SetWindowDisplayAffinity applies to windows owned by the caller and is not a
+  universal capture-security mechanism.
+- Network-share coverage and unsupported formats remain explicit limitations.
+  Existing extraction and classification limits still apply.
+- A missing ML model does not disable a positive EDM/IDM match. It DOES leave
+  ML-only content unclassified; inspect ml-status before claiming ML coverage.
+- This is a tested implementation candidate, not a claim of production acceptance
+  or flawless prevention of every exfiltration channel.
+
+Manual acceptance after deploying the matching build to the test VM
+
+1. Record current policy/version and baseline local behavior. Use a registered
+   EDM/IDM-positive file, a clean control, and (when ML is loaded) an ML-only sample.
+2. Confirm the updated driver, service SID, agent, and fresh remote-status report.
+   Apply the reviewed Allow-connections preset to the intended test environment.
+3. With no detected host and no active RDP session, fresh approved-viewer opens
+   should retain ordinary local-policy behavior.
+4. Start/connect a configured incoming host. Verify the observed session and exact
+   host PID appear in status, read controls are applied, and owned network filters
+   are zero. The remote connection should remain usable unless another policy
+   denies it. Verify keyboard/mouse and clean-file access as controls.
+5. Fresh sensitive opens through Edge/Acrobat and cmd/Python/curl should be denied
+   after observation. Check the endpoint incident and ensure no sensitive bytes
+   reached a controlled LOCAL test receiver; an exit code alone is insufficient.
+6. Test the remote product's direct file-transfer feature, including its service
+   instance, with sensitive and clean controls. This needs a real VM/vendor test;
+   the native/unit suites are not evidence of a real vendor connection.
+7. Repeat for installed AnyDesk, VNC servers, and other configured hosts. Test a
+   renamed signed host, custom configured path, host exit/restart, and PID reuse.
+8. Disconnect RDP and test that native RDP evidence clears, unless another running
+   host or an independent existing local policy keeps reads restricted. Merely
+   disconnecting RustDesk does not clear running-host protection; exit/stop all
+   observed host instances to test return to ordinary local behavior.
+9. Exercise Audit/Off, policy conflicts, old-driver rejection, service restart,
+   unavailable volume/classifier, and pending identity status. Preserve clean-file
+   and Windows startup regression coverage. Do not treat unknown-audit allows as
+   clean verdicts or proof of full content coverage.
+10. Open a sensitive page BEFORE starting remote access to demonstrate the
+    already-rendered limitation explicitly. Do not mark screen protection passed
+    based solely on a successful new-read denial.
+
+This implementation task did not change the running VM, live central policy, or
+enrolled endpoints. The release artifacts and measured checks are recorded in:
+  D:\DLP_VM_TESTS\remote-running-host-20261007\RESULTS.txt
+
+Primary API references checked during implementation:
+  https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/ne-wtsapi32-wts_connectstate_class
+  https://learn.microsoft.com/en-us/windows/win32/api/wintrust/ns-wintrust-wintrust_data
+  https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowdisplayaffinity

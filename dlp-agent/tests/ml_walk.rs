@@ -13,9 +13,8 @@
 //!   NOTHING. A walker that re-offers every file each pass would keep the queue
 //!   permanently full, which drops the on-demand read-path work that actually
 //!   matters.
-//! * **The key.** What the walker enqueues must be keyed on the first ≤4 MiB of
-//!   the file and nothing more (contract C1) — otherwise the cache fills, reports
-//!   healthy stats, and the read path never hits it.
+//! * **The key.** The walker and read path share whole-content keys. A partial
+//!   scan cannot establish a clean result or completed at-rest coverage.
 //! * **Resumability.** A cursor round-trips; a TRUNCATED cursor is discarded, not
 //!   fatal — a walker that refuses to start because of a torn bookmark is a
 //!   walker that never covers the estate.
@@ -343,7 +342,7 @@ fn a_stale_model_version_makes_every_entry_a_miss_again() {
 // ===========================================================================
 
 #[test]
-fn the_enqueued_key_is_the_read_paths_key_even_for_a_big_file() {
+fn large_files_are_keyed_by_the_whole_content() {
     let _g = policy_guard();
     live_policy();
     let root = temp_root("key");
@@ -366,13 +365,13 @@ fn the_enqueued_key_is_the_read_paths_key_even_for_a_big_file() {
     assert_eq!(jobs.len(), 1);
     let (key, name, truncated) = &jobs[0];
     assert_eq!(name, "big.txt");
-    assert!(truncated, "a file past the cap must be reported truncated");
+    assert!(!truncated, "a bounded whole-file read is complete");
     assert_eq!(
         *key,
-        VerdictCache::key_for(&big[..MAX_HASHED_BYTES]),
-        "the walker must key on the first 4 MiB — hashing the whole file yields a \
-         key the read path can never produce, and the cache would never hit"
+        VerdictCache::key_for(&big),
+        "the wire now provides a whole-file hash; tail changes cannot reuse a clean prefix"
     );
+    assert_ne!(*key, VerdictCache::key_for(&big[..MAX_HASHED_BYTES]));
 
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -413,6 +412,8 @@ fn an_inert_policy_makes_the_walker_do_nothing_at_all() {
 
 fn sample_checkpoint(root: &Path) -> WalkCheckpoint {
     WalkCheckpoint {
+        priority_scopes: Vec::new(),
+        volume_ids: Vec::new(),
         version: CHECKPOINT_VERSION,
         sweep_seq: 7,
         started_at: 1_700_000_000,
@@ -442,6 +443,18 @@ fn a_checkpoint_round_trips() {
         cp
     );
 
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn prefix_only_checkpoint_cannot_resume_whole_stream_coverage() {
+    let root = temp_root("cpoldcoverage");
+    let state = root.join("agent-state");
+    std::fs::create_dir_all(&state).unwrap();
+    let mut cp = sample_checkpoint(&root);
+    cp.version = 1;
+    save_checkpoint(&state, &cp).unwrap();
+    assert!(load_checkpoint(&state).is_none());
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -557,7 +570,94 @@ fn a_full_sweep_publishes_a_completion_record() {
     // The same record must be readable by anyone holding the state directory —
     // that is how the runbook and the health surface consume it.
     assert_eq!(load_completion(&state).unwrap(), c);
+    assert!(c.covers_scopes(std::slice::from_ref(&root)));
+    assert!(!c.covers_scopes(&[root.clone(), root.join("new-volume")]));
 
+    // An old successful prefix-only sweep cannot enable denyUnclassified after
+    // the upgrade discards its cache records and requires whole-stream scans.
+    let mut old = c.clone();
+    old.version = 1;
+    assert!(!old.covers_model(&model_version()));
+    dlp_agent::ml::walk::save_completion(&state, &old).unwrap();
+    assert!(load_completion(&state).is_none());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn priority_folder_is_visited_first_without_duplicate_classification() {
+    let _g = policy_guard();
+    live_policy();
+    let root = temp_root("priority-first");
+    let state = root.join("agent-state");
+    write(&root, "ordinary.txt", b"ordinary whole-volume backfill document");
+    write(&root, "urgent/priority.txt", b"priority classification document");
+    let cache = Arc::new(VerdictCache::open(&state, 1024).unwrap());
+    let sink = RecordingSink::new(cache.clone(), true);
+    let mut config = cfg(&root, &state);
+    config.priority_scopes = vec![root.join("urgent")];
+    let walker = Walker::new(config, cache, sink.clone());
+    walker.begin_full_sweep();
+    assert_eq!(drive(&walker), StepStatus::Completed);
+    let jobs = sink.keys();
+    assert_eq!(jobs.len(), 2, "a completed priority file must not be reclassified in its parent scope");
+    assert_eq!(jobs[0].1, "priority.txt");
+    assert_eq!(jobs[1].1, "ordinary.txt");
+    let completion = walker.last_completion().unwrap();
+    assert!(completion.covers_scopes(std::slice::from_ref(&root)), "coverage still describes the full estate");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn priority_change_invalidates_checkpoint_instead_of_ignoring_new_priority() {
+    let _g = policy_guard();
+    live_policy();
+    let root = temp_root("priority-change");
+    let state = root.join("agent-state");
+    write(&root, "ordinary.txt", b"ordinary whole-volume backfill document");
+    write(&root, "urgent/priority.txt", b"priority classification document");
+    let cache = Arc::new(VerdictCache::open(&state, 1024).unwrap());
+    let first = Walker::new(cfg(&root, &state), cache.clone(), RecordingSink::new(cache.clone(), true));
+    first.begin_full_sweep();
+    first.checkpoint_now();
+    drop(first);
+    let sink = RecordingSink::new(cache.clone(), true);
+    let mut config = cfg(&root, &state);
+    config.priority_scopes = vec![root.join("urgent")];
+    let second = Walker::new(config, cache, sink.clone());
+    second.begin_full_sweep();
+    assert_eq!(drive(&second), StepStatus::Completed);
+    assert_eq!(sink.keys()[0].1, "priority.txt");
+    assert_eq!(second.stats().checkpoints_discarded.load(Ordering::Relaxed), 1);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn replacing_disk_at_same_path_invalidates_previous_volume_coverage() {
+    let _g = policy_guard();
+    live_policy();
+    let root = temp_root("disk-replacement");
+    let state = root.join("agent-state");
+    write(&root, "document.txt", b"document before disk replacement");
+    let cache = Arc::new(VerdictCache::open(&state, 1024).unwrap());
+    let mut config = cfg(&root, &state);
+    config.volume_ids = vec!["volume-a".into()];
+    let first = Walker::new(config.clone(), cache.clone(), RecordingSink::new(cache.clone(), true));
+    first.begin_full_sweep();
+    assert_eq!(drive(&first), StepStatus::Completed);
+    let before = first.last_completion().unwrap();
+    assert!(before.covers_volumes(&config.volume_ids));
+    first.begin_full_sweep();
+    first.checkpoint_now();
+    drop(first);
+    config.volume_ids = vec!["volume-b".into()];
+    assert!(before.covers_scopes(&config.scopes), "drive-letter paths did not change");
+    assert!(!before.covers_volumes(&config.volume_ids));
+    let second = Walker::new(config.clone(), cache.clone(), RecordingSink::new(cache, true));
+    second.begin_full_sweep();
+    assert_eq!(second.stats().checkpoints_discarded.load(Ordering::Relaxed), 1);
+    assert_eq!(drive(&second), StepStatus::Completed);
+    assert!(second.last_completion().unwrap().covers_volumes(&config.volume_ids));
     let _ = std::fs::remove_dir_all(&root);
 }
 

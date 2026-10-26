@@ -81,3 +81,97 @@ fn verdict_bytes_reproduces_verdict_path() {
     assert_eq!(from_path.file_name, from_bytes.file_name, "same basename");
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn encodings_and_renamed_archives_keep_the_sensitive_match() {
+    use base64::Engine;
+    use std::io::{Cursor, Write};
+    let bundle = load_bundle();
+    let text = doc_a_text();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&text);
+    let wrapped = format!("-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----", encoded);
+    let json = format!("{{\"payload\":\"{encoded}\"}}");
+    let script = format!("decoded = base64.b64decode('{encoded}')");
+    let hex: String = text.bytes().map(|b| format!("{b:02x}")).collect();
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    zip.start_file("hidden.data", zip::write::SimpleFileOptions::default()).unwrap();
+    zip.write_all(text.as_bytes()).unwrap();
+    let archive = zip.finish().unwrap().into_inner();
+    let mut cabinet = cab::CabinetBuilder::new();
+    cabinet.add_folder(cab::CompressionType::None).add_file("secret.data");
+    let mut writer = cabinet.build(Cursor::new(Vec::new())).unwrap();
+    while let Some(mut entry) = writer.next_file().unwrap() { entry.write_all(text.as_bytes()).unwrap(); }
+    let cab = writer.finish().unwrap().into_inner();
+    for (name, bytes) in [("base64.txt", encoded.as_bytes()), ("certutil.txt", wrapped.as_bytes()),
+        ("hex.txt", hex.as_bytes()), ("archive.txt", archive.as_slice()), ("cabinet.txt", cab.as_slice()),
+        ("payload.json", json.as_bytes()), ("script.py", script.as_bytes())] {
+        let v = verdict_bytes(bytes, name, &bundle);
+        assert!(v.inspection_complete(), "{name}: {:?}", v.extraction);
+        assert_eq!(v.idm.first().unwrap().containment, 1.0, "{name}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_clean_carrier_does_not_hide_a_sensitive_named_stream() {
+    let bundle = load_bundle();
+    let directory = std::env::temp_dir().join(format!("dlp-stream-test-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("clean.txt");
+    std::fs::write(&path, b"Coffee and picnic plans.").unwrap();
+    let stream = std::path::PathBuf::from(format!("{}:hidden:$DATA", path.display()));
+    std::fs::write(&stream, doc_a_text()).unwrap();
+    let v = verdict(&path, &bundle).unwrap();
+    assert_eq!(v.idm.first().unwrap().containment, 1.0);
+    let streams = dlp_agent::ml::cache::read_streams_for_classification(&path, 8 * 1024 * 1024).unwrap();
+    assert_eq!(streams.len(), 2);
+    assert_ne!(streams[0].key, streams[1].key);
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(directory).unwrap();
+}
+
+#[test]
+fn clean_prose_stays_complete_and_unsupported_archive_members_stay_unknown() {
+    use std::io::{Cursor, Write};
+    let bundle = load_bundle();
+    let text = "This ordinary document contains only words and spaces and should remain readable by regular applications";
+    let v = verdict_bytes(text.as_bytes(), "notes.txt", &bundle);
+    assert!(v.inspection_complete());
+    assert!(v.idm.is_empty());
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    zip.start_file("opaque.bin", zip::write::SimpleFileOptions::default()).unwrap();
+    zip.write_all(b"\0\xff\x02opaque").unwrap();
+    let bytes = zip.finish().unwrap().into_inner();
+    let v = verdict_bytes(&bytes, "carrier.txt", &bundle);
+    assert!(matches!(v.extraction, Extraction::Incomplete { .. }));
+    assert!(!v.inspection_complete());
+}
+
+#[test]
+fn an_empty_carrier_does_not_clear_incomplete_ml_stream_coverage() {
+    let bundle = load_bundle();
+    let mut v = verdict_bytes(b"", "carrier.txt", &bundle);
+    v.ml = Some(dlp_agent::detect::MlResult::empty("V6.2.01"));
+    assert!(v.inspection_complete());
+    // Stream aggregation can keep the carrier's empty result while recording
+    // that another stream could not be classified. That coverage must win.
+    v.ml = v.ml.take().map(|m| m.coverage(false));
+    assert!(!v.inspection_complete());
+}
+
+#[test]
+fn whole_fingerprint_cache_is_bound_to_bundle_identity() {
+    use dlp_agent::detect::fullcache;
+    use std::sync::Arc;
+    let bytes = doc_a_text().into_bytes();
+    let key = dlp_agent::ml::VerdictCache::key_for(&bytes);
+    fullcache::set_bundle(1, Some(Arc::new(load_bundle())));
+    fullcache::classify(&bytes, "document.txt", true);
+    assert_eq!(fullcache::lookup(key, "document.txt").unwrap().idm[0].containment, 1.0);
+    // A new live bundle object can reuse a restart's numeric generation.
+    fullcache::set_bundle(1, Some(Arc::new(load_bundle())));
+    assert!(fullcache::lookup(key, "document.txt").is_none());
+    fullcache::classify(&bytes, "document.txt", false);
+    assert!(fullcache::lookup(key, "document.txt").is_none(), "partial inputs cannot create whole-file proof");
+    fullcache::set_bundle(1, None);
+}

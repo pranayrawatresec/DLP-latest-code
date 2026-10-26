@@ -57,6 +57,7 @@
 
 pub mod cache;
 pub mod chunk;
+pub mod discovery;
 pub mod engine;
 pub mod filter;
 pub mod frontier;

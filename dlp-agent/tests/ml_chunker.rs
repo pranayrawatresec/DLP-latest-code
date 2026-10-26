@@ -96,8 +96,9 @@ fn fixture_path() -> PathBuf {
 }
 
 fn tokenizer_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../Document_classification/backbone/tokenizer.json")
+    let root = std::env::var_os("DLP_ML_TEST_ROOT").map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../Document_classification"));
+    root.join("backbone/tokenizer.json")
 }
 
 fn load_fixture() -> Fixture {

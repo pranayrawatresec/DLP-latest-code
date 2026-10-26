@@ -1,29 +1,16 @@
-//! User-mode network-egress control (Tier-2 plan §2.1/§2.2, mechanism ③ + ⑧).
+//! Explicitly enabled network-policy monitor and WFP compiler.
 //!
-//! Structure mirrors the USB channel so it shares the incident/queue path:
-//!   * `rules`        — the PURE allow/deny decision engine (unit-tested).
-//!   * `remote_tools` — the AnyDesk/TeamViewer/VNC/… signature set + matcher.
-//!   * `wfp`          — the `FWPM_FILTER0` spec builder (dry-run) + the live
-//!     `FwpmFilterAdd0` path (`#[cfg(windows)]`, `--enforce`, never in tests).
-//!   * this file      — `run_monitor`, the loop that ties them to the OS.
+//! The normal endpoint service does not automatically enable global network
+//! rules. The manual monitor defaults to observation. Detection of a named
+//! process is not proof of an active remote session or screen-capture coverage.
+//! Content read protection uses the separate minifilter path.
 //!
-//! HONEST SCOPE (plan §0/§5 — restated in the CLI help too):
-//!   * This blocks the *socket connect* of a process (app-id) or to a destination
-//!     (ip/port). It does NOT stop a screen already being viewed over VNC/AnyDesk
-//!     (the analog hole), a privileged/SYSTEM payload that unhooks us, or
-//!     encrypted exfil to an ALLOWED destination (content-blind).
-//!   * Live `FwpmFilterAdd0`, live process kill, and per-connection enumeration
-//!     are operator-manual (admin/VM). Verifiable here: the pure rule engine, the
-//!     remote-tool matcher, the WFP filter-spec dry-run, and the fail-secure
-//!     decisions. Default mode is `monitor` — NEVER default-deny (allowlist can
-//!     brick a machine).
-//!   * Incidents carry metadata only (app path, remote ip/port, tool id) — never
-//!     packet contents. Network incidents have no `verdict`, so the shared sink
-//!     LOGS them locally (they are not posted; a server-side network-incident
-//!     schema is a follow-on).
+//! Network presence events carry metadata only and use the existing local log
+//! sink. Successful filter installation is not itself a blocked-flow event.
 
 pub mod remote_tools;
 pub mod rules;
+mod session;
 pub mod tcptable;
 pub mod wfp;
 
@@ -41,7 +28,26 @@ pub fn build_policy(nf: &NetfilterConfig, mode: NetMode) -> NetPolicy {
         default_action: nf.remote_tool_action,
         overrides: nf.remote_tool_overrides.clone(),
     };
-    NetPolicy { mode, rules, remote_tools }
+    NetPolicy {
+        mode,
+        rules,
+        remote_tools,
+    }
+}
+
+/// Validate every configured rule before creating a live network policy.
+pub fn try_build_policy(nf: &NetfilterConfig, mode: NetMode) -> anyhow::Result<NetPolicy> {
+    let mut policy = build_policy(nf, mode);
+    policy.rules = nf
+        .rules
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            r.to_net_rule()
+                .ok_or_else(|| anyhow::anyhow!("invalid network rule at index {i}"))
+        })
+        .collect::<anyhow::Result<_>>()?;
+    Ok(policy)
 }
 
 /// Synthesize the placeholder device identity for a network incident. The
@@ -72,7 +78,11 @@ fn network_incident(app_path: &str, note: String, blocked: bool, channel: &str) 
         file_sha256: String::new(),
         verdict: None,
         device: network_device(app_path),
-        action_taken: if blocked { ActionTaken::Blocked } else { ActionTaken::Audited },
+        action_taken: if blocked {
+            ActionTaken::Blocked
+        } else {
+            ActionTaken::Audited
+        },
         note: Some(note),
         key_id: None,
         sealed_sha256: None,
@@ -83,116 +93,130 @@ fn network_incident(app_path: &str, note: String, blocked: bool, channel: &str) 
 // Windows: the live monitor + (under --enforce) WFP install.
 // ---------------------------------------------------------------------------
 #[cfg(windows)]
-pub fn run_monitor<R>(cfg: &Config, storage: &Storage, mode: NetMode, mut report: R)
+pub fn run_monitor<R>(cfg: &Config, storage: &Storage, mode: NetMode, report: R)
 where
     R: FnMut(UsbIncident),
 {
-    use std::collections::HashSet;
-    use std::net::{IpAddr, Ipv4Addr};
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    if let Err(e) = run_monitor_until(cfg, storage, mode, &stop, report) {
+        tracing::error!(error = %e, "network monitor stopped");
+    }
+}
+
+/// Stop-aware monitor with an owned WFP session. Endpoint startup does not
+/// enable a network mode; the operator must select it explicitly.
+#[cfg(windows)]
+pub fn run_monitor_until<R>(
+    cfg: &Config,
+    _storage: &Storage,
+    mode: NetMode,
+    stop: &std::sync::atomic::AtomicBool,
+    mut report: R,
+) -> anyhow::Result<()>
+where
+    R: FnMut(UsbIncident),
+{
+    use std::collections::{BTreeSet, HashSet};
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
-
-    let _ = storage; // reserved for future fail-secure bundle wiring (B4)
-    let nf = &cfg.netfilter;
-    let policy = build_policy(nf, mode);
-    let channel = nf.channel_label.clone();
-
+    let policy = try_build_policy(&cfg.netfilter, mode)?;
+    let enforce = mode != NetMode::Monitor;
+    let mut known_paths: BTreeSet<String> = BTreeSet::new();
+    let mut applied = Vec::new();
+    wfp::compile_policy(&policy, &[])?;
+    let mut session = if enforce {
+        Some(wfp::RuleSession::open(
+            "net-monitor",
+            wfp::RuleLifetime::Dynamic,
+        )?)
+    } else {
+        None
+    };
+    let mut seen_instances = HashSet::new();
+    let mut killed_instances = HashSet::new();
     tracing::info!(
         ?mode,
         rules = policy.rules.len(),
-        remote_tool_default = ?nf.remote_tool_action,
-        "net monitor starting"
+        "network monitor starting"
     );
-    if mode == NetMode::Allowlist {
-        tracing::warn!(
-            "ENFORCE allowlist mode: default-DENY egress. This CAN BRICK connectivity \
-             if the allowlist is incomplete (DoS tradeoff, plan §2.1). Admin required."
-        );
-        if !policy.rules.iter().any(|r| matches!(r.action, rules::RuleAction::Permit)) {
-            tracing::warn!(
-                "allowlist has NO permit rules — every non-remote-tool connection would be \
-                 blocked. Verify this is intended before relying on it."
-            );
-        }
-    }
-
-    let enforce = matches!(mode, NetMode::Allowlist | NetMode::Blocklist);
-
-    // Under --enforce: install the explicit rule filters once (transactional,
-    // dynamic session → auto-clean on exit). Remote-tool app-id blocks are added
-    // as their processes are seen (below).
-    if enforce {
-        let mut specs = Vec::new();
-        for r in &policy.rules {
-            specs.extend(wfp::plan_filters(r));
-        }
-        match wfp::apply(&specs, wfp::WfpMode::Live) {
-            Ok(wfp::WfpApplyOutcome::Executed(n)) => {
-                tracing::warn!(filters = n, "installed rule filters (live WFP)")
+    while !stop.load(Ordering::Acquire) {
+        let processes = list_remote_tool_processes();
+        for (_, path) in &processes {
+            if wfp::validate_app_path(path).is_err() {
+                tracing::warn!(image = %path, "remote-tool path is ambiguous; existing network policy retained");
+            } else if known_paths.len() < 8192 || known_paths.contains(path) {
+                known_paths.insert(path.clone());
+            } else {
+                tracing::error!("remote-tool inventory exceeded capacity; existing network policy retained");
             }
-            Ok(other) => tracing::info!(?other, "rule filter apply"),
-            Err(e) => tracing::error!(error = %e, "live WFP install failed — is this process admin?"),
         }
-    }
-
-    // Loop: enumerate remote-tool processes, evaluate the intended verdict, raise
-    // incidents (once per image path), and under --enforce install app-id blocks
-    // for tools whose action is block_network/kill. NOTE: full per-connection
-    // enumeration (IpHelper owner-PID→conn table) is a follow-on; this loop
-    // reports remote-tool processes + the configured policy intent.
-    let mut seen_tools: HashSet<String> = HashSet::new();
-    let mut blocked_paths: HashSet<String> = HashSet::new();
-    loop {
-        for (pid, image) in list_remote_tool_processes() {
-            // Evaluate the intended verdict with a synthetic connection (image is
-            // the authoritative signal; ip/port unknown without conn enumeration).
-            let conn = Connection {
-                app_path: image.clone(),
-                remote_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                remote_port: 0,
-                direction: Direction::Outbound,
-            };
-            let decision = rules::decide(&policy, &conn);
-            let blocked_now = enforce && decision.is_block();
-
-            if seen_tools.insert(image.clone()) {
-                let tool = remote_tools::match_image(&image).map(|t| t.id).unwrap_or("unknown");
-                tracing::warn!(
-                    pid,
-                    image = %image,
-                    tool,
-                    verdict = decision.reason(),
-                    enforce,
-                    "remote-access tool present (screen-view analog hole is NOT stopped)"
-                );
-                report(network_incident(
-                    &image,
-                    format!("remote-tool={tool} pid={pid} verdict={} enforce={enforce}", decision.reason()),
-                    blocked_now,
-                    &channel,
-                ));
-            }
-
-            if enforce && decision.is_block() && blocked_paths.insert(image.clone()) {
-                // Install an app-id BLOCK for this concrete exe path.
-                let specs = wfp::plan_tool_block(&image, wfp::DEFAULT_WEIGHT);
-                match wfp::apply(&specs, wfp::WfpMode::Live) {
-                    Ok(o) => tracing::warn!(image = %image, ?o, "installed remote-tool app-id block"),
-                    Err(e) => tracing::error!(image = %image, error = %e, "tool block install failed"),
-                }
-                // A `kill` action additionally terminates the process (live kill
-                // is admin + --enforce, operator-manual; never exercised by tests).
-                if let Some(m) = policy.remote_tools.match_app(&image) {
-                    if m.action == ToolAction::Kill {
-                        match terminate_process(pid) {
-                            Ok(()) => tracing::warn!(pid, image = %image, "terminated remote-tool process"),
-                            Err(e) => tracing::warn!(pid, error = %e, "process terminate failed"),
-                        }
+        let paths: Vec<_> = known_paths.iter().cloned().collect();
+        let desired = wfp::compile_policy(&policy, &paths)?;
+        let mut installed = !enforce;
+        if let Some(session) = &mut session {
+            if applied == desired {
+                installed = true;
+            } else {
+                match session.replace(&desired) {
+                    Ok(count) => {
+                        applied = desired;
+                        installed = true;
+                        tracing::info!(filters = count, "network policy committed");
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, "network policy update failed; prior filters retained; will retry")
                     }
                 }
             }
         }
-        std::thread::sleep(Duration::from_secs(5));
+        let mut alive = HashSet::new();
+        for (pid, image) in processes {
+            let Some(birth) = process_birth(pid, &image) else {
+                continue;
+            };
+            let instance = (pid, birth, image.clone());
+            alive.insert(instance.clone());
+            let Some(tool) = policy.remote_tools.match_app(&image) else {
+                continue;
+            };
+            if seen_instances.insert(instance.clone()) {
+                report(network_incident(&image,
+                    format!("remote-tool={} pid={pid} action={:?} enforce={enforce} policyInstalled={installed}; process presence does not establish an active remote session",
+                        tool.tool_id, tool.action), false, &cfg.netfilter.channel_label));
+            }
+            // A process-wide kill cannot honor a destination-specific exception.
+            let has_permit = policy.rules.iter().any(|r| {
+                r.action == rules::RuleAction::Permit
+                    && r.match_app
+                        .as_ref()
+                        .is_none_or(|p| rules::app_matches(&image, p))
+            });
+            if enforce
+                && installed
+                && tool.action == ToolAction::Kill
+                && !has_permit
+                && !killed_instances.contains(&instance)
+            {
+                match terminate_instance(pid, &image, birth) {
+                    Ok(()) => {
+                        killed_instances.insert(instance);
+                    }
+                    Err(e) => {
+                        tracing::warn!(pid, error = %e, "remote-tool termination failed; will retry")
+                    }
+                }
+            }
+        }
+        seen_instances.retain(|i| alive.contains(i));
+        killed_instances.retain(|i| alive.contains(i));
+        for _ in 0..50 {
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
+    Ok(())
 }
 
 /// Enumerate running processes and return `(pid, full_image_path)` for those that
@@ -204,7 +228,8 @@ pub(crate) fn list_remote_tool_processes() -> Vec<(u32, String)> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::ProcessStatus::EnumProcesses;
     use windows::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+        PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
     let mut out = Vec::new();
@@ -233,7 +258,12 @@ pub(crate) fn list_remote_tool_processes() -> Vec<(u32, String)> {
         let mut buf = vec![0u16; 1024];
         let mut size = buf.len() as u32;
         let r = unsafe {
-            QueryFullProcessImageNameW(handle, PROCESS_NAME_FORMAT(0), PWSTR(buf.as_mut_ptr()), &mut size)
+            QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_FORMAT(0),
+                PWSTR(buf.as_mut_ptr()),
+                &mut size,
+            )
         };
         unsafe {
             let _ = CloseHandle(handle);
@@ -251,17 +281,76 @@ pub(crate) fn list_remote_tool_processes() -> Vec<(u32, String)> {
 
 /// Terminate a process by PID. Windows-only, admin + `--enforce`, operator-manual.
 #[cfg(windows)]
-fn terminate_process(pid: u32) -> anyhow::Result<()> {
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+fn terminate_instance(pid: u32, image: &str, birth: u64) -> anyhow::Result<()> {
+    with_process(pid, image, true, |handle, actual| {
+        anyhow::ensure!(
+            actual == birth,
+            "process instance changed; refusing termination"
+        );
+        unsafe {
+            windows::Win32::System::Threading::TerminateProcess(handle, 1)?;
+        }
+        Ok(())
+    })
+}
 
-    let handle = unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) }?;
-    let r = unsafe { TerminateProcess(handle, 1) };
-    unsafe {
-        let _ = CloseHandle(handle);
+#[cfg(windows)]
+fn process_birth(pid: u32, image: &str) -> Option<u64> {
+    with_process(pid, image, false, |_, birth| Ok(birth)).ok()
+}
+
+#[cfg(windows)]
+fn with_process<T>(
+    pid: u32,
+    image: &str,
+    terminate: bool,
+    action: impl FnOnce(windows::Win32::Foundation::HANDLE, u64) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+    use windows::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    };
+    struct Process(HANDLE);
+    impl Drop for Process {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
     }
-    r?;
-    Ok(())
+    let mut access = PROCESS_QUERY_LIMITED_INFORMATION;
+    if terminate {
+        access |= PROCESS_TERMINATE;
+    }
+    let handle = Process(unsafe { OpenProcess(access, false, pid)? });
+    let mut name = vec![0u16; 32768];
+    let mut size = name.len() as u32;
+    unsafe {
+        QueryFullProcessImageNameW(
+            handle.0,
+            PROCESS_NAME_FORMAT(0),
+            PWSTR(name.as_mut_ptr()),
+            &mut size,
+        )?;
+    }
+    let actual = String::from_utf16_lossy(&name[..size as usize]);
+    anyhow::ensure!(
+        actual.eq_ignore_ascii_case(image),
+        "process image changed; refusing operation"
+    );
+    let mut created = FILETIME::default();
+    let mut exited = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    unsafe {
+        GetProcessTimes(handle.0, &mut created, &mut exited, &mut kernel, &mut user)?;
+    }
+    action(
+        handle.0,
+        ((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -280,6 +369,20 @@ where
     );
 }
 
+#[cfg(not(windows))]
+pub fn run_monitor_until<R>(
+    _cfg: &Config,
+    _storage: &Storage,
+    _mode: NetMode,
+    _stop: &std::sync::atomic::AtomicBool,
+    _report: R,
+) -> anyhow::Result<()>
+where
+    R: FnMut(UsbIncident),
+{
+    anyhow::bail!("live network monitoring requires Windows")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,9 +399,24 @@ mod tests {
     }
 
     #[test]
+    fn invalid_live_rule_is_rejected_instead_of_silently_removed() {
+        let mut nf = NetfilterConfig::default();
+        nf.rules.push(crate::config::NetRuleConfig {
+            app: None, cidr: Some("10.0.0.0/99".into()), port: None,
+            action: rules::RuleAction::Block, note: None,
+        });
+        assert!(try_build_policy(&nf, NetMode::Blocklist).is_err());
+        nf.rules[0].cidr = Some("10.0.0.0/8".into());
+        assert_eq!(try_build_policy(&nf, NetMode::Blocklist).unwrap().rules.len(), 1);
+    }
+
+    #[test]
     fn network_incident_has_no_verdict_and_metadata_only() {
         let inc = network_incident("anydesk.exe", "remote-tool=anydesk".into(), true, "network");
-        assert!(inc.verdict.is_none(), "network incidents are metadata-only (logged, not posted)");
+        assert!(
+            inc.verdict.is_none(),
+            "network incidents are metadata-only (logged, not posted)"
+        );
         assert_eq!(inc.device.bus_type, "network");
         assert_eq!(inc.action_taken, ActionTaken::Blocked);
         assert!(inc.file_sha256.is_empty());

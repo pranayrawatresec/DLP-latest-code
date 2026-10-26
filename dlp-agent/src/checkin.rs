@@ -174,13 +174,14 @@ pub struct MlDiscoveryCoverage {
 }
 
 /// Gather the coverage counts for this process. Cheap and side-effect free: it
-/// reads published in-memory counters plus two small JSON state files, opens
-/// nothing and classifies nothing, so it is safe on every heartbeat.
+/// reads published counters and small state files, and inventories local volume
+/// metadata for all-files scope. It reads and classifies no document content.
 pub fn ml_coverage(cfg: &Config) -> MlCoverage {
     let policy = mlpolicy::active();
     let model_version = ml::queue::model_version_for_cache();
     let completion = ml::walk::load_completion(&cfg.state_dir);
     let checkpoint = ml::walk::load_checkpoint(&cfg.state_dir);
+    let inventory = cfg.ml_discovery_inventory();
 
     MlCoverage {
         model_loaded: ml::active().is_some(),
@@ -195,10 +196,11 @@ pub fn ml_coverage(cfg: &Config) -> MlCoverage {
             files_covered: completion.as_ref().map(|c| c.files_covered()).unwrap_or(0),
             covers_current_model: completion
                 .as_ref()
-                .is_some_and(|c| c.covers_model(&model_version)),
+                .is_some_and(|c| c.covers_model(&model_version)
+                    && inventory.as_ref().is_ok_and(|(scopes, ids)| c.covers_scopes(scopes) && c.covers_volumes(ids))),
             in_progress: checkpoint.is_some(),
             in_progress_candidates: checkpoint.map(|c| c.counts.candidates).unwrap_or(0),
-            scopes: cfg.ml_scopes().len(),
+            scopes: inventory.as_ref().map(|(scopes, _)| scopes.len()).unwrap_or(0),
         },
         model_version,
     }
@@ -545,11 +547,10 @@ pub fn load_clipboard_policy(storage: &Storage) -> ClipboardPolicy {
     }
 }
 
-/// Pull the console-managed ML document-classification policy, persist it
-/// (metadata only — thresholds + selected label ids, never text or model bytes)
-/// and PUBLISH it process-wide via [`mlpolicy::set_active`] so every classify site
-/// reads one consistent copy without threading it through the frozen
-/// `detect::verdict*` signatures.
+/// Fetch a candidate ML policy, retaining the persisted candidate offline.
+/// The service's activate_ml transaction publishes policy/engine/cache together
+/// and persists only after the driver accepts its semantic BEGIN. Fetching a
+/// candidate must never make a rejected transition live through the disk cache.
 ///
 /// FAIL SOFT (offline fail-secure, matching the clipboard/read-deny syncs): on ANY
 /// network/parse error, log a warning and fall back to the LAST-PERSISTED policy —
@@ -563,17 +564,12 @@ pub fn load_clipboard_policy(storage: &Storage) -> ClipboardPolicy {
 pub fn sync_ml_policy(cfg: &Config, storage: &Storage) -> MlPolicy {
     let policy = match fetch_ml_policy(cfg, storage) {
         Ok(policy) => {
-            if let Ok(json) = serde_json::to_vec(&policy) {
-                if let Err(e) = storage.store_ml_policy(&json) {
-                    tracing::warn!(error = %e, "could not persist ml policy");
-                }
-            }
             tracing::info!(
                 enabled = policy.enabled,
                 labels = policy.labels.len(),
                 action = %policy.action,
                 model_version = %policy.model_version,
-                "synced ml policy from server"
+                "received ML policy candidate from server"
             );
             policy
         }
@@ -585,9 +581,6 @@ pub fn sync_ml_policy(cfg: &Config, storage: &Storage) -> MlPolicy {
             load_ml_policy(storage)
         }
     };
-    // Publish on BOTH paths: the cached policy must keep applying while the
-    // server is unreachable, so the fallback is published exactly like a fresh one.
-    mlpolicy::set_active(policy.clone());
     policy
 }
 
@@ -640,6 +633,266 @@ pub fn load_synced_readers(storage: &Storage) -> Vec<SyncedReader> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_policy_rejects_rollback_same_version_mutation_and_unsupported_modes() {
+        let policy = dlp_agent::remote::RemotePolicy::default();
+        let old = CachedRemotePolicy { schema: 1, version: 3, policy: policy.clone() };
+        let response = |version: &str, p: &dlp_agent::remote::RemotePolicy| serde_json::to_vec(&serde_json::json!({"version":version,"policy":p})).unwrap();
+        assert!(accept_remote_policy(&response("3", &policy), Some(&old)).is_ok());
+        assert!(accept_remote_policy(&response("2", &policy), Some(&old)).is_err());
+        let mut changed = policy.clone(); changed.detect_known_tools = false;
+        assert!(accept_remote_policy(&response("3", &changed), Some(&old)).is_err());
+        assert!(accept_remote_policy(&response("4", &changed), Some(&old)).is_ok());
+        assert!(accept_remote_policy(br#"{"version":"4","policy":{"mode":"shield_acrobat"}}"#, Some(&old)).is_err());
+        assert!(accept_remote_policy(&response("0", &policy), None).is_err());
+        for invalid in ["01", "+1", "-1", " 1", "1 ", "9223372036854775808"] {
+            assert!(accept_remote_policy(&response(invalid, &policy), None).is_err());
+        }
+        assert!(accept_remote_policy(br#"{"version":"4","policy":{}}"#, None).is_err());
+        let complete = serde_json::to_value(&policy).unwrap();
+        for field in ["mode", "admission", "trigger", "scope", "unknown_action", "protected_paths", "tool_paths", "detect_known_tools", "lease_ms"] {
+            let mut incomplete = complete.clone();
+            incomplete.as_object_mut().unwrap().remove(field);
+            let bytes = serde_json::to_vec(&serde_json::json!({"version":"4","policy":incomplete})).unwrap();
+            assert!(accept_remote_policy(&bytes, None).is_err(), "missing central field {field}");
+        }
+        for suffix in [r#", "mode":"off"}"#, r#", "trigger":"running_host"}"#, r#", "extra":false}"#] {
+            let json = serde_json::to_string(&policy).unwrap();
+            let malformed = format!(r#"{{"version":"4","policy":{}{}}}"#, &json[..json.len() - 1], suffix);
+            assert!(serde_json::from_str::<serde_json::Value>(&malformed).is_ok());
+            assert!(accept_remote_policy(malformed.as_bytes(), None).is_err(), "duplicate or unknown field");
+        }
+        // Local configuration defaults remain compatible; strictness belongs
+        // to authoritative central/cache documents, not the shared TOML type.
+        assert_eq!(serde_json::from_str::<dlp_agent::remote::RemotePolicy>("{}").unwrap(), policy);
+        assert!(accept_remote_policy(&vec![b' ';65537], None).is_err());
+    }
+
+    #[test]
+    fn corrupt_or_future_remote_cache_is_an_error_instead_of_off() {
+        let dir = std::env::temp_dir().join(format!("dlp-remote-cache-{}-{}", std::process::id(), rand::random::<u64>()));
+        let storage = Storage::new(dir.clone());
+        assert!(cached_remote_policy(&storage).unwrap().is_none());
+        storage.store_remote_policy(b"{").unwrap();
+        assert!(cached_remote_policy(&storage).is_err());
+        let future = CachedRemotePolicy { schema: 5, version: 1, policy: Default::default() };
+        storage.store_remote_policy(&serde_json::to_vec(&future).unwrap()).unwrap();
+        assert!(cached_remote_policy(&storage).is_err());
+        let valid = CachedRemotePolicy { schema: 1, version: 1, policy: Default::default() };
+        storage.store_remote_policy(&serde_json::to_vec(&valid).unwrap()).unwrap();
+        assert_eq!(cached_remote_policy(&storage).unwrap().unwrap().version,1);
+        storage.store_remote_policy(br#"{"schema":1,"version":1,"policy":{}}"#).unwrap();
+        assert!(cached_remote_policy(&storage).is_err());
+        for field in ["mode", "admission", "protected_paths", "tool_paths", "detect_known_tools", "lease_ms"] {
+            let mut incomplete = serde_json::to_value(&valid).unwrap();
+            incomplete["policy"].as_object_mut().unwrap().remove(field);
+            storage.store_remote_policy(&serde_json::to_vec(&incomplete).unwrap()).unwrap();
+            assert!(cached_remote_policy(&storage).is_err(), "missing cached field {field}");
+        }
+        for suffix in [r#", "mode":"off"}"#, r#", "extra":false}"#] {
+            let json = serde_json::to_string(&valid.policy).unwrap();
+            let malformed = format!(r#"{{"schema":1,"version":1,"policy":{}{}}}"#, &json[..json.len() - 1], suffix);
+            assert!(serde_json::from_str::<serde_json::Value>(&malformed).is_ok());
+            storage.store_remote_policy(malformed.as_bytes()).unwrap();
+            assert!(cached_remote_policy(&storage).is_err(), "duplicate or unknown cached field");
+        }
+        let excessive = CachedRemotePolicy { version: i64::MAX as u64 + 1, ..valid };
+        storage.store_remote_policy(&serde_json::to_vec(&excessive).unwrap()).unwrap();
+        assert!(cached_remote_policy(&storage).is_err());
+        std::fs::remove_file(dir.join("remote-policy.json")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_cache_migrates_without_widening_and_v2_cannot_omit_scope() {
+        let dir = std::env::temp_dir().join(format!("dlp-remote-cache-v2-{}-{}", std::process::id(), rand::random::<u64>()));
+        let storage = Storage::new(dir.clone());
+        let legacy = br#"{"schema":1,"version":4,"policy":{"mode":"audit","admission":"deny_configured_tools","protected_paths":["D:\\Data"],"tool_paths":["C:\\Tools\\remote.exe"],"detect_known_tools":true,"lease_ms":15000}}"#;
+        storage.store_remote_policy(legacy).unwrap();
+        let old = cached_remote_policy(&storage).unwrap().unwrap();
+        assert_eq!(old.policy.scope, dlp_agent::remote::RemoteScope::SelectedDirectories);
+        assert_eq!(old.policy.unknown_action, dlp_agent::remote::UnknownAction::Block);
+        let mut policy = old.policy.clone();
+        policy.scope = dlp_agent::remote::RemoteScope::AllSupportedFiles;
+        policy.protected_paths.clear();
+        let response = serde_json::to_vec(&serde_json::json!({"version":"5", "policy":policy})).unwrap();
+        let accepted = accept_remote_policy(&response, Some(&old)).unwrap();
+        assert_eq!(accepted.schema, 4);
+        storage.store_remote_policy(&serde_json::to_vec(&accepted).unwrap()).unwrap();
+        assert_eq!(cached_remote_policy(&storage).unwrap().unwrap().policy, policy);
+        for field in ["scope", "unknown_action"] {
+            let mut incomplete = serde_json::to_value(&accepted).unwrap();
+            incomplete["policy"].as_object_mut().unwrap().remove(field);
+            storage.store_remote_policy(&serde_json::to_vec(&incomplete).unwrap()).unwrap();
+            assert!(cached_remote_policy(&storage).is_err());
+        }
+        let mut downgraded = accepted;
+        downgraded.schema = 1;
+        storage.store_remote_policy(&serde_json::to_vec(&downgraded).unwrap()).unwrap();
+        assert!(cached_remote_policy(&storage).is_err());
+        std::fs::remove_file(dir.join("remote-policy.json")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_cache_admission_migration_is_inert_only_and_schema3_prevents_downgrade() {
+        use dlp_agent::remote::{AdmissionMode, RemoteMode, RemotePolicy, RemoteScope};
+        let dir = std::env::temp_dir().join(format!("dlp-remote-cache-v3-{}-{}", std::process::id(), rand::random::<u64>()));
+        let storage = Storage::new(dir.clone());
+        let response = |version: &str, policy: &RemotePolicy|
+            serde_json::to_vec(&serde_json::json!({"version":version,"policy":policy})).unwrap();
+        for schema in [1, 2] {
+            let old = CachedRemotePolicy { schema, version: 7, policy: RemotePolicy {
+                protected_paths: vec![r"D:\Data".into()],
+                tool_paths: vec![r"C:\Tools\remote.exe".into()],
+                ..Default::default()
+            } };
+            storage.store_remote_policy(&serde_json::to_vec(&old).unwrap()).unwrap();
+            let loaded = cached_remote_policy(&storage).unwrap().unwrap();
+            assert_eq!(loaded.policy.admission, AdmissionMode::DenyConfiguredTools);
+            let mut requested = old.policy.clone();
+            requested.admission = AdmissionMode::AllowConnections;
+            let accepted = accept_remote_policy(&response("7", &requested), Some(&loaded)).unwrap();
+            assert_eq!(accepted.schema, 4);
+            storage.store_remote_policy(&serde_json::to_vec(&accepted).unwrap()).unwrap();
+            let reloaded = cached_remote_policy(&storage).unwrap().unwrap();
+            assert_eq!(reloaded.policy.admission, AdmissionMode::AllowConnections);
+            assert!(accept_remote_policy(&response("7", &old.policy), Some(&reloaded)).is_err());
+            let forged_legacy = CachedRemotePolicy { schema, ..accepted };
+            storage.store_remote_policy(&serde_json::to_vec(&forged_legacy).unwrap()).unwrap();
+            assert!(cached_remote_policy(&storage).is_err());
+
+            for mode in [RemoteMode::Audit, RemoteMode::Enforce] {
+                let mut enabled = loaded.clone(); enabled.policy.mode = mode;
+                requested.mode = mode;
+                assert!(accept_remote_policy(&response("7", &requested), Some(&enabled)).is_err());
+                let accepted = accept_remote_policy(&response("8", &requested), Some(&enabled)).unwrap();
+                assert_eq!(accepted.schema, 4);
+            }
+            if schema == 2 {
+                requested.mode = RemoteMode::Off;
+                requested.scope = RemoteScope::AllSupportedFiles;
+                assert!(accept_remote_policy(&response("7", &requested), Some(&loaded)).is_err(),
+                    "schema2 already knew scope; an admission upgrade cannot excuse scope mutation");
+            }
+        }
+        std::fs::remove_file(dir.join("remote-policy.json")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+    #[test]
+    fn upgraded_agent_accepts_same_version_legacy_off_projection_once() {
+        use dlp_agent::remote::{RemoteMode, RemoteScope, UnknownAction};
+        let dir = std::env::temp_dir().join(format!("dlp-remote-off-upgrade-{}-{}", std::process::id(), rand::random::<u64>()));
+        let storage = Storage::new(dir.clone());
+        let legacy = br#"{"schema":1,"version":2,"policy":{"mode":"off","admission":"deny_configured_tools","protected_paths":["D:\\Data"],"tool_paths":["C:\\Tools\\remote.exe"],"detect_known_tools":true,"lease_ms":15000}}"#;
+        storage.store_remote_policy(legacy).unwrap();
+        let old = cached_remote_policy(&storage).unwrap().unwrap();
+        let response = |version: &str, p: &dlp_agent::remote::RemotePolicy|
+            serde_json::to_vec(&serde_json::json!({"version":version,"policy":p})).unwrap();
+        let mut full = old.policy.clone();
+        full.scope = RemoteScope::AllSupportedFiles;
+        full.unknown_action = UnknownAction::Audit;
+        let upgraded = accept_remote_policy(&response("2", &full), Some(&old)).unwrap();
+        assert_eq!(upgraded.schema, 4);
+        assert_eq!(upgraded.version, 2);
+        assert_eq!(upgraded.policy, full);
+        storage.store_remote_policy(&serde_json::to_vec(&upgraded).unwrap()).unwrap();
+        let reloaded = cached_remote_policy(&storage).unwrap().unwrap();
+        assert_eq!(reloaded.schema, 4);
+        assert!(accept_remote_policy(&response("2", &full), Some(&reloaded)).is_ok());
+
+        // Migration cannot excuse rollback or any change to the legacy fields.
+        assert!(accept_remote_policy(&response("1", &full), Some(&old)).is_err());
+        let mut changes = Vec::new();
+        let mut changed = full.clone(); changed.mode = RemoteMode::Audit; changes.push(changed);
+        let mut changed = full.clone(); changed.protected_paths.clear(); changes.push(changed);
+        let mut changed = full.clone(); changed.tool_paths.clear(); changes.push(changed);
+        let mut changed = full.clone(); changed.detect_known_tools = false; changes.push(changed);
+        let mut changed = full.clone(); changed.lease_ms = 20000; changes.push(changed);
+        for changed in changes {
+            changed.validate().unwrap();
+            assert!(accept_remote_policy(&response("2", &changed), Some(&old)).is_err());
+        }
+        for mode in [RemoteMode::Audit, RemoteMode::Enforce] {
+            let mut enabled_old = old.clone(); enabled_old.policy.mode = mode;
+            let mut enabled_new = full.clone(); enabled_new.mode = mode;
+            enabled_old.policy.validate().unwrap(); enabled_new.validate().unwrap();
+            assert!(accept_remote_policy(&response("2", &enabled_new), Some(&enabled_old)).is_err());
+        }
+        // After schema2 persistence, even Off scope/action changes need a version.
+        let mut changed = full.clone(); changed.unknown_action = UnknownAction::Block;
+        assert!(accept_remote_policy(&response("2", &changed), Some(&reloaded)).is_err());
+        changed = full.clone(); changed.scope = RemoteScope::SelectedDirectories;
+        assert!(accept_remote_policy(&response("2", &changed), Some(&reloaded)).is_err());
+        assert!(accept_remote_policy(&response("2", &old.policy), Some(&reloaded)).is_err());
+        assert!(accept_remote_policy(&response("3", &changed), Some(&reloaded)).is_ok());
+        std::fs::remove_file(dir.join("remote-policy.json")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn schema4_trigger_is_explicit_and_legacy_off_projection_changes_only_omitted_fields() {
+        use dlp_agent::remote::{ActivationTrigger, AdmissionMode, RemoteMode, RemotePolicy};
+        let dir = std::env::temp_dir().join(format!("dlp-remote-cache-v4-{}-{}", std::process::id(), rand::random::<u64>()));
+        let storage = Storage::new(dir.clone());
+        let response = |version: &str, policy: &RemotePolicy|
+            serde_json::to_vec(&serde_json::json!({"version":version,"policy":policy})).unwrap();
+        for schema in [1, 2, 3] {
+            let old = CachedRemotePolicy { schema, version: 7, policy: RemotePolicy {
+                admission: if schema == 3 { AdmissionMode::AllowConnections } else { AdmissionMode::DenyConfiguredTools },
+                protected_paths: vec![r"D:\Data".into()],
+                tool_paths: vec![r"C:\Tools\remote.exe".into()],
+                ..Default::default()
+            } };
+            let mut legacy = serde_json::to_value(&old).unwrap();
+            legacy["policy"].as_object_mut().unwrap().remove("trigger");
+            storage.store_remote_policy(&serde_json::to_vec(&legacy).unwrap()).unwrap();
+            let loaded = cached_remote_policy(&storage).unwrap().unwrap();
+            assert_eq!(loaded.policy.trigger, ActivationTrigger::RunningHost);
+            let mut requested = loaded.policy.clone();
+            requested.admission = AdmissionMode::AllowConnections;
+            requested.trigger = ActivationTrigger::ActiveSession;
+            let accepted = accept_remote_policy(&response("7", &requested), Some(&loaded)).unwrap();
+            assert_eq!(accepted.schema, 4);
+            storage.store_remote_policy(&serde_json::to_vec(&accepted).unwrap()).unwrap();
+            assert_eq!(cached_remote_policy(&storage).unwrap().unwrap().policy, requested);
+            assert!(accept_remote_policy(&response("7", &loaded.policy), Some(&accepted)).is_err());
+            let mut incomplete = serde_json::to_value(&accepted).unwrap();
+            incomplete["policy"].as_object_mut().unwrap().remove("trigger");
+            storage.store_remote_policy(&serde_json::to_vec(&incomplete).unwrap()).unwrap();
+            assert!(cached_remote_policy(&storage).is_err());
+            let forged = CachedRemotePolicy { schema, ..accepted };
+            storage.store_remote_policy(&serde_json::to_vec(&forged).unwrap()).unwrap();
+            assert!(cached_remote_policy(&storage).is_err());
+            let mut changed = requested.clone(); changed.lease_ms = 20000;
+            assert!(accept_remote_policy(&response("7", &changed), Some(&loaded)).is_err());
+            if schema == 3 {
+                let mut deny = loaded.clone();
+                deny.policy.admission = AdmissionMode::DenyConfiguredTools;
+                assert!(accept_remote_policy(&response("7", &requested), Some(&deny)).is_err(),
+                    "schema3 already represents admission; a trigger upgrade cannot excuse its mutation");
+            }
+            for mode in [RemoteMode::Audit, RemoteMode::Enforce] {
+                let mut enabled = loaded.clone(); enabled.policy.mode = mode;
+                requested.mode = mode;
+                assert!(accept_remote_policy(&response("7", &requested), Some(&enabled)).is_err());
+                assert!(accept_remote_policy(&response("8", &requested), Some(&enabled)).is_ok());
+            }
+        }
+        // Contract 3 required configured images, even for allow_connections.
+        let pathless = CachedRemotePolicy { schema: 3, version: 8, policy: RemotePolicy {
+            mode: RemoteMode::Enforce, admission: AdmissionMode::AllowConnections,
+            scope: dlp_agent::remote::RemoteScope::AllSupportedFiles, ..Default::default()
+        } };
+        storage.store_remote_policy(&serde_json::to_vec(&pathless).unwrap()).unwrap();
+        assert!(cached_remote_policy(&storage).is_err());
+        let current = CachedRemotePolicy { schema: 4, ..pathless };
+        storage.store_remote_policy(&serde_json::to_vec(&current).unwrap()).unwrap();
+        assert!(cached_remote_policy(&storage).is_ok());
+        std::fs::remove_file(dir.join("remote-policy.json")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     /// F3, on the wire: an endpoint whose ML policy is inert sends the payload
     /// it sent before this feature existed — not an empty `mlCoverage` object.
@@ -722,6 +975,177 @@ mod tests {
             serde_json::Value::Array(a) => a.iter().for_each(|x| collect_strings(x, out)),
             serde_json::Value::Object(o) => o.values().for_each(|x| collect_strings(x, out)),
             _ => {}
+        }
+    }
+}
+
+/// Central documents must be complete. The shared RemotePolicy deliberately
+/// defaults absent fields for local TOML compatibility; using it directly here
+/// would turn a truncated authoritative policy into a valid Off policy.
+fn deserialize_required_remote_policy<'de, D>(deserializer: D) -> std::result::Result<dlp_agent::remote::RemotePolicy, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RequiredRemotePolicy {
+        mode: dlp_agent::remote::RemoteMode,
+        admission: dlp_agent::remote::AdmissionMode,
+        trigger: dlp_agent::remote::ActivationTrigger,
+        scope: dlp_agent::remote::RemoteScope,
+        unknown_action: dlp_agent::remote::UnknownAction,
+        protected_paths: Vec<String>,
+        tool_paths: Vec<String>,
+        detect_known_tools: bool,
+        lease_ms: u32,
+    }
+    let required = RequiredRemotePolicy::deserialize(deserializer)?;
+    Ok(dlp_agent::remote::RemotePolicy {
+        mode: required.mode,
+        admission: required.admission,
+        trigger: required.trigger,
+        scope: required.scope,
+        unknown_action: required.unknown_action,
+        protected_paths: required.protected_paths,
+        tool_paths: required.tool_paths,
+        detect_known_tools: required.detect_known_tools,
+        lease_ms: required.lease_ms,
+    })
+}
+
+/// Only historical caches may omit fields introduced after their schema.
+/// Required field presence is checked against the envelope below.
+fn deserialize_cached_remote_policy<'de, D>(deserializer: D) -> std::result::Result<dlp_agent::remote::RemotePolicy, D::Error>
+where D: serde::Deserializer<'de> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct LegacyCompatible {
+        mode: dlp_agent::remote::RemoteMode,
+        admission: dlp_agent::remote::AdmissionMode,
+        #[serde(default)] trigger: dlp_agent::remote::ActivationTrigger,
+        #[serde(default)] scope: dlp_agent::remote::RemoteScope,
+        #[serde(default)] unknown_action: dlp_agent::remote::UnknownAction,
+        protected_paths: Vec<String>, tool_paths: Vec<String>,
+        detect_known_tools: bool, lease_ms: u32,
+    }
+    let p = LegacyCompatible::deserialize(deserializer)?;
+    Ok(dlp_agent::remote::RemotePolicy {
+        mode:p.mode, admission:p.admission, trigger:p.trigger, scope:p.scope, unknown_action:p.unknown_action,
+        protected_paths:p.protected_paths, tool_paths:p.tool_paths,
+        detect_known_tools:p.detect_known_tools, lease_ms:p.lease_ms,
+    })
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CachedRemotePolicy {
+    schema: u32,
+    version: u64,
+    #[serde(deserialize_with = "deserialize_cached_remote_policy")]
+    policy: dlp_agent::remote::RemotePolicy,
+}
+
+fn cached_remote_policy(storage: &Storage) -> Result<Option<CachedRemotePolicy>> {
+    let Some(bytes) = storage.load_remote_policy()? else { return Ok(None); };
+    let cached: CachedRemotePolicy = serde_json::from_slice(&bytes).context("invalid remote policy cache")?;
+    anyhow::ensure!(matches!(cached.schema, 1 | 2 | 3 | 4) && cached.version != 0 && cached.version <= i64::MAX as u64,
+        "unsupported remote policy cache schema/version");
+    anyhow::ensure!(cached.schema >= 3 || cached.policy.admission == dlp_agent::remote::AdmissionMode::DenyConfiguredTools,
+        "legacy remote cache cannot represent allow_connections");
+    let document: serde_json::Value = serde_json::from_slice(&bytes)?;
+    if cached.schema == 4 {
+        anyhow::ensure!(document["policy"].get("trigger").is_some(), "v4 remote cache requires trigger");
+    } else {
+        anyhow::ensure!(cached.policy.trigger == dlp_agent::remote::ActivationTrigger::RunningHost,
+            "legacy remote cache cannot represent active_session");
+        anyhow::ensure!(cached.policy.mode.is_off() || !cached.policy.tool_paths.is_empty(),
+            "legacy enabled remote cache requires exact tool_paths");
+    }
+    if cached.schema == 1 {
+        anyhow::ensure!(cached.policy.scope == dlp_agent::remote::RemoteScope::SelectedDirectories
+            && cached.policy.unknown_action == dlp_agent::remote::UnknownAction::Block,
+            "v1 remote cache cannot represent widened scope or unknown audit");
+    } else {
+        anyhow::ensure!(document["policy"].get("scope").is_some()
+            && document["policy"].get("unknown_action").is_some(), "v2/v3/v4 remote cache requires scope and unknown_action");
+    }
+    cached.policy.validate().map_err(anyhow::Error::msg)?;
+    Ok(Some(cached))
+}
+
+pub fn load_remote_policy(cfg: &Config, storage: &Storage) -> Result<dlp_agent::remote::RemotePolicy> {
+    match cached_remote_policy(storage)? {
+        Some(cached) => Ok(cached.policy),
+        None => { cfg.remote.validate().map_err(anyhow::Error::msg)?; Ok(cfg.remote.clone()) }
+    }
+}
+
+fn accept_remote_policy(bytes: &[u8], previous: Option<&CachedRemotePolicy>) -> Result<CachedRemotePolicy> {
+    #[derive(Deserialize)]
+    struct Response {
+        #[serde(deserialize_with = "deserialize_required_remote_policy")]
+        policy: dlp_agent::remote::RemotePolicy,
+        version: String,
+    }
+    anyhow::ensure!(bytes.len() <= 65536, "remote policy response exceeds size limit");
+    let response: Response = serde_json::from_slice(bytes).context("invalid remote policy response")?;
+    response.policy.validate().map_err(anyhow::Error::msg)?;
+    anyhow::ensure!(!response.version.starts_with('0') && response.version.len() <= 19 &&
+        !response.version.is_empty() && response.version.bytes().all(|b| b.is_ascii_digit()),
+        "remote policy version must be canonical positive decimal");
+    let version: u64 = response.version.parse().context("invalid remote policy version")?;
+    anyhow::ensure!(version <= i64::MAX as u64, "remote policy version exceeds server range");
+    anyhow::ensure!(version != 0, "remote policy version cannot be zero");
+    if let Some(old) = previous {
+        anyhow::ensure!(version >= old.version, "remote policy rollback rejected");
+        // Old agents may cache inert Off projections. On upgrade the complete
+        // policy arrives at the same version. Only omitted/projected fields
+        // may differ; enabled policies always require a newer version.
+        let legacy_off_projection = matches!(old.schema, 1 | 2 | 3)
+            && old.policy.mode.is_off() && response.policy.mode.is_off()
+            && old.policy.trigger == dlp_agent::remote::ActivationTrigger::RunningHost
+            && {
+                let mut projected = response.policy.clone();
+                projected.trigger = dlp_agent::remote::ActivationTrigger::RunningHost;
+                if old.schema < 3 {
+                    projected.admission = dlp_agent::remote::AdmissionMode::DenyConfiguredTools;
+                }
+                if old.schema == 1 {
+                    projected.scope = dlp_agent::remote::RemoteScope::SelectedDirectories;
+                    projected.unknown_action = dlp_agent::remote::UnknownAction::Block;
+                }
+                projected == old.policy
+            };
+        anyhow::ensure!(version != old.version || response.policy == old.policy || legacy_off_projection,
+            "remote policy content changed without a new version");
+    }
+    Ok(CachedRemotePolicy { schema: 4, version, policy: response.policy })
+}
+
+/// Publish only after durable persistence. Network faults preserve the validated
+/// cache; a malformed local cache is surfaced to the remote worker without
+/// stopping unrelated endpoint protection or resetting the remote mode to Off.
+pub fn sync_remote_policy(cfg: &Config, storage: &Storage) -> Result<dlp_agent::remote::RemotePolicy> {
+    let previous = cached_remote_policy(storage)?;
+    let fetched = (|| -> Result<CachedRemotePolicy> {
+        use std::io::Read;
+        let (identity_pem, ca_pem) = storage.load_identity()?;
+        let client = client::checkin_client(&ca_pem, &identity_pem)?;
+        let resp = client.get(cfg.remote_policy_url()).query(&[("contract", "4")]).send().context("remote-policy request failed")?;
+        anyhow::ensure!(resp.status().is_success(), "remote-policy refused [{}]", resp.status());
+        let mut bytes = Vec::new(); resp.take(65537).read_to_end(&mut bytes)?;
+        let accepted = accept_remote_policy(&bytes, previous.as_ref())?;
+        storage.store_remote_policy(&serde_json::to_vec(&accepted)?)?;
+        Ok(accepted)
+    })();
+    match fetched {
+        Ok(value) => Ok(value.policy),
+        Err(e) => {
+            tracing::warn!(error = %e, "remote policy sync failed; retaining validated offline policy");
+            match previous {
+                Some(value) => Ok(value.policy),
+                None => { cfg.remote.validate().map_err(anyhow::Error::msg)?; Ok(cfg.remote.clone()) }
+            }
         }
     }
 }

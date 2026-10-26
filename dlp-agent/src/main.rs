@@ -13,7 +13,6 @@
 //!   dlp-agent ml-status     model/policy/cache/queue/discovery coverage report
 //!   dlp-agent decrypt       open a .dlpenc envelope (audited-first, offline keyring)
 mod checkin;
-mod client;
 mod enroll;
 mod identity;
 mod kguard;
@@ -24,8 +23,8 @@ mod service;
 // modules at the crate root so the binary submodules keep addressing them as
 // `crate::config` / `crate::storage`.
 use dlp_agent::{
-    bluetooth, browser_host, clipboard, clippolicy, config, crypto, decrypt, detect, exfil,
-    livebundle, ml, mlpolicy, netfilter, notify, readdenypolicy, storage, supervise, trustdest,
+    background, incident_dispatch, bluetooth, browser_host, capture, client, clipboard, clippolicy, config, crypto, decrypt, detect, exfil,
+    livebundle, ml, mlpolicy, netfilter, notify, readdenypolicy, remote, storage, supervise, trustdest,
     trustedreaders, trustsync, usb, usersession,
 };
 
@@ -110,7 +109,7 @@ fn main() {
     // land in front of the JSON document and break every parser. That one
     // invocation logs to stderr instead; every other mode keeps today's console
     // logging byte for byte.
-    if mode == "ml-status" && std::env::args().any(|a| a == "--json") {
+    if matches!(mode.as_str(), "ml-status" | "remote-status" | "remote-plan" | "capture-status" | "capture-plan") && std::env::args().any(|a| a == "--json") {
         tracing_subscriber::fmt()
             .with_target(false)
             .with_max_level(tracing::Level::INFO)
@@ -134,6 +133,11 @@ fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(2).collect();
 
     // Help never needs a config file.
+    if matches!(mode.as_str(), "capture-status" | "capture-plan" | "capture-profile-create") && args.iter().any(|a| a=="--help" || a=="-h") {
+        println!("dlp-agent {mode} [--json]");
+        println!("capture-profile-create usage: --session ID --reader-pid PID --profile-id ID (LocalSystem, enforced UMCI, fresh managed session only).");
+        return Ok(());
+    }
     if matches!(mode.as_str(), "help" | "-h" | "--help") {
         print_help();
         return Ok(());
@@ -148,6 +152,11 @@ fn run() -> Result<()> {
     }
     if mode == "ml-status" && args.iter().any(|a| a == "-h" || a == "--help") {
         print_ml_status_help();
+        return Ok(());
+    }
+    if matches!(mode.as_str(), "remote-status" | "remote-plan") && args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("dlp-agent {mode} [--json]");
+        println!("remote-status reads the service report; remote-plan validates configured paths and shows proposed controls without applying them.");
         return Ok(());
     }
     if mode == "usb-monitor" && args.iter().any(|a| a == "-h" || a == "--help") {
@@ -184,7 +193,7 @@ fn run() -> Result<()> {
 
     let config_path =
         std::env::var("DLP_AGENT_CONFIG").unwrap_or_else(|_| DEFAULT_CONFIG.to_string());
-    let cfg = Config::load(&PathBuf::from(config_path)).context("loading config")?;
+    let cfg = Config::load(Path::new(&config_path)).context("loading config")?;
     let storage = Storage::new(cfg.state_dir.clone());
 
     match mode.as_str() {
@@ -204,10 +213,45 @@ fn run() -> Result<()> {
             run_loop(&cfg, &storage);
         }
         "status" => print_status(&storage)?,
+        "capture-status" => {
+            anyhow::ensure!(args.iter().all(|a|a=="--json"),"usage: capture-status [--json]");
+            println!("{}",serde_json::to_string_pretty(&capture::status(&cfg.state_dir)?)?);
+        }
+        "capture-plan" => {
+            anyhow::ensure!(args.iter().all(|a|a=="--json"),"usage: capture-plan [--json]");
+            let (policy,version)=capture::central::saved_policy(Path::new(&config_path),&storage)?;
+            let _=capture::driver_config_for(&policy)?;
+            println!("{}",serde_json::to_string_pretty(&serde_json::json!({"policy":policy,"policy_source":if version.is_some(){"console"}else{"local"},"policy_version":version,"architecture":"classification and capture containment admission","scope_classification":"fingerprint or ML sensitive files in configured directories; unknown classification denies access in Enforce","file_gate":"sensitivity_and_containment","required_driver_protocol":capture::PROTOCOL,"protection_ready":false,"universal_custom_tool_protection":false,"deployed":false}))?);
+        }
+        "capture-profile-create" => {
+            #[cfg(windows)] {
+                let mut session = None; let mut reader_pid = None; let mut profile_id = None;
+                let mut index = 0usize;
+                while index < args.len() {
+                    let value = args.get(index + 1).context("capture-profile-create option is missing its value")?;
+                    match args[index].as_str() {
+                        "--session" => session = Some(value.parse::<u32>().context("invalid session ID")?),
+                        "--reader-pid" => reader_pid = Some(value.parse::<u32>().context("invalid reader PID")?),
+                        "--profile-id" => profile_id = Some(value.clone()),
+                        other => anyhow::bail!("unknown capture-profile-create option: {other}"),
+                    }
+                    index += 2;
+                }
+                let path = capture::profile::create_v1(&cfg.state_dir,
+                    session.context("--session is required")?,
+                    reader_pid.context("--reader-pid is required")?,
+                    profile_id.as_deref().context("--profile-id is required")?)?;
+                println!("{}", path.display());
+            }
+            #[cfg(not(windows))]
+            anyhow::bail!("capture-profile-create requires Windows");
+        }
         "index-update" => cmd_index_update(&cfg, &storage)?,
         "scan" => cmd_scan(&cfg, &storage, &args)?,
         "classify" => cmd_classify(&cfg, &args)?,
         "ml-status" => cmd_ml_status(&cfg, &storage, &args)?,
+        "remote-status" => cmd_remote_status(&cfg, &storage, &args)?,
+        "remote-plan" => cmd_remote_plan(&cfg, &args)?,
         "usb-monitor" => cmd_usb_monitor(&cfg, &storage, &args)?,
         "usb-guard" => cmd_usb_guard(&cfg, &storage, &args)?,
         "clipboard-monitor" => cmd_clipboard_monitor(&cfg, &storage, &args)?,
@@ -622,7 +666,7 @@ fn load_ml_engine(cfg: &Config) -> Result<Arc<ml::MlEngine>> {
             engine_cfg.tokenizer.display()
         )
     })?;
-    ml::set_active(engine.clone());
+    ml::engine::try_set_active(engine.clone())?;
     Ok(engine)
 }
 
@@ -655,10 +699,9 @@ enum MlPipelineRole {
     LookupOnly,
 }
 
-/// The watcher and the walker are started at most once per process. They are
-/// long-lived and scope-bound; a second start would double every notification
-/// and every sweep. `activate_ml` runs on EVERY resync cycle, so this is what
-/// keeps it idempotent.
+/// Only one discovery supervisor may own producers. It replaces its own worker
+/// generation on scope/mount changes, joining the old workers before starting
+/// new ones, so a policy refresh cannot double the scan rate.
 static ML_SWEEPERS_STARTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -686,13 +729,38 @@ static ML_SWEEPERS_STARTED: std::sync::atomic::AtomicBool =
 /// file, no threads, no disk traffic. That is what makes the whole thing safe to
 /// deploy ahead of the console change that enables it.
 fn activate_ml(cfg: &Config, policy: mlpolicy::MlPolicy, role: MlPipelineRole) {
+    let prior = mlpolicy::active();
+    let wants_engine = cfg.ml.enabled && !policy.is_inert();
+    let transition = prior != policy || wants_engine != ml::active().is_some() ||
+        (wants_engine && ml::queue::verdict_cache().is_none());
+    let _publication = if transition {
+        match dlp_agent::readstate::begin(true) {
+            Ok(publication) => Some(publication),
+            Err(error) => {
+                tracing::warn!(error=%error, "ML transition deferred; retaining active policy, model and cache");
+                return;
+            }
+        }
+    } else { None };
+    if let Err(error) = mlpolicy::try_set_active(policy.clone()) {
+        tracing::warn!(error=%error, "ML policy transition deferred");
+        return;
+    }
+    if prior != policy || Storage::new(cfg.state_dir.clone()).load_ml_policy().is_none() {
+        match serde_json::to_vec(&policy).map_err(anyhow::Error::from).and_then(|bytes|
+            Storage::new(cfg.state_dir.clone()).store_ml_policy(&bytes)) {
+            Ok(()) => {}
+            Err(error) => tracing::warn!(error=%error, "accepted ML policy could not be persisted"),
+        }
+    }
+    let discovery_revision = matches!(&role, MlPipelineRole::Service { .. })
+        .then(|| ml::discovery::publish_config(cfg));
     let inert = policy.is_inert();
     // `denyUnclassified` (contract P2) rides the same policy and must be
     // published with it: `decide::deny_unclassified()` re-checks that the policy
     // is live and that the on-demand worker is running, so publishing it here
     // while the pipeline is still down cannot deny anything.
     let deny_unclassified = policy.deny_unclassified;
-    mlpolicy::set_active(policy);
     detect::decide::set_deny_unclassified(deny_unclassified);
     // A machine swept in a PREVIOUS run is still covered — re-arm the interlock
     // from the persisted completion record so a service restart does not silently
@@ -708,9 +776,14 @@ fn activate_ml(cfg: &Config, policy: mlpolicy::MlPolicy, role: MlPipelineRole) {
     // version when one is live, else the just-published policy's declared
     // version — exactly what this endpoint is about to run classification
     // under.
-    let sweep_covers_current_model = ml::walk::load_completion(&cfg.state_dir)
-        .is_some_and(|c| c.covers_model(&ml::queue::model_version_for_cache()));
-    detect::decide::set_sweep_completed(sweep_covers_current_model);
+    if let Ok((scopes, ids)) = cfg.ml_discovery_inventory() {
+        let covered = ml::walk::load_completion(&cfg.state_dir).is_some_and(|c|
+            c.covers_model(&ml::queue::model_version_for_cache())
+                && c.covers_scopes(&scopes) && c.covers_volumes(&ids));
+        ml::discovery::restore_persisted_coverage(cfg, discovery_revision, &scopes, &ids, covered);
+    } else {
+        ml::discovery::publish_coverage(&[], &[], false);
+    }
 
     // `[ml] enabled = false` is the LOCAL kill switch — it beats the console.
     if !cfg.ml.enabled || inert {
@@ -721,11 +794,9 @@ fn activate_ml(cfg: &Config, policy: mlpolicy::MlPolicy, role: MlPipelineRole) {
             );
             ml::unload();
         }
-        // The pipeline threads (if any started earlier in this process's life)
-        // are left parked rather than torn down: `walk::run` and the watcher both
-        // check `mlpolicy::active().is_inert()` and do nothing while it holds, so
-        // a parked producer costs a 250 ms poll and nothing else — and a console
-        // that turns the feature back on then takes effect without a restart.
+        // The discovery owner releases producers on its next refresh. They
+        // already park on an inert policy; re-enabling is observed without a
+        // service restart. Any synchronous read in progress finishes first.
         return;
     }
 
@@ -769,7 +840,10 @@ fn activate_ml_pipeline(cfg: &Config, role: MlPipelineRole) {
         None => match ml::cache::VerdictCache::open(&cfg.state_dir, cfg.ml.cache_max_entries) {
             Ok(c) => {
                 let c = Arc::new(c);
-                ml::queue::set_verdict_cache(Some(c.clone()));
+                if let Err(error) = ml::queue::try_set_verdict_cache(Some(c.clone())) {
+                    tracing::warn!(error=%error, "ML pipeline activation deferred; active cache retained");
+                    return;
+                }
                 tracing::info!(
                     entries = c.len(),
                     max_entries = cfg.ml.cache_max_entries,
@@ -809,115 +883,17 @@ fn activate_ml_pipeline(cfg: &Config, role: MlPipelineRole) {
     start_ml_sweepers(cfg, stop);
 }
 
-/// Start the at-creation watcher and the at-rest walker for the service.
-///
-/// SCOPES ARE READ ONCE, HERE. They come from [`Config::ml_scopes`], i.e. from
-/// the read-deny watch-set the console pushed down, and the threads are bound to
-/// them for the life of the process. A later console change to `watchPaths`
-/// therefore takes effect on the next service restart, not on the next resync —
-/// stated plainly because the alternative (tearing down and rebuilding directory
-/// watches mid-sweep) buys very little for a value that changes about once per
-/// deployment.
+/// The supervisor owns one discovery generation at a time and refreshes mounted
+/// volumes and effective policy without restarting the service. Its workers keep
+/// the existing low priority, boot backoff, bounded queue and global scan rate.
 #[cfg(windows)]
-fn start_ml_sweepers(cfg: &Config, stop: Arc<std::sync::atomic::AtomicBool>) {
-    let scopes = cfg.ml_scopes();
-    if scopes.is_empty() {
-        tracing::warn!("ML pipeline: no scopes to cover — the watcher and walker will not start");
-        return;
-    }
-    for s in &scopes {
-        if s.parent().is_none() {
-            // A whole-volume scope. Legal, and the per-file filter still excludes
-            // Windows/Program Files/temp/build/cache trees, but it is almost
-            // always a `watch_paths = ["\\"]` that was meant to be `"\\Users"`.
-            tracing::warn!(
-                "ML pipeline: a scope covers an entire volume — expect heavy \
-                 notification churn; set [ml] scopes to narrow it"
-            );
-        }
-    }
-    // Scope COUNT, never the paths, at info level (house rule).
-    tracing::info!(
-        scopes = scopes.len(),
-        watch = cfg.ml.watch_enabled,
-        walk = cfg.ml.walk_enabled,
-        "ML coverage pipeline starting"
-    );
-
-    // One filter for both producers: same size bound, same exclusions. The agent
-    // state dir must be excluded (the verdict log lives there, has a supported
-    // extension, and classifying it would make every `put()` notify the watcher —
-    // a livelock); the model directory is excluded for the same reason applied to
-    // `tokenizer.json`, which is a large JSON file nobody wants classified.
-    let mut filter = ml::filter::FilterConfig::with_state_dir(&cfg.state_dir);
-    filter.max_file_bytes = cfg.ml.max_file_bytes;
-    if let Some(model_dir) = cfg.ml.model_path.parent() {
-        filter.exclude_prefix(model_dir);
-    }
-
-    // The watcher is built even when disabled-by-config is false, because the
-    // walker shares its overflow flags: a scope whose notification buffer
-    // overflowed is a scope the walker must re-sweep, and that link is the only
-    // thing that keeps "the watcher covers everything the user touches" true
-    // across a burst.
-    let watcher = ml::watch::CreationWatcher::with_shared_queue(ml::watch::WatchConfig {
-        scopes: scopes.clone(),
-        filter: filter.clone(),
-        ..Default::default()
-    })
-    .map(Arc::new);
-    let Some(watcher) = watcher else {
-        tracing::warn!("ML pipeline: no verdict cache published — sweepers not started");
-        return;
-    };
-
-    if cfg.ml.watch_enabled {
-        let w = watcher.clone();
-        let s = stop.clone();
-        // Detached like the guard thread: the workers honour `stop` and the
-        // process exits on service stop, so there is nothing to join for.
-        let _watch = supervised_thread("ml-watch", stop.clone(), Duration::from_secs(5), move || {
-            // One thread per scope; this body owns them and returns when they do
-            // (stop set), which is what lets the supervisor restart the whole set
-            // after a panic in any one of them.
-            for h in ml::watch::spawn(w.clone(), s.clone()) {
-                let _ = h.join();
-            }
-        });
-    }
-
-    if cfg.ml.walk_enabled {
-        let mut wcfg = ml::walk::WalkConfig::new(&cfg.state_dir, scopes);
-        wcfg.filter = filter;
-        // Document tier by default (see [ml] walk_scan_source_files): the
-        // watcher above keeps the FULL SUPPORTED_EXTENSIONS set, only the
-        // walker's proactive sweep is narrowed. This does not touch what gets
-        // classified — only what the background sweep proactively spends its
-        // rate-limited budget on before a document is ever touched.
-        if !cfg.ml.walk_scan_source_files {
-            wcfg.filter.extensions = ml::filter::DOCUMENT_EXTENSIONS;
-        }
-        wcfg.files_per_minute = cfg.ml.walk_files_per_minute;
-        // 0 hours would mean "start the next full sweep the instant this one
-        // finished", which is a config typo every time; keep the module default.
-        if cfg.ml.walk_interval_hours > 0 {
-            wcfg.rescan_interval_secs = cfg.ml.walk_interval_hours.saturating_mul(3_600);
-        }
-        let flags = watcher.sweep_flags();
-        let Some(walker) = ml::walk::Walker::with_shared_queue(wcfg) else {
-            tracing::warn!("ML pipeline: no verdict cache published — walker not started");
-            return;
-        };
-        let walker = Arc::new(walker.with_sweep_flags(flags));
-        let s = stop.clone();
-        let _walk = supervised_thread("ml-walk", stop, Duration::from_secs(5), move || {
-            ml::walk::run(walker.clone(), s.clone());
-        });
-    }
+fn start_ml_sweepers(_cfg: &Config, stop: Arc<std::sync::atomic::AtomicBool>) {
+    let worker_stop = stop.clone();
+    let _supervisor = supervised_thread("ml-discovery", stop, Duration::from_secs(5), move || {
+        ml::discovery::run(worker_stop.clone());
+    });
 }
 
-/// The sweepers are a Windows service feature: `run-endpoint` — the only role
-/// that starts them — already refuses to run anywhere else.
 #[cfg(not(windows))]
 fn start_ml_sweepers(_cfg: &Config, _stop: Arc<std::sync::atomic::AtomicBool>) {}
 
@@ -1052,6 +1028,45 @@ fn ml_cache_report(cfg: &Config) -> MlCacheReport {
     }
 }
 
+/// Read the remote coordinator's metadata report without applying controls.
+fn cmd_remote_status(cfg: &Config, storage: &Storage, args: &[String]) -> Result<()> {
+    anyhow::ensure!(args.iter().all(|a| a == "--json"), "usage: remote-status [--json]");
+    let policy = checkin::load_remote_policy(cfg, storage)?;
+    let report = remote::status::report(storage.dir(), &policy)?;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
+fn cmd_remote_plan(cfg: &Config, args: &[String]) -> Result<()> {
+    anyhow::ensure!(args.iter().all(|a| a == "--json"), "usage: remote-plan [--json]");
+    let storage = Storage::new(cfg.state_dir.clone());
+    let mut effective = cfg.clone();
+    effective.remote = checkin::load_remote_policy(cfg, &storage)?;
+    let cfg = &effective;
+    cfg.remote.validate().map_err(anyhow::Error::msg)?;
+    let resolved = if cfg.remote.mode.is_off() { None } else { Some(remote::platform::resolve_policy(&cfg.remote)?) };
+    let report = serde_json::json!({
+        "policy": cfg.remote, "changes_applied": false,
+        "protected_nt_paths": resolved.as_ref().map(|r| &r.nt_roots),
+        "scope": cfg.remote.scope,
+        "admission": cfg.remote.admission,
+        "unknown_action": cfg.remote.unknown_action,
+        "discovery_priority_paths": cfg.ml_priority_scopes(),
+        "volume_inventory": resolved.as_ref().and_then(|r| r.volume_inventory.as_ref()),
+        "network_share_coverage_verified": false,
+        "observed_tool_paths": resolved.as_ref().map(|r| &r.tool_paths),
+        "network_block_paths": if cfg.remote.blocks_connections() { resolved.as_ref().map(|r| r.tool_paths.clone()).unwrap_or_default() } else { vec![] },
+        "network_layers": if cfg.remote.blocks_connections() { vec!["outbound IPv4", "outbound IPv6", "inbound IPv4", "inbound IPv6"] } else { vec![] },
+        "persistent_network_blocks": cfg.remote.blocks_connections(),
+        "fresh_sensitive_read_enforcement": cfg.remote.mode == remote::RemoteMode::Enforce,
+        "remote_admission_supported": false, "arbitrary_viewer_capture_protection": false,
+        "requirements": ["matching driver with remote protocol v2", "LocalSystem DLPAgent service with unrestricted service SID", "canonical existing executable paths", "VM enforcement validation before rollout"],
+        "limitations": ["all-files scope protects attached supported filesystem reads; it does not prove every network namespace is covered", "all-files unknown_action=block can deny unresolved application resources; validate in Audit before Enforce", "priority paths affect background scan order and never limit all-files read protection", "exact-path rules do not prevent renamed/custom code execution", "existing handles, rendered or mapped content are not revoked", "process detection is conservative risk evidence with a polling startup race", "allow_connections only restricts fresh reads after remote risk is observed and applied; it is not a protected-viewer or capture boundary", "persistent WFP filters require Base Filtering Engine"]
+    });
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
 /// ml-status: **the pre-flight check for `denyUnclassified`.**
 ///
 /// Turning that flag on before the estate is covered denies the first read of
@@ -1072,6 +1087,11 @@ fn ml_cache_report(cfg: &Config) -> MlCacheReport {
 /// where they are — and they ride the check-in to the console (`checkin::
 /// MlCoverage`), which is where fleet-wide answers belong.
 fn cmd_ml_status(cfg: &Config, storage: &Storage, args: &[String]) -> Result<()> {
+    // Report the same centrally cached remote scope the service is using, not
+    // merely the older TOML value. This remains a read-only cache operation.
+    let mut effective = cfg.clone();
+    effective.remote = checkin::load_remote_policy(cfg, storage)?;
+    let cfg = &effective;
     let mut json = false;
     let mut load = true;
     for arg in args {
@@ -1125,10 +1145,16 @@ fn cmd_ml_status(cfg: &Config, storage: &Storage, args: &[String]) -> Result<()>
     let queue = ml::queue::running().then(ml::queue::stats);
     let completion = ml::walk::load_completion(&cfg.state_dir);
     let checkpoint = ml::walk::load_checkpoint(&cfg.state_dir);
-    let scopes = cfg.ml_scopes();
+    let scope_inventory = cfg.ml_discovery_inventory();
+    let (scopes, volume_ids) = scope_inventory.as_ref().cloned().unwrap_or_default();
+    let scope_error = scope_inventory.as_ref().err().map(|e| format!("{e:#}"));
     let covered = completion
         .as_ref()
         .is_some_and(|c| c.covers_model(&model_version));
+    let scopes_covered = scope_inventory.is_ok() && completion.as_ref()
+        .is_some_and(|c| c.covers_scopes(&scopes));
+    let volumes_covered = scope_inventory.is_ok() && completion.as_ref()
+        .is_some_and(|c| c.covers_volumes(&volume_ids));
 
     // --- the verdict ---------------------------------------------------------
     let (ready, coverage_line) = ml_coverage_verdict(
@@ -1139,6 +1165,7 @@ fn cmd_ml_status(cfg: &Config, storage: &Storage, args: &[String]) -> Result<()>
         &model_version,
         completion.as_ref(),
         checkpoint.is_some(),
+        scope_inventory.as_ref().ok().map(|(scopes, ids)| (scopes.as_slice(), ids.as_slice())),
     );
 
     if json {
@@ -1206,6 +1233,12 @@ fn cmd_ml_status(cfg: &Config, storage: &Storage, args: &[String]) -> Result<()>
                 "filesCovered": completion.as_ref().map(|c| c.files_covered()),
                 "sweepModelVersion": completion.as_ref().map(|c| c.model_version.clone()),
                 "coversCurrentModel": covered,
+                "coversCurrentScopes": scopes_covered,
+                "coversCurrentVolumes": volumes_covered,
+                "scopeInventoryError": scope_error,
+                "liveScopeRefreshSeconds": 30,
+                "watchScopeLimit": (!volume_ids.is_empty()).then_some(ml::discovery::MAX_WATCH_SCOPES),
+                "scopesBeyondWatchLimit": if volume_ids.is_empty() { 0 } else { scopes.len().saturating_sub(ml::discovery::MAX_WATCH_SCOPES) },
                 "inProgress": checkpoint.is_some(),
                 "inProgressCandidates": checkpoint.as_ref().map(|c| c.counts.candidates),
                 "pendingDirs": checkpoint
@@ -1357,6 +1390,9 @@ fn cmd_ml_status(cfg: &Config, storage: &Storage, args: &[String]) -> Result<()>
                     c.model_version, model_version
                 );
             }
+            if !scopes_covered || !volumes_covered {
+                println!("                  current discovery scope is unverified or differs from this sweep");
+            }
         }
         None => println!("  last full sweep: NEVER"),
     }
@@ -1418,6 +1454,7 @@ fn ml_coverage_verdict(
     model_version: &str,
     completion: Option<&ml::walk::SweepCompletion>,
     sweeping: bool,
+    scopes: Option<(&[PathBuf], &[String])>,
 ) -> (bool, String) {
     let progress = if sweeping {
         " a sweep is in progress"
@@ -1442,6 +1479,9 @@ fn ml_coverage_verdict(
     if !cfg.ml.walk_enabled {
         return (false, "coverage: the at-rest walker is disabled ([ml] walk_enabled = false), so nothing will ever backfill files that predate the agent. Do NOT enable denyUnclassified on this endpoint.".into());
     }
+    let Some((scopes, volume_ids)) = scopes else {
+        return (false, "coverage: mounted-volume discovery is incomplete; the previous sweep cannot establish current coverage. Do NOT enable denyUnclassified.".into());
+    };
     match completion {
         None => (
             false,
@@ -1453,6 +1493,10 @@ fn ml_coverage_verdict(
                 "coverage: the last full sweep completed under model {} but this endpoint runs {} — every entry it wrote is stale, so the endpoint is effectively uncovered.{progress}. Do NOT enable denyUnclassified until a sweep completes under {}.",
                 c.model_version, model_version, model_version
             ),
+        ),
+        Some(c) if !c.covers_scopes(scopes) || !c.covers_volumes(volume_ids) => (
+            false,
+            format!("coverage: discovery scopes or mounted volume identities changed since the last full sweep.{progress}. Do NOT enable denyUnclassified until discovery completes for the current estate."),
         ),
         Some(c) if policy.deny_unclassified => (
             true,
@@ -1636,6 +1680,7 @@ fn print_verdict(
     }
     match &v.extraction {
         detect::Extraction::Ok { format } => println!("extraction: ok ({format})"),
+        detect::Extraction::Incomplete { format, reason } => println!("extraction: incomplete ({format}, {reason})"),
         detect::Extraction::Unreadable { reason } => println!("extraction: unreadable ({reason})"),
     }
 
@@ -1944,6 +1989,7 @@ fn cmd_usb_monitor(cfg: &Config, storage: &Storage, args: &[String]) -> Result<(
     // sealer errors on every call, so files on Encrypt volumes stay plaintext
     // but every one raises an EnforcementFailed incident — never a silent pass.
     let keyring = build_sealer_keyring(cfg, storage);
+    crypto::verified::set_keyring(keyring.clone());
     let sealer = make_sealer(keyring, agent_id_of(storage));
 
     // Standalone usb-monitor: wrap the (fixed) merged config so it shares the
@@ -1961,7 +2007,7 @@ fn cmd_usb_monitor(cfg: &Config, storage: &Storage, args: &[String]) -> Result<(
 /// path is shared. Requires the driver to be loaded (operator manual step);
 /// this process must be the one that connects (skip-self PID, SPEC §2.4).
 fn cmd_usb_guard(cfg: &Config, storage: &Storage, args: &[String]) -> Result<()> {
-    for arg in args {
+    if let Some(arg) = args.first() {
         match arg.as_str() {
             "-h" | "--help" => {
                 print_usbguard_help();
@@ -2000,6 +2046,7 @@ fn cmd_usb_guard(cfg: &Config, storage: &Storage, args: &[String]) -> Result<()>
     // so it keeps the back-compat MERGE (local + central) — unchanged behaviour.
     let effective = cfg.with_synced_destinations(&synced).with_synced_readers(&readers, false);
     let cfg = &effective;
+    crypto::verified::set_keyring(build_sealer_keyring(cfg, storage));
 
     let queue = usb::queue::IncidentQueue::new(&cfg.state_dir);
 
@@ -2067,15 +2114,15 @@ fn build_sealer_keyring(cfg: &Config, storage: &Storage) -> Option<crypto::Keyri
             match crypto::Keyring::from_dev_json(&bytes) {
                 Ok(ring) => Some(ring),
                 Err(e) => {
-                    tracing::warn!(error = %e, "synced keyring unusable — falling back to dev keyfile");
-                    load_dev_keyring(&cfg.crypto.keyfile)
+                    tracing::warn!(error = %e, "synced keyring unusable — sealing unavailable");
+                    None
                 }
             }
         }
         Ok(None) => load_dev_keyring(&cfg.crypto.keyfile),
         Err(e) => {
-            tracing::warn!(error = %e, "sealed keyring unreadable — falling back to dev keyfile");
-            load_dev_keyring(&cfg.crypto.keyfile)
+            tracing::warn!(error = %e, "sealed keyring unreadable — sealing unavailable");
+            None
         }
     }
 }
@@ -2177,33 +2224,35 @@ fn cmd_run_endpoint(cfg: &Config, storage: &Storage) -> Result<()> {
 fn run_endpoint(cfg: &Config, storage: &Storage, stop: Arc<std::sync::atomic::AtomicBool>) -> Result<()> {
     use std::sync::atomic::Ordering;
     use supervise::SealerHealth;
+    let capture_config=std::env::var("DLP_AGENT_CONFIG").unwrap_or_else(|_|DEFAULT_CONFIG.to_owned());
+    capture::central::initialize(Path::new(&capture_config),storage)?;
 
-    // Best-effort enrollment; workers queue incidents offline and check-in
-    // retries, so an unreachable server here never blocks startup (fail secure).
-    if let Err(e) = ensure_enrolled(cfg, storage) {
-        tracing::warn!(error = %e, "run-endpoint: enrollment not complete — starting anyway (workers will retry/queue)");
-    }
-
-    // Initial merged config from a sync (fail-soft to the last-persisted
-    // whitelist), shared live with the guard + sealer and swapped by the resync
-    // worker so UI whitelist changes propagate WITHOUT a restart.
-    let _ = checkin::sync_trusted_config(cfg, storage);
+    // Connect the guard using persisted local policy before HTTP/model loading.
+    // The resync worker refreshes these same authorities off the read path.
+    background::defer_startup_discovery();
     let synced = checkin::load_synced_destinations(storage);
     // Read-deny allowlist posture: pull the sanctioned-reader allowlist too, so
     // the guard's exfil pusher classifies against the console-authored list.
-    let readers = checkin::sync_trusted_readers(cfg, storage);
+    let readers = checkin::load_synced_readers(storage);
     // Read-deny POLICY: pull the console-managed mode/posture/scope/fail, APPLY the
     // driver knobs + volume attach (no CLI), and override the local [kguard] fields
     // so the console is the single source of truth for read-deny.
-    let policy = checkin::sync_read_deny_policy(cfg, storage);
+    let policy = checkin::load_read_deny_policy(storage);
+    readdenypolicy::apply_to_driver(&policy);
     // Clipboard policy: pull + cache so the per-session helper (spawned below) reads
     // the current mode. The helper applies it; run_endpoint (Session 0) can't watch
     // the user's clipboard itself.
-    let _ = checkin::sync_clipboard_policy(cfg, storage);
-    let effective = cfg
+    let mut effective = cfg
         .with_synced_destinations(&synced)
         .with_synced_readers(&readers, policy.readers_central())
         .with_read_deny_policy(&policy);
+    match checkin::load_remote_policy(cfg, storage) {
+        Ok(policy) => effective.remote = policy,
+        Err(e) => {
+            tracing::error!(error = %e, "remote policy unavailable; preserving previous controls");
+            effective.remote_policy_error = Some(format!("{e:#}"));
+        }
+    }
     // ML classification: pull + cache the console policy AND load the graph together
     // (see `activate_ml` — publishing one without the other is a fleet-wide block).
     // This is what makes the kguard write-scan classify; the per-session helpers read
@@ -2220,16 +2269,15 @@ fn run_endpoint(cfg: &Config, storage: &Storage, stop: Arc<std::sync::atomic::At
     // on the raw `cfg` would bind the watcher and the walker to whatever the local
     // `agent.toml` happened to say, so the estate the pipeline covers and the
     // estate the driver adjudicates reads against would silently differ.
-    activate_ml(
-        &effective,
-        checkin::sync_ml_policy(cfg, storage),
-        MlPipelineRole::Service { stop: stop.clone() },
-    );
+    let cached_ml_policy = checkin::load_ml_policy(storage);
+    mlpolicy::set_active(cached_ml_policy);
     let shared: Arc<RwLock<Config>> = Arc::new(RwLock::new(effective));
 
     // Sealer liveness: keyring presence is the strong startup signal; liveness is
     // marked by the sealer on every poll. Guard reads both to fail secure.
-    let keyring_present = build_sealer_keyring(cfg, storage).is_some();
+    let validation_ring = build_sealer_keyring(cfg, storage);
+    let keyring_present = validation_ring.is_some();
+    crypto::verified::set_keyring(validation_ring);
     let health = Arc::new(SealerHealth::new(keyring_present));
 
     let base_cfg = cfg.clone();
@@ -2238,6 +2286,58 @@ fn run_endpoint(cfg: &Config, storage: &Storage, stop: Arc<std::sync::atomic::At
     tracing::info!(keyring_present, "run-endpoint: starting guard + sealer + check-in + resync");
 
     let mut handles = Vec::new();
+    {
+        let capture_sync_cfg=base_cfg.clone();let capture_sync_stop=stop.clone();
+        handles.push(supervised_thread("capture-policy",stop.clone(),Duration::from_secs(3),move||{
+            capture::central::run(&capture_sync_cfg,capture_sync_stop.clone());
+        }));
+    }
+    {
+        let capture_stop=stop.clone();let capture_state=state_dir.clone();
+        handles.push(supervised_thread("capture-guard",stop.clone(),Duration::from_secs(3),move||{
+            if let Err(error)=capture::run(&capture_state,capture_stop.clone()){
+                tracing::error!(error=%error,"capture coordinator failed; capture protection is not fully ready");
+            }
+        }));
+    }
+    {
+        let remote_shared = shared.clone();
+        let remote_stop = stop.clone();
+        let remote_dir = state_dir.clone();
+        handles.push(supervised_thread("remote-guard", stop.clone(), Duration::from_secs(3), move || {
+            if let Err(e) = remote::runtime::run(remote_shared.clone(), &remote_dir, remote_stop.clone()) {
+                tracing::error!(error = %e, "remote coordinator stopped; supervisor will retry");
+            }
+        }));
+    }
+    // Persist audit metadata off the guard, and send it off the spooler.
+    let spool_dir = state_dir.clone();
+    let audit = incident_dispatch::Dispatcher::start(stop.clone(), move |(body, inc, notice_cfg): (Option<String>, UsbIncident, config::NotifyConfig)| {
+        if let Some(body) = body {
+            if let Err(e) = usb::queue::IncidentQueue::new(&spool_dir).enqueue(&body) {
+                tracing::error!(error = %e, "could not persist audit incident");
+            }
+        }
+        // Process creation can trigger new filter callbacks. Dispatch notices
+        // only after the guard has been released to answer those callbacks.
+        notify::on_block_for_incident(&notice_cfg, &inc);
+    })?;
+    {
+        let shared = shared.clone();
+        let stop_w = stop.clone();
+        let state_dir = state_dir.clone();
+        handles.push(supervised_thread("incident-send", stop.clone(), Duration::from_secs(3), move || {
+            let storage = Storage::new(state_dir.clone());
+            let queue = usb::queue::IncidentQueue::new(&state_dir);
+            while !stop_w.load(Ordering::Relaxed) {
+                if storage.has_identity() {
+                    let snap = supervise::snapshot_config(&shared);
+                    queue.flush(|body| post_incident_body(&snap, &storage, body).map(|_| ()));
+                }
+                sleep_interruptible(1, &stop_w);
+            }
+        }));
+    }
 
     // (a) GUARD — one \DlpFltPort connection (this process is the skip-self PID).
     {
@@ -2248,13 +2348,15 @@ fn run_endpoint(cfg: &Config, storage: &Storage, stop: Arc<std::sync::atomic::At
         // Guard blocks in FilterGetMessage, so it is NOT joined at stop; the
         // process exit on service stop tears it down. It IS restarted on panic /
         // port close by the supervisor.
+        let audit = audit.clone();
         let _guard = supervised_thread("guard", stop.clone(), Duration::from_secs(3), move || {
             let storage = Storage::new(state_dir.clone());
-            let queue = usb::queue::IncidentQueue::new(&state_dir);
             let shared_s = shared.clone();
             let mut sink = |inc: UsbIncident| {
                 let snap = supervise::snapshot_config(&shared_s);
-                deliver_incident(&snap, &storage, &queue, &inc);
+                let body = usb_incident_body(&inc);
+                let bytes = body.as_ref().map_or(512, |b| b.len()).saturating_mul(2).saturating_add(1024);
+                audit.send((body, inc, snap.notify.clone()), bytes);
             };
             if let Err(e) = kguard::run(&shared, &storage, Some(&health), Some(&stop_w), &mut sink) {
                 tracing::warn!(error = %e, "guard ended (driver not loaded?) — supervisor will retry");
@@ -2269,14 +2371,14 @@ fn run_endpoint(cfg: &Config, storage: &Storage, stop: Arc<std::sync::atomic::At
     {
         let shared = shared.clone();
         let stop_w = stop.clone();
-        let state_dir = state_dir.clone();
+        let audit = audit.clone();
         handles.push(supervised_thread("deny-drain", stop.clone(), Duration::from_secs(3), move || {
-            let storage = Storage::new(state_dir.clone());
-            let queue = usb::queue::IncidentQueue::new(&state_dir);
             let report = |pid: u32, file_id: u64, reason: u32| {
                 let snap = supervise::snapshot_config(&shared);
                 let bluetooth = reason == kguard::DLP_REASON_BLUETOOTH;
-                let monitor = bluetooth && snap.kguard.bluetooth_mode == dlp_agent::bluetooth::Mode::Monitor;
+                let remote_read = (0x100..=0x105).contains(&reason);
+                let monitor = (bluetooth && snap.kguard.bluetooth_mode == dlp_agent::bluetooth::Mode::Monitor)
+                    || matches!(reason, 0x102..=0x105);
                 let file_name = format!("read-deny (file id 0x{file_id:x})");
                 // A synthetic verdict so this repeat-deny POSTS to the console
                 // incident feed (like the first attempt) rather than only logging
@@ -2289,7 +2391,7 @@ fn run_endpoint(cfg: &Config, storage: &Storage, stop: Arc<std::sync::atomic::At
                 // records that ANOTHER process (pid) was blocked reading the file.
                 let inc = UsbIncident {
                     kind: usb::IncidentKind::Match,
-                    channel: if bluetooth { "bluetooth".into() } else { snap.kguard.channel_label.clone() },
+                    channel: if remote_read { "remote".into() } else if bluetooth { "bluetooth".into() } else { snap.kguard.channel_label.clone() },
                     file_name: file_name.clone(),
                     file_sha256: String::new(),
                     verdict: Some(detect::Verdict {
@@ -2308,17 +2410,28 @@ fn run_endpoint(cfg: &Config, storage: &Storage, stop: Arc<std::sync::atomic::At
                         product_id: String::new(),
                         serial: String::new(),
                         product_name: String::new(),
-                        bus_type: if bluetooth { "bluetooth".into() } else { "fixed".into() },
+                        bus_type: if remote_read { "remote".into() } else if bluetooth { "bluetooth".into() } else { "fixed".into() },
                         removable: false,
                     },
                     action_taken: if monitor { ActionTaken::Audited } else { ActionTaken::Blocked },
-                    note: Some(format!("{} pid={pid}", if bluetooth {
+                    note: Some(format!("{} pid={pid}", if remote_read {
+                        match reason {
+                            0x100 => "remote-sensitive-read-denied",
+                            0x101 => "remote-unknown-read-denied",
+                            0x102 => "remote-sensitive-read-would-block",
+                            0x103 => "remote-unknown-read-would-block",
+                            0x104 => "remote-scope-unverified-existing-handle",
+                            _ => "remote-session-identity-unverified",
+                        }
+                    } else if bluetooth {
                         if monitor { "bluetooth-read-would-block-repeat" } else { "bluetooth-read-denied-repeat" }
                     } else { "exfil-read-denied-repeat" })),
                     key_id: None,
                     sealed_sha256: None,
                 };
-                deliver_incident(&snap, &storage, &queue, &inc);
+                let body = usb_incident_body(&inc);
+                let bytes = body.as_ref().map_or(512, |b| b.len()).saturating_mul(2).saturating_add(1024);
+                audit.send((body, inc, snap.notify.clone()), bytes);
             };
             kguard::deny_drain_loop(&stop_w, 2000, report);
         }));
@@ -2338,6 +2451,7 @@ fn run_endpoint(cfg: &Config, storage: &Storage, stop: Arc<std::sync::atomic::At
             let snap = supervise::snapshot_config(&shared);
             let keyring = build_sealer_keyring(&snap, &storage);
             health.set_keyring_present(keyring.is_some());
+            crypto::verified::set_keyring(keyring.clone());
             let sealer = make_sealer(keyring, agent_id_of(&storage));
             let shared_s = shared.clone();
             let mut sink = |inc: UsbIncident| {
@@ -2372,7 +2486,8 @@ fn run_endpoint(cfg: &Config, storage: &Storage, stop: Arc<std::sync::atomic::At
                     break;
                 }
                 let snap = supervise::snapshot_config(&shared);
-                let interval = match checkin::checkin_full(&snap, &storage) {
+                let checked_in = ensure_enrolled(&snap, &storage).and_then(|_| checkin::checkin_full(&snap, &storage));
+                let interval = match checked_in {
                     Ok(outcome) => {
                         if let Err(e) = update_index_bundle(&snap, &storage, outcome.index_latest) {
                             tracing::warn!(error = %e, "index-update failed (will retry next check-in)");
@@ -2399,11 +2514,10 @@ fn run_endpoint(cfg: &Config, storage: &Storage, stop: Arc<std::sync::atomic::At
         let resync_secs = base_cfg.checkin_interval_seconds.max(30);
         handles.push(supervised_thread("resync", stop.clone(), Duration::from_secs(5), move || {
             let storage = Storage::new(state_dir.clone());
+            background::lower_priority();
+            let initial = supervise::snapshot_config(&shared);
+            activate_ml(&initial, checkin::load_ml_policy(&storage), MlPipelineRole::Service { stop: stop_w.clone() });
             loop {
-                if stop_w.load(Ordering::Relaxed) {
-                    break;
-                }
-                sleep_interruptible(resync_secs, &stop_w);
                 if stop_w.load(Ordering::Relaxed) {
                     break;
                 }
@@ -2414,10 +2528,18 @@ fn run_endpoint(cfg: &Config, storage: &Storage, stop: Arc<std::sync::atomic::At
                 // Refresh the clipboard policy cache so the session supervisor picks
                 // up console changes (off<->monitor<->enforce) and respawns the helper.
                 let _ = checkin::sync_clipboard_policy(&base_cfg, &storage);
-                let new_effective = base_cfg
+                let mut new_effective = base_cfg
                     .with_synced_destinations(&synced)
                     .with_synced_readers(&readers, policy.readers_central())
                     .with_read_deny_policy(&policy);
+                match checkin::sync_remote_policy(&base_cfg, &storage) {
+                    Ok(policy) => new_effective.remote = policy,
+                    Err(e) => {
+                        new_effective.remote = supervise::snapshot_config(&shared).remote;
+                        new_effective.remote_policy_error = Some(format!("{e:#}"));
+                        tracing::error!(error = %e, "remote policy invalid; retaining existing remote controls");
+                    }
+                }
                 // Same for ML: a console change (classes added/removed, enabled
                 // toggled, denyUnclassified flipped) takes effect WITHOUT a
                 // restart. `activate_ml` is idempotent — it reloads nothing when
@@ -2434,12 +2556,15 @@ fn run_endpoint(cfg: &Config, storage: &Storage, stop: Arc<std::sync::atomic::At
                     checkin::sync_ml_policy(&base_cfg, &storage),
                     MlPipelineRole::Service { stop: stop_w.clone() },
                 );
-                health.set_keyring_present(build_sealer_keyring(&base_cfg, &storage).is_some());
+                let ring = build_sealer_keyring(&base_cfg, &storage);
+                health.set_keyring_present(ring.is_some());
+                crypto::verified::set_keyring(ring);
                 match shared.write() {
                     Ok(mut w) => *w = new_effective,
                     Err(p) => *p.into_inner() = new_effective,
                 }
                 tracing::info!("resynced trusted config — guard + sealer will use it live");
+                sleep_interruptible(resync_secs, &stop_w);
             }
         }));
     }
@@ -2838,7 +2963,7 @@ fn cmd_net_monitor(cfg: &Config, storage: &Storage, args: &[String]) -> Result<(
 /// allow/block/warn, and raises an incident on a match (channel = "web-upload").
 /// Reuses the exact incident sink + offline queue as usb-monitor.
 fn cmd_browser_host(cfg: &Config, storage: &Storage, args: &[String]) -> Result<()> {
-    for arg in args {
+    if let Some(arg) = args.first() {
         match arg.as_str() {
             "-h" | "--help" => {
                 print_browserhost_help();
@@ -2921,7 +3046,7 @@ fn cmd_browser_host(cfg: &Config, storage: &Storage, args: &[String]) -> Result<
     let clean = || detect::Verdict {
         file_name: String::new(),
         file_sha256: String::new(),
-        extraction: detect::Extraction::Ok { format: "none".into() },
+        extraction: detect::Extraction::Unreadable { reason: "policy-not-ready".into() },
         idm: Vec::new(),
         edm: Vec::new(),
         ml: None,
@@ -2943,7 +3068,7 @@ fn cmd_browser_host(cfg: &Config, storage: &Storage, args: &[String]) -> Result<
             None => clean(),
         },
         |p| match live.current() {
-            Some(b) => detect::verdict(p, &b),
+            Some(b) => detect::verdict_with_ml(p, &b),
             None => Ok(clean()),
         },
         |bytes, name| match live.current() {
@@ -3188,9 +3313,14 @@ fn extract_cert_pem(identity: &[u8]) -> Option<String> {
 
 fn print_help() {
     println!("dlp-agent <enroll|once|run|status|index-update|scan|classify|ml-status|usb-monitor|usb-guard|clipboard-monitor|net-monitor|browser-host|decrypt|run-endpoint|install-service|uninstall-service>");
+    println!("  capture-status [--json]        Read service capture instrumentation and limitations");
+    println!("  capture-plan [--json]          Validate protected folders without applying capture controls");
+    println!("  capture-profile-create ...     Pin one fresh managed test session (LocalSystem only)");
     println!("  scan --file <path> [--bundle <path>] [--json] [--exit-code]   BOTH signals + verdict (see --help)");
     println!("  classify --file <path>|--text <s>|--text-file <path> [--json]  the model only (see --help)");
     println!("  ml-status [--json] [--no-load]  ML coverage: is this endpoint ready for denyUnclassified? (see --help)");
+    println!("  remote-plan [--json]           Validate remote policy and inspect proposed controls (read-only)");
+    println!("  remote-status [--json]         Read service remote-control status; stale reports are not readiness");
     println!("  decrypt <file.dlpenc> [-o <out>]   open a sealed envelope; audited (see --help)");
     println!("  usb-monitor [--enforce]   watch removable media; audit copies (see --help)");
     println!("  usb-guard                 answer the kernel minifilter's scan port (see --help)");

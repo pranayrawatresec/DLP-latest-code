@@ -45,6 +45,7 @@ unicode-properties = "0.1"
 # pure-Rust dependency tree (lopdf + font/cmap parsers).
 zip = { version = "8.6.0", default-features = false, features = ["deflate"] }
 pdf-extract = "0.12.0"
+cab = "0.6.0"
 
 # ML document classification (src/ml) — the second, independent detection signal.
 # TWO dependencies, and only two; both are load-bearing and neither has a
@@ -86,6 +87,7 @@ windows = { version = "0.58", features = [
     "Win32_Storage_FileSystem",       # GetLogicalDrives, GetDriveTypeW, CreateFileW
     "Win32_System_Ioctl",             # IOCTL_STORAGE_QUERY_PROPERTY, FSCTL_* codes
     "Win32_System_IO",                # DeviceIoControl
+    "Win32_System_Pipes",             # Read-only authenticated remote-host session queries
     "Win32_System_Registry",          # RegSetValueExW (WriteProtect)
     # Kernel minifilter port client (src/kguard): FilterConnectCommunicationPort,
     # FilterGetMessage, FilterReplyMessage + FILTER_MESSAGE/REPLY_HEADER.
@@ -103,6 +105,7 @@ windows = { version = "0.58", features = [
     "Win32_Security",                   # PSECURITY_DESCRIPTOR + SID (Fwpm*Add0 are security-gated)
     "Win32_System_Threading",           # OpenProcess/TerminateProcess/QueryFullProcessImageNameW/CreateProcessAsUserW/ProcessIdToSessionId
     "Win32_System_ProcessStatus",       # EnumProcesses (remote-tool process enumeration)
+    "Win32_System_Diagnostics_ToolHelp", # exact interactive-session process-name inventory
     # Read-deny allowlist posture (src/exfil): verify a process image's
     # Authenticode signature and extract the signer publisher so the
     # sanctioned-reader allowlist can match by publisher (spoof-resistant id).

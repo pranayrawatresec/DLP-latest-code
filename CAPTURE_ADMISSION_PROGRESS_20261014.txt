@@ -1,0 +1,94 @@
+CAPTURE ADMISSION IMPLEMENTATION - 2026-10-14
+
+STATUS: IN PROGRESS. NOT AN ACCEPTED OR DEPLOYED SCREENSHOT-BLOCKING RELEASE.
+
+2026-10-14 CURRENT UPDATE
+
+- Production managed-session coordinator is implemented. It binds a strict
+  profile, exact UMCI policy hash, process-gate generation, sealed kernel
+  roster, short-lived capture proof and short-lived sensitive-reader grants.
+- A signed capture-profile-create command inventories the fresh session from
+  service session 0. It refuses known capture tools, browsers, remote clients,
+  interpreters, user-writable images, unidentified non-system processes and
+  multiple Notepad readers.
+- The paired candidate is built and test-signed. Agent SHA-256:
+  A13D289BDB26437EDAA13A6BB8E202E6D6C7C38FE0E26A2FA88EB486793F73B9.
+  Driver SHA-256:
+  F38AC05A182B73DC9D9E03F678223079074C644DF4C761DE506654DB5A768DBC.
+- Rust: 480 passed, 0 failed, 2 ignored. Native x64/x86: 220 capture,
+  admission and cached-WGC checks passed. Kernel: 2726 capture/process/remote
+  contract checks passed; /W4 /WX build and static analysis passed.
+- Signed native payload hashes are embedded in the release agent. Package
+  manifest verification and PowerShell parsing pass. App Control policy
+  generation was exercised in a scratch directory; Enforce explicitly removes
+  Audit option 3, while both policies retain UMCI, Advanced Boot Options and
+  Boot Audit on Failure.
+- The staged acceptance package is:
+  dlp-agent\packaging\capture-domain-update-20261014.
+  CAPTURE_DOMAIN_V1_SETUP.txt contains the controlled Audit -> Enforce -> fresh
+  session -> automatic restore sequence.
+- The installed VM has not been changed by this update yet. Deployment needs
+  two controlled reboots and a temporary shell/account, so it remains pending
+  explicit confirmation after current VM work is saved.
+
+The installed VM previously captured readable test text using Win+Shift+S.
+ETW showed acquisition completed about 15.6 ms before hook loading. Faster
+polling cannot remove that startup race.
+
+Current source changes:
+- Native early guards, controlled launch and authenticated policy revision
+  acknowledgements for the supported GDI, PrintWindow, DXGI and WGC paths.
+- Exact process/creation/thread identities and a one-use kernel launch permit.
+- Kernel process roster, capture proof and reader grant reservations. A gate
+  closure or successful DLL injection is not a whole-session protection proof.
+- Fingerprint OR selected ML sensitivity. Unknown classification fails closed.
+- Read-only immutable stream leases and private read buffers, to prevent a
+  content change or surviving mapping from escaping its admission decision.
+- Explicit exposure lifetime and controlled Off recovery; disconnect or reader
+  exit does not silently clear exposure.
+- Bounded helper waits and cancellation of the exact owned launch child.
+
+Completed component verification (additional edits are still being tested):
+- Rust stabilization regressions: 147 passed (49 capture, 54 kernel-message
+  handling, 4 publication barrier, 1 real publisher refusal, 10 live bundle,
+  16 ML cache, 13 ML read path).
+- Native x64/x86 builds and local startup tests passed, including TLS/import
+  initializers. Final job-cancellation and loaded-image checks are in review.
+- Kernel /W4 /WX build and static analysis passed.
+- Kernel process/roster/grant state checks: 2540 passed.
+- File admission contract checks: 66 passed.
+- Isolated VM x64 test passed authenticated startup, 31 Enforce API assertions,
+  wrong-token rejection, and abrupt-launcher-death cleanup. This is a private
+  policy fixture; it never opens a sensitive document or grants production
+  readiness. x86 failed before entry with ERROR_INVALID_DATA; diagnosis ongoing.
+- All fixture runs kept the installed services/policy unchanged and removed
+  their unique temporary scheduled task.
+
+Remaining acceptance requirements:
+- Complete real runtime coordination for the managed process set, including
+  existing Windows capture brokers and future supported implementations.
+- Validate the new publication behavior in the paired live runtime. Local
+  regressions now verify rejection preserves prior policy/cache/bundle state;
+  unrelated result population can proceed under pinned terminal file verdicts.
+- A sensitive document must actually open and display in an ordinary supported
+  viewer while supported capture attempts obtain no readable content.
+- Test fingerprint-only, ML-only, clean control, startup races, real Win+Shift+S
+  output, Print Screen, x86/x64, mapping, restart and controlled Off recovery.
+  Refusing every document is not a successful screenshot-protection result.
+
+Initial file contract is intentionally restricted to existing read-only files
+on fixed local NTFS. Editing, writable mappings, unsupported opens/filesystems,
+hard-linked/reparse/file-ID opens and unverified applications are outside this
+first acceptance profile. This is not universal third-party compatibility.
+
+No whole-session readiness or zero-bug guarantee has been established. Local
+startup and drain receipts are never promoted to readiness on their own.
+
+VM safety and evidence:
+- VM: DESKTOP-1BT5V9D, Windows 10 Pro 22H2 build 19045.6466.
+- Installed service/policy/binaries have not been replaced during this work.
+- Verified rollback snapshot: DLP-before-capture-domain-20261014-0532.
+- Evidence directory: D:\DLP_VM_TESTS\capture-admission-20261014.
+- Test-session preference is pending; existing application work is preserved.
+
+This file is an implementation progress record, not installation instructions.

@@ -1,0 +1,135 @@
+Controlled capture startup: bounded process evidence, not session admission
+
+BUILD / LOCAL TESTS
+build.cmd x64
+build.cmd x86
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File test-startup.ps1 x64
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File test-startup.ps1 x86
+
+PRODUCTION LAUNCH PROTOCOL
+capture-launch.exe <installed dlp-capture.dll> shared <required path mask> <exe> [arguments]
+
+The ordinary form runs in the intended interactive user's session and refuses
+Session0. The service form is:
+capture-launch.exe --session ID <installed dlp-capture.dll> shared <mask> <exe> [arguments]
+It requires a LocalSystem process token with the enabled DLPAgent service SID,
+an active nonzero WTS session, and that session's non-SYSTEM primary user token.
+It creates the user environment and targets winsta0\\default. Installed binary/
+path integrity remains the coordinator's responsibility; this helper is not
+attestation of hostile code. No launch mode silently creates a SYSTEM UI.
+
+The service form first emits JSON schema2 creator_prepared with creator_pid,
+creator_created, creator_tid, thread_created, session, nonce, domain_ready=false.
+Both creation times are exact Windows FILETIME integers. The coordinator must
+retain and independently verify these process/thread identities, then arm the
+kernel one-use creator-thread permit while its process gate stays CLOSED. Send
+the exact line `create <nonce>` through stdin within10s. Only then does Detours
+call CreateProcessAsUser on that same thread. This helper does not open or bypass
+the process gate. It checks the suspended child's actual user SID and session
+before resume. The service route rejects off/enforce diagnostic policy modes.
+
+Before launch it authenticates the owner of Global\DLPAgent.CapturePolicy.v2 as
+SYSTEM and requires a fresh Enforce snapshot, ready observer, positive immutable
+policy_revision and explicit restriction of this session. The target is created
+suspended through Detours. Private report/event handles and a random nonce are
+duplicated into that exact child. Same-session mode inherits only NUL standard
+handles. The service route inherits no handles across sessions and gives console
+children CREATE_NO_WINDOW. Neither child inherits the coordinator's stdin.
+An atomic process-creation job attribute keeps the child in a kill-on-close job
+until successful release, so abrupt helper death cannot orphan an unreleased
+child. Supported systems must implement PROC_THREAD_ATTRIBUTE_JOB_LIST. The
+coordinator must retain a termination-capable child handle before sending
+release, and terminate that exact child if acknowledgement validation fails.
+This handles the boundary where entry has been released but its reply is lost.
+
+The parent emits JSON schema2 startup_prepared after checking child PID, creation
+FILETIME, session, nonce, revision, authenticated policy and all required guard
+and pinned-provider bits. Application entry is still waiting. Send this exact
+line through the helper's stdin pipe within 10 seconds (the service route reuses
+the creator_prepared nonce):
+release <nonce>
+
+The helper and child revalidate the policy/revision; the helper then emits
+startup_released with the same identity and application_entry_released=true.
+It returns without killing the application after a fixed lifetime. Timeout,
+closed pipe, wrong nonce, missing guards, changed revision or invalid identity
+terminate only this owned child and fail the launch. The shared report is process
+evidence; it never grants a kernel content-release permit by itself.
+
+Startup JSON fields:
+schema=2, event, evidence_flavor, pid, creation_time, session, required_paths,
+pre_entry_guarded, entry_guards, providers_pinned, policy_sequence, policy_mode,
+policy_revision, policy_heartbeat, observed_at_ms, nonce, authenticated_policy,
+observer_ready, session_restricted, application_entry_released,
+module_admission_closed=false, domain_ready=false.
+All guard/provider fields are bitmasks: GDI=1, PrintWindow=2, DXGI=4, WGC=8.
+Only flavor1 is production. Flavor2 is the private test-policy DLL. Flavor3 is an
+isolated shared-policy fixture. Normal shared mode rejects both test flavors.
+
+EARLY GUARDS / LIMITS
+During DLL initialization the bootstrap pins the exact exported implementations
+and installs GDI display-source blits, PrintWindow, DXGI factory exports, and the
+WGC frame-pool activation-class guard. Unknown policy denies at this stage.
+SYSTEM ownership checks, shared IPC waits, COM and D3D discovery run only after
+loader initialization, before executable entry. Production Enforce admission is
+required: this is not an Off-mode ordinary application launcher.
+
+Restricted early DXGI factory calls fail even if intended for rendering. This
+can break graphics-dependent application initializers and is a real support
+constraint. The tested ordinary imported-DLL initializer and executable TLS
+callbacks run after the early guards. Initializers belonging to the bootstrap's
+own dependencies precede its DllMain and are not universally controlled by it.
+
+After loader initialization the existing DXGI/WGC implementation guards are
+installed synchronously. Their provider modules are pinned too. Discovery
+failure prevents application entry. Polling is never treated as proof.
+
+This contract covers selected exported API paths and their verified known
+implementations. It does not cover arbitrary alternate graphics providers or
+direct paths, arbitrary packaged/system activation, old objects in already
+running processes, already acquired frames, or hostile code modifying itself.
+Off-to-Enforce transitions cannot reuse fresh-start evidence without a separate
+lifecycle proof. A complete managed-session inventory, new-process gate, policy
+lease and atomic sensitive-file delivery gate are still required.
+
+SYSTEM-OWNED SHARED FIXTURE (ISOLATED FROM INSTALLED POLICY)
+Stage per architecture: capture-shared-publisher-test.exe,
+capture-shared-launch-test.exe, dlp-capture-shared-fixture.dll,
+capture-shared-tests.exe, capture-startup-import.dll and test-shared-startup.ps1.
+As SYSTEM, for interactive target session1:
+capture-shared-publisher-test.exe 1 120
+This creates only Global\DLPAgent.CapturePolicy.SharedFixture.<arch>.v2 for120s,
+with revision42. It refuses an existing mapping instead of modifying it.
+Optional final argument off, unready or wrong-session supplies negative policy.
+As the actual interactive user:
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File test-shared-startup.ps1 -Architecture x64 -BinaryDirectory <staged x64 directory>
+Repeat with x86 and its matching publisher. The script validates authenticated
+preparation/release, real capture API denial, and wrong-nonce entry prevention.
+It does not change the installed DLP policy, service or driver. Run only after
+the VM test plan is reviewed. Flavor3 evidence is never production admission.
+The script also kills an owned helper while entry is withheld and checks its
+exact acknowledged child exits without running application entry.
+
+For a bounded, isolated SYSTEM test runner, stage capture-shared-orchestrator-test.exe
+and invoke-shared-user-test.ps1 beside the above files, in each protected arch
+directory. Prepare a separate result directory writable by the interactive user:
+capture-shared-orchestrator-test.exe 1 <result directory>
+This starts only its own120s private publisher and a hidden user PowerShell test
+via WTSQueryUserToken/CreateProcessAsUser. The user test tree is assigned to its
+own kill-on-close job while suspended. A90s timeout or failure removes only this
+owned tree and publisher. user-test-result.json and user-test-output.txt are
+written by the user process, never by SYSTEM into user-controlled files. This
+fixture does not test or bypass the production DLPAgent service-SID permit path.
+
+DRAIN TELEMETRY
+dlp-capture-inject.exe --drain <pid> <creation FILETIME> <exact DLL path> <path mask>
+Matching architecture is required. Exit0 means a valid JSON schema2 query, not
+admission; inspect local_calls_drained/failure and policy_revision. Exit20 reports
+stage/Win32 error. A timed-out remote thread keeps its96-byte query buffer because
+it may still use it; its outcome is indeterminate. Identity, module address,
+loaded-image compatibility and reply layout are checked. The returned revision,
+sequence and heartbeat are a snapshot, not an atomic release lease.
+
+Snapshot protocol2 is296 bytes and uses the .v2 mapping name. Drain wire2 is96
+bytes. Startup wire2 uses a56-byte request and120-byte report. Old helpers and
+policy writers must not be mixed with these binaries.

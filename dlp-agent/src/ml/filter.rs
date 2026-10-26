@@ -64,7 +64,7 @@ pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     "php", "pl", "sh", "bash", "ps1", "psm1", "bat", "cmd", "sql", "yaml", "yml", "ini", "cfg",
     "conf", "toml", "properties", "env",
     // --- container/document formats (extract::extract_by_extension) ---
-    "docx", "xlsx", "pptx", "pdf", "zip",
+    "docx", "xlsx", "pptx", "pdf", "zip", "cab", "b64", "hex",
 ];
 
 /// The subset of [`SUPPORTED_EXTENSIONS`] the at-rest WALKER admits by default.
@@ -88,7 +88,7 @@ pub const SUPPORTED_EXTENSIONS: &[&str] = &[
 /// sets `[ml] walk_scan_source_files = true`, which restores the full
 /// `SUPPORTED_EXTENSIONS` set for the sweep.
 pub const DOCUMENT_EXTENSIONS: &[&str] =
-    &["docx", "xlsx", "pptx", "pdf", "zip", "txt", "md", "markdown", "csv", "tsv"];
+    &["docx", "xlsx", "pptx", "pdf", "zip", "cab", "b64", "hex", "txt", "md", "markdown", "csv", "tsv"];
 
 /// Directory NAMES excluded wherever they appear in a path. Case-insensitive.
 ///

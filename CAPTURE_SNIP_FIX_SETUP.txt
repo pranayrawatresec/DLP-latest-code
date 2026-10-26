@@ -1,0 +1,142 @@
+SNIP & SKETCH POLICY ACCESS FIX - 2026-10-13
+
+SOURCE UPDATE - 2026-10-14
+The replacement capture-admission implementation is still under development.
+It has NOT replaced the VM's installed agent/driver, and the earlier readable
+Win+Shift+S capture remains the last end-to-end result. Component tests alone
+do not change that result. Do not install a source build as a working fix yet.
+Current progress is recorded in CAPTURE_ADMISSION_PROGRESS_20261014.txt.
+
+LATEST LIVE TEST: FAILED after VM sign-in. Win+Shift+S still captured readable
+protected text. ETW confirmed that Snipping Tool acquired the frame about 16 ms
+before dlp-capture.dll loaded. The cached-WGC correction is installed, but the
+process-start race remains. Agent and driver services are running under console
+Enforce v6. Read CAPTURE_LIVE_TEST_RESULTS_20261013.txt for the current evidence.
+Do not rerun the historical upgrade instructions below on this updated VM.
+
+The following sections describe earlier debugging and deployment history.
+
+DEBUGGING UPDATE: The cached Windows Graphics Capture factory/pool bypass was
+reproduced in an isolated test on this VM. A later snipping-host launch also
+crashed. Neither the original readable capture nor that crash is resolved.
+Read CAPTURE_DEBUG_RESULTS_20261013.txt for the evidence and remaining work.
+The agent/driver binaries were not changed during this debugging turn.
+
+LATEST TEST RESULT: FAILED. After recovery, the user confirmed a Win+Shift+S
+image containing readable PUBLIC SCREENSHOT TEST text under Enforce v6.
+Read-only checks confirmed one protected reader, restricted session 1, and
+initialized hooks with the blocking policy visible inside ScreenSketch and
+the inspected shell processes. The AppContainer permission fix is active,
+but it does not resolve this capture enforcement gap. The exact capture path
+still needs tracing. Do not treat the status fields as proof of blocking.
+Evidence: D:\DLP_VM_TESTS\vm-recovery-20261013\CAPTURE-ENFORCE-V6-CHECK.txt
+
+RECOVERY UPDATE: Codex reinstalled the latest agent, paired driver and capture
+components after the VM's snapshot restore on October 13. Post-reboot recovery
+checks passed. Capture was Off, console version 5, immediately after recovery;
+the user subsequently enabled Enforce v6. Read VM_RECOVERY_20261013.txt for the
+recovery evidence. The original manual
+upgrade instructions and earlier "not installed" notes below are historical;
+do not rerun that updater on the recovered VM. Screenshot enforcement still
+needs its separate acceptance test.
+
+CONFIRMED VM DIAGNOSIS
+
+The updated agent is installed and receives console Enforce v2. The earlier
+404 was cleared when the management agent HTTPS listener was restarted.
+The original Notepad process opened the public fixture before capture protection
+was activated, so it was initially absent from the reader ledger. Reopening the
+file registered one reader and restricted interactive session 1.
+
+Snip & Sketch still failed initialization. ScreenSketch.exe is an AppContainer:
+the installed DLL loaded, but OpenFileMapping(FILE_MAP_READ | READ_CONTROL) for
+Global\DLPAgent.CapturePolicy.v1 failed with Access denied (5). Read-only process
+inspection confirmed mappingHandle=0, sharedPointer=0, started=1. The initializer
+returned failure before installing hooks; the injector reported exit 13.
+
+The publisher's ACL allowed SYSTEM, administrators and Authenticated Users, but
+omitted AppContainer/package identities. The fix grants packages read-only
+access to policy metadata, retaining SYSTEM/administrator write access. It also
+updates the DACL of an existing SYSTEM-owned mapping reused after a restart.
+
+PREPARED UPDATE (NOT INSTALLED BY CODEX)
+
+On the management workstation:
+  D:\DLP_GUIDE\dlp-agent\packaging\capture-appcontainer-update-20261013
+
+This contains a new policy publisher and an agent rebuilt with its new hash pin.
+It retains the installed October 12 driver and four other native payloads. No
+re-enrollment, certificate change, local config replacement or new driver file
+is required. The updater is limited to the inspected DESKTOP-1BT5V9D VM and its
+verified October 13 console agent. Do not use the previous console-only updater.
+
+MANUAL UPDATE
+
+1. In the management console's Screen capture page, save Off. Wait for the VM to
+   report that saved version and Off. In Administrator PowerShell on the VM:
+
+     & 'C:\Program Files\DLP Agent\dlp-agent.exe' capture-status --json
+
+   Confirm fresh=true, policy_source=console, mode=off and no policy_sync_error.
+   The updater refuses active Enforce. Save work and close the test applications.
+   Take a powered-off VM snapshot, then start the VM again for this update.
+
+2. Copy the WHOLE prepared update folder from the management workstation to:
+     C:\Users\Public\capture-appcontainer-update-20261013
+
+3. Run this in 64-bit Administrator Windows PowerShell on the VM:
+
+     powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Users\Public\capture-appcontainer-update-20261013\upgrade-capture-appcontainer-vm.ps1"
+
+   It verifies the installed pair, creates a protected backup, unloads the same
+   driver for maintenance, stops the agent, waits for its publisher to exit,
+   replaces the publisher and agent, and reloads the same driver. If it reports
+   an error, stop and retain the output; restore the VM snapshot if needed.
+
+4. Restart Windows in the VM manually after saving work. Previously failed DLL
+   initialization remains failed in existing processes until they exit. A Windows
+   restart starts the test applications with fresh instrumentation.
+
+MANUAL ACCEPTANCE TEST
+
+5. Save Audit for C:\DLP-Capture-Test in the management console. Wait for the VM
+   to report the saved version, console source, Audit and observer_ready=true.
+   Open Snip & Sketch from the Start menu and leave it idle for instrumentation.
+   After that readiness check, close the existing public-test Notepad window
+   manually and reopen the public fixture. Confirm it displays PUBLIC SCREENSHOT
+   TEST. Allow the process launch and status report to complete:
+
+     Start-Process -FilePath "$env:windir\System32\notepad.exe" -ArgumentList '"C:\DLP-Capture-Test\public-test.txt"'
+     Start-Sleep -Seconds 3
+     & 'C:\Program Files\DLP Agent\dlp-agent.exe' capture-status --json
+
+   Expect reader_count >= 1 and the reader's session in restricted_sessions.
+   If reader_count remains 0, this step has NOT passed: retain Audit and share
+   the output before advancing. observer_ready=true confirms configuration and
+   connection readiness, not that this particular file read was recorded.
+   Audit intentionally allows screenshots. Send the status output for a read-only
+   check of Snip & Sketch's actual hook initialization before Enforce testing.
+
+6. Save Enforce in the console. Wait for the VM to report Enforce and that saved
+   version, with fresh=true and observer_ready=true. Test Win+Shift+S again.
+   Inspect the resulting image, not only whether the capture UI opens. A saved
+   image containing the fixture text is a failed test. Record the latest status.
+
+7. Save Off to release capture denial and wait for its endpoint receipt.
+
+VALIDATION AND REMAINING LIMITS
+
+The permission fix was exercised with real isolated AppContainer processes,
+including the failing original ACL, fresh mappings, reused live mappings and
+denied policy/ACL/owner writes. x64 AppContainer and LPAC checks passed. x86
+AppContainer checks passed; this host's x86 LPAC runtime exits before the probe
+with STATUS_DLL_NOT_FOUND, so those two checks are explicitly skipped.
+
+The agent release build and package hash/parser verification are recorded in:
+  dlp-agent\packaging\capture-appcontainer-review-20261013\RESULTS.txt
+
+This local fix has NOT been installed or capture-tested in the VM by Codex.
+The Win+Shift+S result remains a manual acceptance test. Other capture paths,
+process startup races and inaccessible applications still require validation.
+The current capture policy protects ALL files in configured folders. It does
+not yet select only fingerprint/ML-sensitive files.

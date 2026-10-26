@@ -44,6 +44,12 @@ cl.exe /nologo /c /W4 /WX /wd4324 /wd4201 /wd4214 /wd28160 /wd6387 /wd28252 /wd2
   /Fobuild\out\comms.analyze.obj src\comms.c
 if errorlevel 1 goto :fail
 
+echo === analyze capture_process.c ===
+cl.exe /nologo /c /W4 /WX /wd4324 /wd4201 /wd4214 /wd28160 /wd6387 /wd28252 /wd28253 /wd28230 /wd28285 /wd6553 /sdl /guard:cf /GS /Od /GF /Gy /GR- /kernel /analyze ^
+  /D_WIN64 /D_AMD64_ /DAMD64 /DNTDDI_VERSION=0x0A000000 /D_WIN32_WINNT=0x0A00 ^
+  /Fobuild\out\capture_process.analyze.obj src\capture_process.c
+if errorlevel 1 goto :fail
+
 echo === ANALYZE CLEAN ===
 goto :eof
 

@@ -19,7 +19,7 @@ const baseQuery = async (args, apiCtx, extra) => {
 export const apiSlice = createApi({
   reducerPath: 'api',
   baseQuery,
-  tagTypes: ['EnrollmentToken', 'Agent', 'User', 'Session', 'Audit', 'ProtectedCollection', 'ProtectedDocument', 'IndexStatus', 'Incident', 'TrustedDestination', 'TrustedReader', 'ReadDenyPolicy', 'ClipboardPolicy', 'MlPolicy', 'Group'],
+  tagTypes: ['EnrollmentToken', 'Agent', 'User', 'Session', 'Audit', 'ProtectedCollection', 'ProtectedDocument', 'IndexStatus', 'Incident', 'TrustedDestination', 'TrustedReader', 'ReadDenyPolicy', 'ClipboardPolicy', 'RemotePolicy', 'CapturePolicy', 'CaptureEndpoint', 'MlPolicy', 'Group'],
   endpoints: (b) => ({
     // Enrollment tokens
     getEnrollmentTokens: b.query({
@@ -209,6 +209,27 @@ export const apiSlice = createApi({
       invalidatesTags: ['ClipboardPolicy'],
     }),
 
+    getRemotePolicy: b.query({
+      query: () => '/remote-policy',
+      providesTags: ['RemotePolicy'],
+    }),
+    updateRemotePolicy: b.mutation({
+      query: ({ policy, version }) => ({ url: '/remote-policy', method: 'PUT', body: policy, headers: { 'If-Match': `"${version}"` } }),
+      invalidatesTags: (result, error) => error ? [] : ['RemotePolicy', 'Audit'],
+    }),
+    getCapturePolicy: b.query({
+      query: () => '/capture-policy',
+      providesTags: ['CapturePolicy'],
+    }),
+    updateCapturePolicy: b.mutation({
+      query: ({ policy, version }) => ({ url: '/capture-policy', method: 'PUT', body: policy, headers: { 'If-Match': `"${version}"` } }),
+      invalidatesTags: (result, error) => error ? [] : ['CapturePolicy', 'CaptureEndpoint', 'Audit'],
+    }),
+    getCaptureEndpoints: b.query({
+      query: () => '/capture-policy/endpoints',
+      providesTags: ['CaptureEndpoint'],
+    }),
+
     // ML document-classification policy — which of the model's 29 business-function
     // classes count as sensitive, plus the confidence floor and posture. The model
     // itself runs on the endpoint; only this policy travels, never document content.
@@ -314,6 +335,11 @@ export const {
   useUpdateReadDenyPolicyMutation,
   useGetClipboardPolicyQuery,
   useUpdateClipboardPolicyMutation,
+  useGetRemotePolicyQuery,
+  useUpdateRemotePolicyMutation,
+  useGetCapturePolicyQuery,
+  useUpdateCapturePolicyMutation,
+  useGetCaptureEndpointsQuery,
   useGetMlPolicyQuery,
   useGetMlLabelsQuery,
   useUpdateMlPolicyMutation,

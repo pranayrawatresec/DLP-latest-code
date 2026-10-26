@@ -134,7 +134,7 @@ impl Config {
 /// Best-effort: each step logs on failure and the guard still runs.
 #[cfg(windows)]
 pub fn apply_to_driver(p: &ReadDenyPolicy) {
-    write_driver_knobs(p.driver_mode(), p.fail_block, p.bluetooth_mode.wire());
+    write_driver_knobs(p.driver_mode(), p.fail_block, p.bluetooth_mode.wire(), matches!(p.exfil_posture(), crate::config::ExfilPosture::Allowlist));
     // Persist the fixed-volume scope so the driver can seed it at boot and attach
     // C: at mount time (before the agent is up) — otherwise a reboot leaves fixed
     // volumes unwatched until the guard reconnects (audit item #8). The runtime
@@ -148,7 +148,7 @@ pub fn apply_to_driver(_p: &ReadDenyPolicy) {}
 /// Write the driver's read-deny registry DWORDs (read at driver load; the running
 /// mode is also set live via the config message). Replaces the manual `reg add`.
 #[cfg(windows)]
-fn write_driver_knobs(mode: u32, fail_block: bool, bluetooth_mode: u32) {
+fn write_driver_knobs(mode: u32, fail_block: bool, bluetooth_mode: u32, allowlist: bool) {
     use windows::core::w;
     use windows::Win32::Foundation::ERROR_SUCCESS;
     use windows::Win32::System::Registry::{RegSetKeyValueW, HKEY_LOCAL_MACHINE, REG_DWORD};
@@ -169,6 +169,7 @@ fn write_driver_knobs(mode: u32, fail_block: bool, bluetooth_mode: u32) {
             tracing::warn!(rc = rc.0, "could not write a read-deny driver knob (needs SYSTEM/elevated)");
         }
     };
+    set(w!("ExfilAllowlist"), allowlist as u32);
     set(w!("BluetoothMode"), bluetooth_mode);
     set(w!("ExfilReadBlockEnabled"), mode);
     set(w!("ExfilReadFailBlock"), if fail_block { 1 } else { 0 });

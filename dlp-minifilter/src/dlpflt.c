@@ -26,6 +26,7 @@ a bug = BSOD). Runtime correctness is the operator's manual test (SPEC section 8
 --*/
 
 #include "dlpflt.h"
+#include "capture_process.h"
 #include <ntddstor.h>   /* IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_* for bus type */
 
 /* Exported by ntoskrnl but not surfaced by the km headers for this SDK/NTDDI combo;
@@ -69,12 +70,25 @@ VOID FLTAPI DlpContextCleanup(
     _In_ PFLT_CONTEXT Context,
     _In_ FLT_CONTEXT_TYPE ContextType);
 
+FLT_PREOP_CALLBACK_STATUS FLTAPI DlpPreCreate(
+    _Inout_ PFLT_CALLBACK_DATA Data, _In_ PCFLT_RELATED_OBJECTS FltObjects,
+    _Flt_CompletionContext_Outptr_ PVOID *CompletionContext);
+static FLT_POSTOP_CALLBACK_STATUS FLTAPI DlpPostCreatePolicy(
+    _Inout_ PFLT_CALLBACK_DATA Data, _In_ PCFLT_RELATED_OBJECTS FltObjects,
+    _In_opt_ PVOID CompletionContext, _In_ FLT_POST_OPERATION_FLAGS Flags);
+static VOID DlpCaptureImmutableInitialize(VOID);
+static VOID DlpCaptureImmutableReleaseAll(VOID);
+static VOID DlpCaptureImmutableReleaseInstance(PFLT_INSTANCE Instance);
+
 FLT_POSTOP_CALLBACK_STATUS FLTAPI DlpPostCreate(
     _Inout_ PFLT_CALLBACK_DATA Data,
     _In_ PCFLT_RELATED_OBJECTS FltObjects,
     _In_opt_ PVOID CompletionContext,
     _In_ FLT_POST_OPERATION_FLAGS Flags);
 
+FLT_POSTOP_CALLBACK_STATUS FLTAPI DlpPostWrite(
+    _Inout_ PFLT_CALLBACK_DATA Data, _In_ PCFLT_RELATED_OBJECTS FltObjects,
+    _In_opt_ PVOID CompletionContext, _In_ FLT_POST_OPERATION_FLAGS Flags);
 FLT_PREOP_CALLBACK_STATUS FLTAPI DlpPreWrite(
     _Inout_ PFLT_CALLBACK_DATA Data,
     _In_ PCFLT_RELATED_OBJECTS FltObjects,
@@ -95,6 +109,9 @@ FLT_PREOP_CALLBACK_STATUS FLTAPI DlpPreRead(
     _Inout_ PFLT_CALLBACK_DATA Data,
     _In_ PCFLT_RELATED_OBJECTS FltObjects,
     _Flt_CompletionContext_Outptr_ PVOID *CompletionContext);
+FLT_POSTOP_CALLBACK_STATUS FLTAPI DlpPostRead(
+    _Inout_ PFLT_CALLBACK_DATA Data, _In_ PCFLT_RELATED_OBJECTS FltObjects,
+    _In_opt_ PVOID CompletionContext, _In_ FLT_POST_OPERATION_FLAGS Flags);
 
 /* Section-sync pre-op: denies an exfil PID from memory-MAPPING a sensitive file.
  * Mapped/paging reads never reach DlpPreRead (SKIP_PAGING_IO on IRP_MJ_READ), so
@@ -116,7 +133,7 @@ static LONG DlpExfilClassifyAndCache(
     _In_ PCFLT_RELATED_OBJECTS FltObjects,
     _Inout_ PFLT_CALLBACK_DATA Data,
     _In_ ULONG Pid,
-    _Out_opt_ PBOOLEAN Positive, _In_ ULONG Reason);
+    _Out_opt_ PBOOLEAN Positive, _In_ ULONG Reason, _Out_opt_ PBOOLEAN Reported);
 
 /* Record a SILENT (cache-served, no up-call) read-deny into the audit ring, at
  * most once per OPEN. Uses a per-FILE_OBJECT stream-handle context so distinct
@@ -124,6 +141,7 @@ static LONG DlpExfilClassifyAndCache(
  * one audit event — the shared stream context cannot distinguish opens. Best-
  * effort: any context or file-id failure just skips the audit (never the deny). */
 static VOID DlpAuditSilentDeny(_In_ PCFLT_RELATED_OBJECTS FltObjects, _In_ ULONG Pid, _In_ ULONG Reason);
+static VOID DlpAuditRead(_In_ PCFLT_RELATED_OBJECTS FltObjects, _In_ ULONG Pid, _In_ ULONG Reason, _In_ BOOLEAN Reported);
 
 /* Per-thread re-entrancy guard. Our own cached FltReadFile (in the classifier)
  * lazily creates the file's data section, re-entering DlpPreAcquireForSection on
@@ -141,11 +159,17 @@ static NTSTATUS DlpReadStreamContent(_In_ PFLT_INSTANCE Instance,
                                      _In_ PFILE_OBJECT FileObject,
                                      _Outptr_result_maybenull_ PVOID *Buffer,
                                      _Out_ PULONG Length,
-                                     _Out_ PBOOLEAN Truncated);
+                                     _Out_ PBOOLEAN Truncated,
+                     _Out_writes_(32) UCHAR *FullHash,
+                     _Out_ PULONGLONG FullSize, _Out_ PBOOLEAN HashComplete);
 
 static BOOLEAN DlpVolumeIsRemovable(_In_ PFLT_VOLUME Volume);
 static BOOLEAN DlpShouldSkip(_In_ PFLT_CALLBACK_DATA Data,
                              _In_ PCFLT_RELATED_OBJECTS FltObjects);
+static ULONG DlpRemoteScopeMode(_In_ PFLT_CALLBACK_DATA Data, _In_ BOOLEAN CacheOnly,
+                                _Out_ PULONG UnknownAction);
+static BOOLEAN DlpRemoteVolumeWatched(_In_ PFLT_VOLUME Volume);
+static BOOLEAN DlpRemotePathWithin(_In_ const UNICODE_STRING *Root, _In_ const UNICODE_STRING *Path);
 static NTSTATUS DlpQuarantineFile(_In_ PCFLT_RELATED_OBJECTS FltObjects);
 static VOID DlpInspectStream(_Inout_ PFLT_CALLBACK_DATA Data,
                              _In_ PCFLT_RELATED_OBJECTS FltObjects,
@@ -157,6 +181,7 @@ static VOID    DlpComputeSha256(_In_reads_bytes_(Len) const UCHAR *Data,
                                 _In_ ULONG Len, _Out_writes_(DLP_SHA256_LEN) UCHAR *Out);
 static BOOLEAN DlpBadHashLookup(_In_reads_(DLP_SHA256_LEN) const UCHAR *Sha);
 static VOID    DlpBadHashInsert(_In_reads_(DLP_SHA256_LEN) const UCHAR *Sha);
+static VOID    DlpInvalidateStream(_Inout_ PDLP_STREAM_CONTEXT Ctx);
 
 /* Kernel tamper protection via ObRegisterCallbacks (item 11). */
 static NTSTATUS DlpRegisterObCallbacks(VOID);
@@ -177,20 +202,20 @@ static VOID     DlpUnregisterObCallbacks(VOID);
  *  Filter registration                                                      *
  * ------------------------------------------------------------------------- */
 CONST FLT_OPERATION_REGISTRATION Callbacks[] = {
-    { IRP_MJ_CREATE,          0, NULL,                    DlpPostCreate },
+    { IRP_MJ_CREATE,          0, DlpPreCreate,             DlpPostCreate },
     /* SKIP_PAGING_IO on the write/cleanup ops that up-call (item 7): keeps us
      * off the modified/lazy-writer path, where an up-call must never wait. */
     { IRP_MJ_WRITE,           0,
-                                 DlpPreWrite,             NULL          },
+                                 DlpPreWrite,             DlpPostWrite          },
     { IRP_MJ_CLEANUP,         FLTFL_OPERATION_REGISTRATION_SKIP_PAGING_IO,
                                  DlpPreCleanup,           NULL          },
-    { IRP_MJ_SET_INFORMATION, 0, DlpPreSetInformation,    NULL          },
+    { IRP_MJ_SET_INFORMATION, 0, DlpPreSetInformation,    DlpPostWrite  },
     /* READ. Pre-op = read-deny (content-aware exfil-tool block, no-op unless
      * ExfilReadBlockEnabled). SKIP_PAGING_IO like WRITE/CLEANUP so we never sit
      * on the modified/lazy-writer path. Default-off, so the shipped default adds
      * nothing to the read path. */
     { IRP_MJ_READ,            FLTFL_OPERATION_REGISTRATION_SKIP_PAGING_IO,
-                                 DlpPreRead,              NULL          },
+                                 DlpPreRead,              DlpPostRead   },
     /* ACQUIRE_FOR_SECTION_SYNCHRONIZATION (pre). The MAPPED-read half of read-
      * deny: an exfil PID creating a data section over a sensitive file is denied
      * HERE, because the subsequent page-fault (paging) reads bypass IRP_MJ_READ
@@ -305,6 +330,7 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
 
     gDlpData.DriverObject = DriverObject;
     gDlpData.FailMode = DLP_FAILMODE_ALLOW;   /* safe default; overridden below */
+    DlpCaptureImmutableInitialize();
 
     /* Hardening state (items 2/3/4/10). Initialize BEFORE any callback can run
      * (before FltStartFiltering). Epoch starts at 1 (0 reserved for "never
@@ -313,6 +339,7 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
     gDlpData.SendRundownInit = TRUE;
     gDlpData.Epoch = 1;                                     /* item 4, H2 */
     gDlpData.ConsecutiveTimeouts = 0;                       /* item 3, H5 */
+    gDlpData.BreakerRetryAt = 0;
     KeInitializeSpinLock(&gDlpData.BadHashLock);            /* item 10     */
     RtlZeroMemory(gDlpData.BadHash, sizeof(gDlpData.BadHash));
     gDlpData.BadHashNext = 0;
@@ -341,6 +368,10 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
     KeInitializeSpinLock(&gDlpData.SessionLock);
     RtlZeroMemory(gDlpData.RemoteSessions, sizeof(gDlpData.RemoteSessions));
     gDlpData.RemoteSessionCount = 0;
+    ExInitializePushLock(&gDlpData.RemoteControlLock);
+    ExInitializePushLock(&gDlpData.CaptureLock);
+    RtlZeroMemory(&gDlpData.RemoteControl, sizeof(gDlpData.RemoteControl));
+    gDlpData.RemoteControlMode = DLP_REMOTE_OFF;
     KeInitializeSpinLock(&gDlpData.DenyRingLock);          /* read-deny audit ring */
     gDlpData.DenyRingCount = 0;
     gDlpData.DenyRingDropped = 0;
@@ -368,6 +399,13 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
      * so InstanceSetup attaches C: at mount time on boot — closing the window where
      * a reboot left fixed volumes unwatched until the agent reconnected (item #8). */
     DlpReadScanScope(RegistryPath);
+
+    status = DlpCapturePolicyLoad(RegistryPath);
+    if (!NT_SUCCESS(status)) {
+        ExDeleteResourceLite(&gDlpData.ConfigLock);
+        gDlpData.ConfigLockInit = FALSE;
+        return status;
+    }
 
     status = FltRegisterFilter(DriverObject, &FilterRegistration, &gDlpData.Filter);
     if (!NT_SUCCESS(status)) {
@@ -411,6 +449,20 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
         return status;
     }
 
+    /* Last fallible initialization: until it completes, capture control rejects
+     * requests. No DriverEntry failure path may leave a registered callback
+     * behind, and control is published only immediately before success. */
+    status = DlpCaptureProcessInitialize();
+    if (!NT_SUCCESS(status)) {
+        DlpUnregisterObCallbacks();
+        DlpCloseCommunicationPort();
+        FltUnregisterFilter(gDlpData.Filter);
+        gDlpData.Filter = NULL;
+        ExDeleteResourceLite(&gDlpData.ConfigLock);
+        gDlpData.ConfigLockInit = FALSE;
+        return status;
+    }
+
     /* Process-exit notify serves read-deny: drop an exited exfil PID (closes the
      * PID-reuse window between agent pushes). Registered AFTER FltStartFiltering,
      * only when read-deny is live. Non-fatal: the agent's next full-replace still
@@ -422,6 +474,7 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
         }
     }
 
+    DlpCaptureProcessEnableControl();
     return STATUS_SUCCESS;
 }
 
@@ -432,8 +485,39 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
 NTSTATUS FLTAPI
 DlpUnload(_In_ FLT_FILTER_UNLOAD_FLAGS Flags)
 {
+    NTSTATUS status;
     UNREFERENCED_PARAMETER(Flags);
     PAGED_CODE();
+
+    /* A clean immutable mapping can outlive its handle with the capture gate
+     * OPEN. Its write exclusion must not disappear through filter unload.
+     * Explicit durable Off drains leases first. Publish the maintenance barrier
+     * under the same lock used by policy/admission so Enforce cannot race us. */
+    KeEnterCriticalRegion(); ExAcquirePushLockExclusive(&gDlpData.CaptureLock);
+    if (gDlpData.CaptureMode == 2 || gDlpData.CaptureMaintenance ||
+        DlpCaptureImmutableLeasesPresent()) {
+        status = STATUS_DEVICE_BUSY;
+    } else {
+        status = DlpCaptureProcessBeginShutdown();
+        if (NT_SUCCESS(status)) InterlockedExchange(&gDlpData.CaptureMaintenance, 1);
+    }
+    ExReleasePushLockExclusive(&gDlpData.CaptureLock); KeLeaveCriticalRegion();
+    if (!NT_SUCCESS(status)) return status;
+    status = DlpCaptureProcessShutdown();
+    if (!NT_SUCCESS(status)) {
+        InterlockedExchange(&gDlpData.CaptureMaintenance, 0);
+        return status;
+    }
+    /* The legacy exit callback also owns code in this image. Never continue
+     * unloading if the kernel has not confirmed its removal. */
+    if (gDlpData.ProcNotifyRegistered) {
+        status = PsSetCreateProcessNotifyRoutineEx(DlpCreateProcessNotify, TRUE);
+        if (!NT_SUCCESS(status)) {
+            InterlockedExchange(&gDlpData.CaptureMaintenance, 0);
+            return status;
+        }
+        gDlpData.ProcNotifyRegistered = FALSE;
+    }
 
     /* Teardown order -- STRICT REVERSE of bring-up. Every step is idempotent /
      * guarded by its own flag, so a partially-brought-up driver tears down
@@ -458,13 +542,11 @@ DlpUnload(_In_ FLT_FILTER_UNLOAD_FLAGS Flags)
         gDlpData.SendRundownInit = FALSE;
     }
 
-    /* 4) Unregister the process-exit notify (read-deny exfil-PID drop). */
-    if (gDlpData.ProcNotifyRegistered) {
-        (VOID)PsSetCreateProcessNotifyRoutineEx(DlpCreateProcessNotify, TRUE);
-        gDlpData.ProcNotifyRegistered = FALSE;
-    }
+    /* No communication or new admissions remain. Close retained immutable
+     * handles outside every driver lock, before unregistering the filter. */
+    DlpCaptureImmutableReleaseAll();
 
-    /* 5) Unregister the filter; delete the config lock. */
+    /* 4) Unregister the filter; delete the config lock. */
     if (gDlpData.Filter != NULL) {
         FltUnregisterFilter(gDlpData.Filter);
         gDlpData.Filter = NULL;
@@ -484,7 +566,10 @@ DlpInstanceQueryTeardown(_In_ PCFLT_RELATED_OBJECTS FltObjects,
     UNREFERENCED_PARAMETER(FltObjects);
     UNREFERENCED_PARAMETER(Flags);
     PAGED_CODE();
-    return STATUS_SUCCESS;   /* always allow detach */
+    /* Detaching the access gate from a live enforced scope is not a safe
+     * maintenance action. Mandatory volume teardown cannot be vetoed here. */
+    return gDlpData.CaptureMode == 2 || DlpCaptureImmutableLeasesPresent()
+        ? STATUS_FLT_DO_NOT_DETACH : STATUS_SUCCESS;
 }
 
 VOID FLTAPI
@@ -494,15 +579,28 @@ DlpInstanceTeardownStart(_In_ PCFLT_RELATED_OBJECTS FltObjects,
     UNREFERENCED_PARAMETER(FltObjects);
     UNREFERENCED_PARAMETER(Flags);
     PAGED_CODE();
+    /* A fresh-domain proof is no longer valid after a filesystem coverage
+     * boundary disappears. Keep CLOSED/exposure sticky, but reject both old
+     * registrations and new admission until the coordinator establishes a
+     * new activation boundary. Do not wait on outstanding read I/O here. */
+    KeEnterCriticalRegion(); ExAcquirePushLockExclusive(&gDlpData.CaptureLock);
+    if (gDlpData.CaptureMode != 0 || DlpCaptureImmutableLeasesPresent()) {
+        InterlockedIncrement(&gDlpData.Epoch);
+        DlpCaptureInvalidateProofs();
+    }
+    ExReleasePushLockExclusive(&gDlpData.CaptureLock); KeLeaveCriticalRegion();
 }
 
 VOID FLTAPI
 DlpInstanceTeardownComplete(_In_ PCFLT_RELATED_OBJECTS FltObjects,
                             _In_ FLT_INSTANCE_TEARDOWN_FLAGS Flags)
 {
-    UNREFERENCED_PARAMETER(FltObjects);
     UNREFERENCED_PARAMETER(Flags);
     PAGED_CODE();
+    /* Filter Manager has completed/drained this instance's outstanding I/O.
+     * Its documented teardown contract permits retained files/references to
+     * be closed here; do not wait for read rundown in TeardownStart. */
+    DlpCaptureImmutableReleaseInstance(FltObjects->Instance);
 }
 
 
@@ -535,7 +633,8 @@ DlpInstanceSetup(_In_ PCFLT_RELATED_OBJECTS FltObjects,
     if (VolumeDeviceType == FILE_DEVICE_NETWORK_FILE_SYSTEM) {
         /* Network (SMB) redirector: a copy to a share is an egress target, but
          * only inspect it when the deployment opted in. */
-        if (!DlpConfigScanNetwork() && gDlpData.BluetoothMode == 0) {
+        if (!DlpConfigScanNetwork() && gDlpData.BluetoothMode == 0 &&
+            !DlpRemoteVolumeWatched(FltObjects->Volume)) {
             return STATUS_FLT_DO_NOT_ATTACH;
         }
         volumeClass = DLP_VOL_NETWORK;
@@ -547,7 +646,8 @@ DlpInstanceSetup(_In_ PCFLT_RELATED_OBJECTS FltObjects,
          * configured (DlpConfigScanFixed enforces ScanFixed AND WatchCount>0).
          * With no config we return DO_NOT_ATTACH -- never sit on the system
          * disk by default. This is the back-compat safety invariant. */
-        if (!DlpConfigScanFixed() && gDlpData.BluetoothMode == 0) {
+        if (!DlpConfigScanFixed() && gDlpData.BluetoothMode == 0 && gDlpData.CaptureMode == 0 &&
+            !DlpRemoteVolumeWatched(FltObjects->Volume)) {
             return STATUS_FLT_DO_NOT_ATTACH;
         }
         volumeClass = DLP_VOL_FIXED;
@@ -561,7 +661,19 @@ DlpInstanceSetup(_In_ PCFLT_RELATED_OBJECTS FltObjects,
                                 sizeof(DLP_INSTANCE_CONTEXT), NonPagedPoolNx,
                                 (PFLT_CONTEXT *)&instCtx);
     if (NT_SUCCESS(status)) {
+        UCHAR propertiesBuffer[sizeof(FLT_VOLUME_PROPERTIES) + 1024];
+        PFLT_VOLUME_PROPERTIES properties = (PFLT_VOLUME_PROPERTIES)propertiesBuffer;
+        ULONG returned = 0;
         instCtx->VolumeClass = volumeClass;
+        instCtx->SectorSize = 0;
+        instCtx->CaptureImmutableSupported = volumeClass == DLP_VOL_FIXED && VolumeFilesystemType == FLT_FSTYPE_NTFS;
+        RtlZeroMemory(propertiesBuffer, sizeof(propertiesBuffer));
+        if (NT_SUCCESS(FltGetVolumeProperties(FltObjects->Volume, properties,
+                sizeof(propertiesBuffer), &returned)) &&
+            properties->SectorSize >= 512 && properties->SectorSize <= 65536 &&
+            (properties->SectorSize & (properties->SectorSize - 1)) == 0) {
+            instCtx->SectorSize = properties->SectorSize;
+        }
         (VOID)FltSetInstanceContext(FltObjects->Instance,
                                     FLT_SET_CONTEXT_KEEP_IF_EXISTS,
                                     (PFLT_CONTEXT)instCtx, NULL);
@@ -762,8 +874,563 @@ static ULONG DlpReadMode(_In_ ULONG Reason)
 /* ------------------------------------------------------------------------- *
  *  IRP_MJ_CREATE (post) -- flag a write-capable open as a candidate         *
  * ------------------------------------------------------------------------- */
+/* File classification and capture admission are separate decisions. Neither a
+ * publication acknowledgement nor an injected DLL authorizes sensitive bytes. */
+#define DLP_CAPTURE_IMMUTABLE_LIMIT 64u
+typedef struct _DLP_CAPTURE_IMMUTABLE_LEASE {
+    LONG State; /* 0 free, 1 acquiring, 2 committed, 3 closing */
+    PDLP_STREAM_CONTEXT Stream;
+    PFLT_INSTANCE Instance;
+    PFILE_OBJECT FileObject;
+    HANDLE Handle;
+} DLP_CAPTURE_IMMUTABLE_LEASE, *PDLP_CAPTURE_IMMUTABLE_LEASE;
+static EX_PUSH_LOCK DlpCaptureImmutableLock;
+static EX_PUSH_LOCK DlpCaptureImmutableLifecycleLock;
+static EX_RUNDOWN_REF DlpCaptureImmutableRundown;
+static volatile LONG DlpCaptureImmutableCount;
+static LONG DlpCaptureImmutableStopping;
+static DLP_CAPTURE_IMMUTABLE_LEASE DlpCaptureImmutableTable[DLP_CAPTURE_IMMUTABLE_LIMIT];
+
+static VOID DlpCaptureImmutableInitialize(VOID)
+{
+    ExInitializePushLock(&DlpCaptureImmutableLock);
+    ExInitializePushLock(&DlpCaptureImmutableLifecycleLock);
+    ExInitializeRundownProtection(&DlpCaptureImmutableRundown);
+    DlpCaptureImmutableCount = 0;
+    DlpCaptureImmutableStopping = 0;
+    RtlZeroMemory(DlpCaptureImmutableTable, sizeof(DlpCaptureImmutableTable));
+}
+/* Policy publishers must hold CaptureLock exclusively when using this check.
+ * Reserve/commit takes CaptureLock shared, preventing a new lease racing a
+ * policy mutation. Mapped clean bytes cannot be reclassified retroactively. */
+BOOLEAN DlpCaptureImmutableLeasesPresent(VOID)
+{
+    return InterlockedCompareExchange(&DlpCaptureImmutableCount, 0, 0) != 0;
+}
+static BOOLEAN DlpCaptureImmutableOwnFile(PFILE_OBJECT FileObject)
+{
+    ULONG i;
+    BOOLEAN own = FALSE;
+    if (FileObject == NULL || !DlpCaptureImmutableLeasesPresent() || KeGetCurrentIrql() > APC_LEVEL) return FALSE;
+    KeEnterCriticalRegion(); ExAcquirePushLockShared(&DlpCaptureImmutableLock);
+    for (i = 0; i < DLP_CAPTURE_IMMUTABLE_LIMIT; ++i) {
+        if (DlpCaptureImmutableTable[i].State != 0 &&
+            DlpCaptureImmutableTable[i].FileObject == FileObject) { own = TRUE; break; }
+    }
+    ExReleasePushLockShared(&DlpCaptureImmutableLock); KeLeaveCriticalRegion();
+    return own;
+}
+static VOID DlpCaptureImmutableClose(PDLP_CAPTURE_IMMUTABLE_LEASE Lease)
+{
+    /* No CaptureLock/table/stream lock is held across cleanup or close. Keep
+     * the table identity visible until FltClose completes so our cleanup path
+     * recognizes this kernel-owned file object and never re-enters the scanner. */
+    if (Lease->Handle != NULL) FltClose(Lease->Handle);
+    if (Lease->FileObject != NULL) ObDereferenceObject(Lease->FileObject);
+    if (Lease->Stream != NULL) {
+        InterlockedExchange(&Lease->Stream->CaptureImmutable, 0);
+        FltReleaseContext((PFLT_CONTEXT)Lease->Stream);
+    }
+    if (Lease->Instance != NULL) FltObjectDereference(Lease->Instance);
+    KeEnterCriticalRegion(); ExAcquirePushLockExclusive(&DlpCaptureImmutableLock);
+    RtlZeroMemory(Lease, sizeof(*Lease));
+    InterlockedDecrement(&DlpCaptureImmutableCount);
+    ExReleasePushLockExclusive(&DlpCaptureImmutableLock); KeLeaveCriticalRegion();
+}
+static VOID DlpCaptureImmutableReleaseAll(VOID)
+{
+    ULONG i;
+    KeEnterCriticalRegion(); ExAcquirePushLockExclusive(&DlpCaptureImmutableLifecycleLock);
+    DlpCaptureImmutableStopping = 1;
+    ExWaitForRundownProtectionRelease(&DlpCaptureImmutableRundown);
+    for (i = 0; i < DLP_CAPTURE_IMMUTABLE_LIMIT; ++i) {
+        if (DlpCaptureImmutableTable[i].State != 0) {
+            DlpCaptureImmutableTable[i].State = 3;
+            DlpCaptureImmutableClose(&DlpCaptureImmutableTable[i]);
+        }
+    }
+    ExReleasePushLockExclusive(&DlpCaptureImmutableLifecycleLock); KeLeaveCriticalRegion();
+}
+NTSTATUS DlpCaptureImmutableMaintenanceOff(VOID)
+{
+    ULONG i;
+    NTSTATUS status = STATUS_DEVICE_BUSY;
+    PAGED_CODE();
+    KeEnterCriticalRegion(); ExAcquirePushLockExclusive(&DlpCaptureImmutableLifecycleLock);
+    if (DlpCaptureImmutableStopping || gDlpData.CaptureMode != 0 ||
+        gDlpData.CaptureMaintenance == 0) goto done;
+    /* No CaptureLock is held across the wait or filesystem cleanup. The
+     * serialized maintenance flag refuses new admissions until our caller
+     * finishes durable publication. Existing requests release their rundown
+     * without acquiring this lifecycle lock. */
+    ExWaitForRundownProtectionRelease(&DlpCaptureImmutableRundown);
+    for (i = 0; i < DLP_CAPTURE_IMMUTABLE_LIMIT; ++i) {
+        if (DlpCaptureImmutableTable[i].State != 0) {
+            DlpCaptureImmutableTable[i].State = 3;
+            DlpCaptureImmutableClose(&DlpCaptureImmutableTable[i]);
+        }
+    }
+    ExReInitializeRundownProtection(&DlpCaptureImmutableRundown);
+    status = STATUS_SUCCESS;
+done:
+    ExReleasePushLockExclusive(&DlpCaptureImmutableLifecycleLock); KeLeaveCriticalRegion();
+    return status;
+}
+static VOID DlpCaptureImmutableReleaseInstance(PFLT_INSTANCE Instance)
+{
+    ULONG i;
+    PDLP_CAPTURE_IMMUTABLE_LEASE lease;
+    /* Coordinate with driver unload, which drains this rundown before it
+     * closes the remaining leases. Instance references do not prevent Filter
+     * Manager from calling InstanceTeardownComplete. */
+    if (!ExAcquireRundownProtection(&DlpCaptureImmutableRundown)) return;
+    for (i = 0; i < DLP_CAPTURE_IMMUTABLE_LIMIT; ++i) {
+        lease = NULL;
+        KeEnterCriticalRegion(); ExAcquirePushLockExclusive(&DlpCaptureImmutableLock);
+        if (DlpCaptureImmutableTable[i].State == 2 &&
+            DlpCaptureImmutableTable[i].Instance == Instance) {
+            lease = &DlpCaptureImmutableTable[i];
+            lease->State = 3;
+        }
+        ExReleasePushLockExclusive(&DlpCaptureImmutableLock); KeLeaveCriticalRegion();
+        if (lease != NULL) DlpCaptureImmutableClose(lease);
+    }
+    ExReleaseRundownProtection(&DlpCaptureImmutableRundown);
+}
+static BOOLEAN DlpCaptureTrustedIo(PFLT_CALLBACK_DATA Data, PCFLT_RELATED_OBJECTS Objects)
+{
+    LONG pid = (LONG)(ULONG_PTR)FltGetRequestorProcessId(Data);
+    LONG service = InterlockedCompareExchange(&gDlpData.ServicePid, 0, 0);
+    /* No agent, no gate (see DlpCaptureAgentAbsent): a persisted Enforce policy
+     * must not be able to deny the files Windows needs to start. */
+    BOOLEAN agentAbsent = DlpCaptureAgentAbsent(
+        (ULONG)InterlockedCompareExchange(&gDlpData.CaptureScope, 0, 0), service);
+    return Objects->FileObject == NULL ||
+        FlagOn(Objects->FileObject->Flags, FO_VOLUME_OPEN) || agentAbsent ||
+        pid == DLP_SYSTEM_PID || (service != 0 && pid == service) || DlpClassifyActive();
+}
+/* Create-time containment -- share exclusion, the immutable lease table and the
+ * reader grant book -- belongs to the directory scope alone.
+ *
+ * It has to classify before it knows whether a file matters, so it takes a
+ * lease on every eligible open and denies every open that is not a plain
+ * read-only FILE_OPEN. Bounded by a configured folder that is the point. Under
+ * the sensitivity scope "every eligible open" is every open on the machine:
+ * the fixed lease table would be exhausted by ordinary work and every
+ * write-intent open on the box would be denied at PreCreate. The sensitivity
+ * scope therefore enforces on the read path, where the classification is
+ * already known and the reader's windows are excluded before any byte is
+ * released -- the same place, and the same evidence, as every other channel. */
+static BOOLEAN DlpCaptureCreateContainment(VOID)
+{
+    return (ULONG)InterlockedCompareExchange(&gDlpData.CaptureScope, 0, 0) ==
+        DLP_CAPTURE_SCOPE_DIRECTORIES;
+}
+static ULONG DlpCaptureScope(PFLT_CALLBACK_DATA Data, BOOLEAN CacheOnly)
+{
+    PFLT_FILE_NAME_INFORMATION name = NULL;
+    ULONG i, mode = (ULONG)InterlockedCompareExchange(&gDlpData.CaptureMode, 0, 0);
+    BOOLEAN watched = FALSE;
+    NTSTATUS status;
+    if (mode == 0) return 0;
+    /* Sensitivity scope: every file is in scope and the classification decides,
+     * as on the USB, clipboard and network channels. No name resolution, so a
+     * file whose name cannot be resolved is covered rather than guessed at. */
+    if ((ULONG)InterlockedCompareExchange(&gDlpData.CaptureScope, 0, 0) ==
+            DLP_CAPTURE_SCOPE_SENSITIVITY)
+        return mode;
+    status = FltGetFileNameInformation(Data, FLT_FILE_NAME_NORMALIZED |
+        (CacheOnly ? FLT_FILE_NAME_QUERY_CACHE_ONLY : FLT_FILE_NAME_QUERY_DEFAULT), &name);
+    /* An unresolved scope is not permission to release bytes in Enforce. */
+    if (!NT_SUCCESS(status) || name == NULL) return mode;
+    KeEnterCriticalRegion(); ExAcquirePushLockShared(&gDlpData.CaptureLock);
+    mode = gDlpData.CaptureConfig.Mode;
+    for (i = 0; i < gDlpData.CaptureConfig.RootCount; ++i) {
+        UNICODE_STRING root;
+        RtlInitUnicodeString(&root, gDlpData.CaptureConfig.Roots[i]);
+        if (RtlPrefixUnicodeString(&root, &name->Name, TRUE) &&
+            (name->Name.Length == root.Length || name->Name.Buffer[root.Length / sizeof(WCHAR)] == L'\\')) {
+            watched = TRUE; break;
+        }
+    }
+    ExReleasePushLockShared(&gDlpData.CaptureLock); KeLeaveCriticalRegion();
+    FltReleaseFileNameInformation(name);
+    return watched ? mode : 0;
+}
+/* Catch writable views that predate capture activation/context creation. The
+ * MM query is a conservative rejection, NOT an atomic mapping lease. A clean
+ * activation boundary must still discard old section handles and views. */
+static BOOLEAN DlpCaptureMappedStateSafe(PFILE_OBJECT FileObject, PDLP_STREAM_CONTEXT ctx)
+{
+    KIRQL irql;
+    if (KeGetCurrentIrql() > APC_LEVEL || FileObject == NULL ||
+        FileObject->SectionObjectPointer == NULL) return FALSE;
+    if (MmDoesFileHaveUserWritableReferences(FileObject->SectionObjectPointer) == 0) return TRUE;
+    /* A mapped writer can change cache pages without a write IRP. Once seen,
+     * no verdict on this context can prove an immutable content interval. */
+    KeAcquireSpinLock(&ctx->InspectionLock, &irql);
+    InterlockedExchange(&ctx->WritableMapped, 1);
+    ctx->CaptureClassifiedClean = 0;
+    ctx->CaptureVerdict = DLP_EXFIL_UNKNOWN;
+    KeReleaseSpinLock(&ctx->InspectionLock, irql);
+    return FALSE;
+}
+static BOOLEAN DlpCaptureObjectImmutable(PCFLT_RELATED_OBJECTS Objects)
+{
+    PDLP_STREAM_CONTEXT stream = NULL;
+    BOOLEAN immutable = FALSE;
+    if (Objects->FileObject != NULL && KeGetCurrentIrql() <= APC_LEVEL &&
+        NT_SUCCESS(FltGetStreamContext(Objects->Instance, Objects->FileObject,
+            (PFLT_CONTEXT *)&stream)) && stream != NULL) {
+        immutable = InterlockedCompareExchange(&stream->CaptureImmutable, 0, 0) != 0;
+        FltReleaseContext((PFLT_CONTEXT)stream);
+    }
+    return immutable;
+}
+/* No classifier/IPC on section acquisition or unsafe nested I/O. Only a
+ * complete CLEAN result for the unchanged stream/current policy can pass.
+ * A positive classification is never a transferable capture-admission lease. */
+static LONG DlpCaptureStreamVerdict(PDLP_STREAM_CONTEXT ctx, PBOOLEAN Positive)
+{
+    KIRQL irql;
+    LONG result = DLP_EXFIL_UNKNOWN;
+    LONG64 generation = InterlockedCompareExchange64(&gDlpData.InspectionGeneration, 0, 0);
+    KeAcquireSpinLock(&ctx->InspectionLock, &irql);
+    if (ctx->CaptureImmutable == 2) {
+        if (DlpCaptureSnapshotReusable(ctx->CaptureImmutable, ctx->CaptureVerdict,
+                ctx->CaptureClassifiedClean, ctx->CapturePositive,
+                ctx->CaptureVersion, ctx->ContentVersion, ctx->CaptureEpoch,
+                InterlockedCompareExchange(&gDlpData.Epoch, 0, 0),
+                ctx->WritesInFlight, ctx->WritableMapped,
+                InterlockedCompareExchange(&gDlpData.InspectionPolicyBusy, 0, 0),
+                ctx->CaptureGeneration, generation,
+                InterlockedCompareExchange(&gDlpData.InspectionBusy, 0, 0))) {
+            result = ctx->CaptureVerdict;
+        }
+        if (Positive != NULL) *Positive = result == DLP_EXFIL_DENY;
+        KeReleaseSpinLock(&ctx->InspectionLock, irql);
+        return result;
+    }
+    if (ctx->CaptureVersion == ctx->ContentVersion &&
+        ctx->CaptureEpoch == InterlockedCompareExchange(&gDlpData.Epoch, 0, 0) &&
+        ctx->WritesInFlight == 0 && ctx->WritableMapped == 0 &&
+        ctx->CaptureGeneration == generation &&
+        InterlockedCompareExchange(&gDlpData.InspectionPolicyBusy, 0, 0) == 0 &&
+        InterlockedCompareExchange(&gDlpData.InspectionBusy, 0, 0) == 0) {
+        if (ctx->CaptureVerdict == DLP_EXFIL_DENY && ctx->CapturePositive != 0) {
+            result = DLP_EXFIL_DENY;
+            if (Positive != NULL) *Positive = TRUE;
+        } else if (DlpCaptureCleanReusable(ctx->CaptureVerdict, ctx->CaptureClassifiedClean,
+                ctx->CaptureVersion, ctx->ContentVersion, ctx->CaptureEpoch,
+                InterlockedCompareExchange(&gDlpData.Epoch, 0, 0),
+                ctx->WritesInFlight, ctx->WritableMapped,
+                InterlockedCompareExchange(&gDlpData.InspectionPolicyBusy, 0, 0),
+                ctx->CaptureGeneration, generation,
+                InterlockedCompareExchange(&gDlpData.InspectionBusy, 0, 0))) {
+            result = DLP_EXFIL_ALLOW;
+        }
+    }
+    if (generation != InterlockedCompareExchange64(&gDlpData.InspectionGeneration, 0, 0) ||
+        ctx->CaptureEpoch != InterlockedCompareExchange(&gDlpData.Epoch, 0, 0) ||
+        InterlockedCompareExchange(&gDlpData.InspectionBusy, 0, 0) != 0) {
+        result = DLP_EXFIL_UNKNOWN;
+        if (Positive != NULL) *Positive = FALSE;
+    }
+    KeReleaseSpinLock(&ctx->InspectionLock, irql);
+    return result;
+}
+static BOOLEAN DlpCaptureCachedAllow(PFLT_CALLBACK_DATA Data, PCFLT_RELATED_OBJECTS Objects)
+{
+    PDLP_STREAM_CONTEXT ctx = NULL;
+    BOOLEAN allow = FALSE;
+    LONG epoch = InterlockedCompareExchange(&gDlpData.Epoch, 0, 0);
+    if (gDlpData.CaptureMode == 0 || DlpCaptureTrustedIo(Data, Objects)) return TRUE;
+    if (gDlpData.CaptureMode == 1)
+        return epoch == InterlockedCompareExchange(&gDlpData.Epoch, 0, 0);
+    if (KeGetCurrentIrql() > APC_LEVEL) return FALSE;
+    /* No lease is taken outside the directory scope, so there is no committed
+     * immutable stream to require here. The read path holds the decision. */
+    if (!DlpCaptureCreateContainment() || DlpCaptureScope(Data, TRUE) != 2)
+        return epoch == InterlockedCompareExchange(&gDlpData.Epoch, 0, 0);
+    if (NT_SUCCESS(FltGetStreamContext(Objects->Instance, Objects->FileObject,
+            (PFLT_CONTEXT *)&ctx)) && ctx != NULL) {
+        allow = DlpCaptureMappedStateSafe(Objects->FileObject, ctx) &&
+            DlpCaptureStreamVerdict(ctx, NULL) == DLP_EXFIL_ALLOW;
+        FltReleaseContext((PFLT_CONTEXT)ctx);
+    }
+    return allow && epoch == InterlockedCompareExchange(&gDlpData.Epoch, 0, 0);
+}
+static BOOLEAN DlpCaptureObserve(PFLT_CALLBACK_DATA Data, PCFLT_RELATED_OBJECTS Objects)
+{
+    PFLT_FILE_NAME_INFORMATION name = NULL;
+    BOOLEAN positive = FALSE, block = FALSE;
+    ULONG mode, pid;
+    LONG epoch;
+    NTSTATUS status;
+    const UCHAR metadataHash[32] = {0};
+    if (gDlpData.CaptureMode == 0 || DlpCaptureTrustedIo(Data, Objects)) return TRUE;
+    epoch = InterlockedCompareExchange(&gDlpData.Epoch, 0, 0);
+    mode = DlpCaptureScope(Data, FALSE);
+    if (mode == 0) return epoch == InterlockedCompareExchange(&gDlpData.Epoch, 0, 0);
+    pid = (ULONG)(ULONG_PTR)FltGetRequestorProcessId(Data);
+    if (DlpExfilClassifyAndCache(Objects, Data, pid, &positive, DLP_REASON_CAPTURE_READ, NULL) == DLP_EXFIL_ALLOW) {
+        return epoch == InterlockedCompareExchange(&gDlpData.Epoch, 0, 0) &&
+            (mode != 2 || DlpCaptureCachedAllow(Data, Objects));
+    }
+    /* Not classified. The admin's selection decides, because under a
+     * machine-wide scope this covers every unclassifiable read on the box. A
+     * file that IS classified sensitive never reaches here. */
+    if (!positive)
+        return !DlpCaptureShouldDenyUnknown(mode,
+                   (ULONG)InterlockedCompareExchange(&gDlpData.CaptureUnknownAction, 0, 0)) &&
+            epoch == InterlockedCompareExchange(&gDlpData.Epoch, 0, 0);
+    status = FltGetFileNameInformation(Data, FLT_FILE_NAME_NORMALIZED | FLT_FILE_NAME_QUERY_DEFAULT, &name);
+    if (!NT_SUCCESS(status) || name == NULL)
+        return mode != 2 && epoch == InterlockedCompareExchange(&gDlpData.Epoch, 0, 0);
+    status = DlpQueryVerdict(&name->Name, 0, pid, NULL, 0, FALSE,
+        DLP_REASON_CAPTURE_OBSERVE, metadataHash, 0, FALSE, &block);
+    FltReleaseFileNameInformation(name);
+    return epoch == InterlockedCompareExchange(&gDlpData.Epoch, 0, 0) &&
+        (mode != 2 || (status == STATUS_SUCCESS && !block));
+}
+
+FLT_PREOP_CALLBACK_STATUS FLTAPI
+DlpPreCreate(_Inout_ PFLT_CALLBACK_DATA Data, _In_ PCFLT_RELATED_OBJECTS FltObjects,
+             _Flt_CompletionContext_Outptr_ PVOID *CompletionContext)
+{
+    ULONG access, options;
+    *CompletionContext = NULL;
+    if (gDlpData.CaptureMode != 2 || !DlpCaptureCreateContainment() ||
+            DlpCaptureTrustedIo(Data, FltObjects))
+        return FLT_PREOP_SUCCESS_WITH_CALLBACK;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || IoGetTopLevelIrp() != NULL) {
+        Data->IoStatus.Status = STATUS_ACCESS_DENIED; Data->IoStatus.Information = 0;
+        return FLT_PREOP_COMPLETE;
+    }
+    if (DlpCaptureScope(Data, FALSE) != 2) return FLT_PREOP_SUCCESS_WITH_CALLBACK;
+    options = Data->Iopb->Parameters.Create.Options;
+    if (FlagOn(options, FILE_DIRECTORY_FILE)) return FLT_PREOP_SUCCESS_WITH_CALLBACK;
+    if (Data->Iopb->Parameters.Create.SecurityContext == NULL) goto deny;
+    access = Data->Iopb->Parameters.Create.SecurityContext->DesiredAccess;
+    if ((access & (FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_EXECUTE |
+            GENERIC_READ | GENERIC_WRITE | GENERIC_ALL | MAXIMUM_ALLOWED | DELETE |
+            FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES | WRITE_DAC | WRITE_OWNER)) == 0 &&
+        (options >> 24) == FILE_OPEN && !FlagOn(options, FILE_DELETE_ON_CLOSE))
+        return FLT_PREOP_SUCCESS_WITH_CALLBACK; /* metadata only: no bytes or mappings */
+    if (!DlpCaptureReadOnlyOpenValid(access, options, Data->Iopb->Parameters.Create.ShareAccess)) goto deny;
+    *CompletionContext = (PVOID)(ULONG_PTR)1; /* eligible, still unadmitted */
+    return FLT_PREOP_SUCCESS_WITH_CALLBACK;
+deny:
+    Data->IoStatus.Status = STATUS_ACCESS_DENIED; Data->IoStatus.Information = 0;
+    return FLT_PREOP_COMPLETE;
+}
+
+static NTSTATUS DlpCaptureImmutableBegin(PCFLT_RELATED_OBJECTS Objects,
+    PFLT_CALLBACK_DATA Data, LONG Epoch, PDLP_STREAM_CONTEXT *Stream,
+    PDLP_CAPTURE_IMMUTABLE_LEASE *Lease, PBOOLEAN NewLease)
+{
+    NTSTATUS status;
+    PDLP_STREAM_CONTEXT ctx = NULL, prior = NULL, same = NULL;
+    PDLP_INSTANCE_CONTEXT instance = NULL;
+    PFLT_FILE_NAME_INFORMATION name = NULL;
+    OBJECT_ATTRIBUTES attributes;
+    IO_STATUS_BLOCK io;
+    FILE_STANDARD_INFORMATION info;
+    ULONG i, freeIndex = DLP_CAPTURE_IMMUTABLE_LIMIT;
+    KIRQL irql;
+    *Stream = NULL; *Lease = NULL; *NewLease = FALSE;
+    if (FlagOn(Objects->FileObject->Flags, FO_NO_INTERMEDIATE_BUFFERING)) return STATUS_NOT_SUPPORTED;
+    status = FltGetInstanceContext(Objects->Instance, (PFLT_CONTEXT *)&instance);
+    if (!NT_SUCCESS(status) || instance == NULL) return STATUS_NOT_SUPPORTED;
+    i = instance->CaptureImmutableSupported;
+    FltReleaseContext((PFLT_CONTEXT)instance);
+    if (i == 0) return STATUS_NOT_SUPPORTED;
+    status = FltGetStreamContext(Objects->Instance, Objects->FileObject, (PFLT_CONTEXT *)&ctx);
+    if (!NT_SUCCESS(status)) {
+        status = FltAllocateContext(gDlpData.Filter, FLT_STREAM_CONTEXT, sizeof(*ctx),
+            NonPagedPoolNx, (PFLT_CONTEXT *)&ctx);
+        if (!NT_SUCCESS(status)) return status;
+        RtlZeroMemory(ctx, sizeof(*ctx));
+        KeInitializeSpinLock(&ctx->InspectionLock);
+        status = FltSetStreamContext(Objects->Instance, Objects->FileObject,
+            FLT_SET_CONTEXT_KEEP_IF_EXISTS, (PFLT_CONTEXT)ctx, (PFLT_CONTEXT *)&prior);
+        if (status == STATUS_FLT_CONTEXT_ALREADY_DEFINED && prior != NULL) {
+            FltReleaseContext((PFLT_CONTEXT)ctx); ctx = prior;
+        } else if (!NT_SUCCESS(status)) {
+            FltReleaseContext((PFLT_CONTEXT)ctx);
+            return status;
+        }
+    }
+    if (ctx == NULL) return STATUS_NOT_SUPPORTED;
+    *Stream = ctx;
+    KeEnterCriticalRegion(); ExAcquirePushLockShared(&gDlpData.CaptureLock);
+    if (gDlpData.CaptureMode != 2 || gDlpData.CaptureMaintenance != 0 || Epoch != gDlpData.Epoch) {
+        ExReleasePushLockShared(&gDlpData.CaptureLock); KeLeaveCriticalRegion();
+        return STATUS_RETRY;
+    }
+    ExAcquirePushLockExclusive(&DlpCaptureImmutableLock);
+    for (i = 0; i < DLP_CAPTURE_IMMUTABLE_LIMIT; ++i) {
+        if (DlpCaptureImmutableTable[i].State == 0) { freeIndex = i; continue; }
+        if (DlpCaptureImmutableTable[i].Stream == ctx) {
+            status = DlpCaptureImmutableTable[i].State == 2 ? STATUS_SUCCESS : STATUS_RETRY;
+            if (NT_SUCCESS(status)) *Lease = &DlpCaptureImmutableTable[i];
+            goto reserved;
+        }
+    }
+    status = STATUS_INSUFFICIENT_RESOURCES;
+    if (freeIndex == DLP_CAPTURE_IMMUTABLE_LIMIT) goto reserved;
+    KeAcquireSpinLock(&ctx->InspectionLock, &irql);
+    if (ctx->WritesInFlight != 0 || ctx->WritableMapped != 0) {
+        KeReleaseSpinLock(&ctx->InspectionLock, irql);
+        status = STATUS_ACCESS_DENIED; goto reserved;
+    }
+    InterlockedExchange(&ctx->CaptureImmutable, 1);
+    KeReleaseSpinLock(&ctx->InspectionLock, irql);
+    *Lease = &DlpCaptureImmutableTable[freeIndex];
+    (*Lease)->State = 1;
+    (*Lease)->Stream = ctx;
+    FltReferenceContext((PFLT_CONTEXT)ctx);
+    InterlockedIncrement(&DlpCaptureImmutableCount);
+    *NewLease = TRUE;
+    status = STATUS_SUCCESS;
+reserved:
+    ExReleasePushLockExclusive(&DlpCaptureImmutableLock);
+    ExReleasePushLockShared(&gDlpData.CaptureLock); KeLeaveCriticalRegion();
+    if (!NT_SUCCESS(status) || !*NewLease) return status;
+    status = FltObjectReference(Objects->Instance);
+    if (!NT_SUCCESS(status)) return status;
+    (*Lease)->Instance = Objects->Instance;
+    status = FltGetFileNameInformation(Data, FLT_FILE_NAME_NORMALIZED | FLT_FILE_NAME_QUERY_DEFAULT, &name);
+    if (!NT_SUCCESS(status) || name == NULL) return STATUS_OBJECT_NAME_NOT_FOUND;
+    InitializeObjectAttributes(&attributes, &name->Name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
+        NULL, NULL);
+    /* A real kernel HANDLE, retained beyond user cleanup, owns share exclusion.
+     * Never ignore sharing checks or reuse a path-only classification. */
+    status = FltCreateFileEx2(gDlpData.Filter, Objects->Instance, &(*Lease)->Handle,
+        &(*Lease)->FileObject, FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        &attributes, &io, NULL, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_OPEN,
+        FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0, 0, NULL);
+    FltReleaseFileNameInformation(name);
+    if (!NT_SUCCESS(status)) return status;
+    status = FltGetStreamContext(Objects->Instance, (*Lease)->FileObject, (PFLT_CONTEXT *)&same);
+    if (!NT_SUCCESS(status) || same == NULL) return STATUS_NOT_SUPPORTED;
+    i = same == ctx;
+    FltReleaseContext((PFLT_CONTEXT)same);
+    if (i == 0) return STATUS_FILE_INVALID;
+    RtlZeroMemory(&info, sizeof(info));
+    status = FltQueryInformationFile(Objects->Instance, (*Lease)->FileObject,
+        &info, sizeof(info), FileStandardInformation, NULL);
+    if (!NT_SUCCESS(status) || info.Directory || info.DeletePending || info.NumberOfLinks != 1 ||
+        !DlpCaptureMappedStateSafe((*Lease)->FileObject, ctx)) return STATUS_ACCESS_DENIED;
+    /* Share exclusion has removed all user write sources. Persist older
+     * dirty cache pages before classifying the immutable contents; ordinary
+     * edits stay denied, but paging writeback must remain possible. */
+    status = FltFlushBuffers(Objects->Instance, (*Lease)->FileObject);
+    if (!NT_SUCCESS(status)) return status;
+    return STATUS_SUCCESS;
+}
+
 FLT_POSTOP_CALLBACK_STATUS FLTAPI
-DlpPostCreate(_Inout_ PFLT_CALLBACK_DATA Data,
+DlpPostCreate(_Inout_ PFLT_CALLBACK_DATA Data, _In_ PCFLT_RELATED_OBJECTS FltObjects,
+              _In_opt_ PVOID CompletionContext, _In_ FLT_POST_OPERATION_FLAGS Flags)
+{
+    NTSTATUS status = STATUS_ACCESS_DENIED;
+    PDLP_STREAM_CONTEXT stream = NULL;
+    PDLP_HANDLE_CONTEXT handle = NULL;
+    PDLP_CAPTURE_IMMUTABLE_LEASE lease = NULL;
+    DLP_CAPTURE_GRANT_TOKEN grant = {0};
+    BOOLEAN newLease = FALSE, reserved = FALSE, admitted = FALSE, directory = FALSE;
+    PEPROCESS reader;
+    LONG epoch, verdict;
+    if (FlagOn(Flags, FLTFL_POST_OPERATION_DRAINING) ||
+        !NT_SUCCESS(Data->IoStatus.Status) || Data->IoStatus.Status == STATUS_REPARSE)
+        return FLT_POSTOP_FINISHED_PROCESSING;
+    /* DlpPostCreatePolicy carries the sensitivity scope: its DlpCaptureObserve
+     * call is the round trip that has the agent exclude this reader's windows
+     * before any byte is released, and it fails the open closed if that cannot
+     * be verified. No lease, no grant and no managed-session proof. */
+    if (gDlpData.CaptureMode != 2 || !DlpCaptureCreateContainment() ||
+            DlpCaptureTrustedIo(Data, FltObjects))
+        return DlpPostCreatePolicy(Data, FltObjects, CompletionContext, Flags);
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || IoGetTopLevelIrp() != NULL) goto deny;
+    if (DlpCaptureScope(Data, FALSE) != 2 && !DlpCaptureObjectImmutable(FltObjects))
+        return DlpPostCreatePolicy(Data, FltObjects, CompletionContext, Flags);
+    if (NT_SUCCESS(FltIsDirectory(FltObjects->FileObject, FltObjects->Instance, &directory)) && directory)
+        return DlpPostCreatePolicy(Data, FltObjects, CompletionContext, Flags);
+    if (Data->Iopb->Parameters.Create.SecurityContext == NULL) goto deny;
+    if ((Data->Iopb->Parameters.Create.SecurityContext->DesiredAccess &
+            (FILE_READ_DATA | FILE_EXECUTE | GENERIC_READ | GENERIC_ALL | MAXIMUM_ALLOWED)) == 0)
+        return DlpPostCreatePolicy(Data, FltObjects, CompletionContext, Flags);
+    if (CompletionContext != (PVOID)(ULONG_PTR)1 ||
+        !DlpCaptureReadOnlyOpenValid(Data->Iopb->Parameters.Create.SecurityContext->DesiredAccess,
+            Data->Iopb->Parameters.Create.Options, Data->Iopb->Parameters.Create.ShareAccess)) goto deny;
+    reader = FltGetRequestorProcess(Data);
+    epoch = InterlockedCompareExchange(&gDlpData.Epoch, 0, 0);
+    /* Explicit fresh-domain evidence is mandatory even for clean mappings.
+     * Existing handles/views cannot silently become covered by a policy ACK. */
+    if (reader == NULL || !DlpCaptureActivationReady(reader, (ULONG)epoch)) goto deny;
+    if (!ExAcquireRundownProtection(&DlpCaptureImmutableRundown)) goto deny;
+    status = DlpCaptureImmutableBegin(FltObjects, Data, epoch, &stream, &lease, &newLease);
+    if (!NT_SUCCESS(status)) goto release;
+    (VOID)DlpPostCreatePolicy(Data, FltObjects, CompletionContext, Flags);
+    if (!NT_SUCCESS(Data->IoStatus.Status)) goto release;
+    verdict = DlpCaptureStreamVerdict(stream, NULL);
+    if (verdict != DLP_EXFIL_ALLOW && verdict != DLP_EXFIL_DENY) goto release;
+    status = FltGetStreamHandleContext(FltObjects->Instance, FltObjects->FileObject, (PFLT_CONTEXT *)&handle);
+    if (!NT_SUCCESS(status)) {
+        status = FltAllocateContext(gDlpData.Filter, FLT_STREAMHANDLE_CONTEXT, sizeof(*handle),
+            NonPagedPoolNx, (PFLT_CONTEXT *)&handle);
+        if (!NT_SUCCESS(status)) goto release;
+        RtlZeroMemory(handle, sizeof(*handle));
+        status = FltSetStreamHandleContext(FltObjects->Instance, FltObjects->FileObject,
+            FLT_SET_CONTEXT_KEEP_IF_EXISTS, (PFLT_CONTEXT)handle, NULL);
+        if (!NT_SUCCESS(status)) goto release;
+    }
+    if (verdict == DLP_EXFIL_DENY) {
+        status = DlpCaptureGrantAcquire(reader, (ULONG)epoch, &grant);
+        if (!NT_SUCCESS(status)) goto release;
+        reserved = TRUE;
+    }
+    KeEnterCriticalRegion(); ExAcquirePushLockShared(&gDlpData.CaptureLock);
+    if (gDlpData.CaptureMode == 2 && gDlpData.CaptureMaintenance == 0 && epoch == gDlpData.Epoch &&
+        DlpCaptureActivationReady(reader, (ULONG)epoch) &&
+        DlpCaptureStreamVerdict(stream, NULL) == verdict && stream->CaptureImmutable != 0) {
+        status = reserved ? DlpCaptureGrantCommit(&grant, reader, (ULONG)epoch) : STATUS_SUCCESS;
+        if (NT_SUCCESS(status)) {
+            reserved = FALSE;
+            handle->CaptureReaderPid = (ULONG)(ULONG_PTR)PsGetProcessId(reader);
+            handle->CaptureReaderCreated = (ULONGLONG)PsGetProcessCreateTimeQuadPart(reader);
+            handle->CaptureReaderSession = PsGetProcessSessionId(reader);
+            handle->CaptureOpenEpoch = epoch;
+            ExAcquirePushLockExclusive(&DlpCaptureImmutableLock);
+            lease->State = 2;
+            InterlockedExchange(&stream->CaptureImmutable, 2);
+            ExReleasePushLockExclusive(&DlpCaptureImmutableLock);
+            InterlockedExchange(&handle->CaptureAdmitted, 1);
+            admitted = TRUE;
+        }
+    }
+    ExReleasePushLockShared(&gDlpData.CaptureLock); KeLeaveCriticalRegion();
+release:
+    if (reserved) DlpCaptureGrantCancel(&grant);
+    if (handle != NULL) FltReleaseContext((PFLT_CONTEXT)handle);
+    if (!admitted && newLease && lease != NULL) {
+        KeEnterCriticalRegion(); ExAcquirePushLockExclusive(&DlpCaptureImmutableLock);
+        lease->State = 3;
+        ExReleasePushLockExclusive(&DlpCaptureImmutableLock); KeLeaveCriticalRegion();
+        DlpCaptureImmutableClose(lease);
+    }
+    if (stream != NULL) FltReleaseContext((PFLT_CONTEXT)stream);
+    ExReleaseRundownProtection(&DlpCaptureImmutableRundown);
+    if (admitted || !NT_SUCCESS(Data->IoStatus.Status)) return FLT_POSTOP_FINISHED_PROCESSING;
+deny:
+    FltCancelFileOpen(FltObjects->Instance, FltObjects->FileObject);
+    Data->IoStatus.Status = STATUS_ACCESS_DENIED; Data->IoStatus.Information = 0;
+    return FLT_POSTOP_FINISHED_PROCESSING;
+}
+
+static FLT_POSTOP_CALLBACK_STATUS FLTAPI
+DlpPostCreatePolicy(_Inout_ PFLT_CALLBACK_DATA Data,
               _In_ PCFLT_RELATED_OBJECTS FltObjects,
               _In_opt_ PVOID CompletionContext,
               _In_ FLT_POST_OPERATION_FLAGS Flags)
@@ -786,10 +1453,30 @@ DlpPostCreate(_Inout_ PFLT_CALLBACK_DATA Data,
         return FLT_POSTOP_FINISHED_PROCESSING;
     }
 
+    /* Supersede/overwrite can truncate without IRP_MJ_WRITE or SET_INFORMATION.
+     * Invalidate before the service/system skip and before checking read grants. */
+    if ((Data->IoStatus.Information == FILE_OVERWRITTEN || Data->IoStatus.Information == FILE_SUPERSEDED) &&
+        KeGetCurrentIrql() <= APC_LEVEL && FltObjects->FileObject != NULL &&
+        NT_SUCCESS(FltGetStreamContext(FltObjects->Instance, FltObjects->FileObject,
+            (PFLT_CONTEXT *)&ctx)) && ctx != NULL) {
+        DlpInvalidateStream(ctx);
+        InterlockedExchange(&ctx->Dirty, 1);
+        InterlockedExchange(&ctx->Inspected, 0);
+        FltReleaseContext((PFLT_CONTEXT)ctx); ctx = NULL;
+    }
+
     /* Item 1: single top-of-callback gate (self-skip / paging / FileObject /
      * IRQL / re-entrancy). Same discipline as the up-call sites so the bypass
      * logic cannot drift between callbacks. */
     if (DlpShouldSkip(Data, FltObjects)) {
+        if (Data->Iopb->Parameters.Create.SecurityContext != NULL &&
+            (Data->Iopb->Parameters.Create.SecurityContext->DesiredAccess &
+                (FILE_READ_DATA | FILE_EXECUTE | GENERIC_READ | GENERIC_ALL | MAXIMUM_ALLOWED)) != 0 &&
+            !DlpCaptureCachedAllow(Data, FltObjects)) {
+            FltCancelFileOpen(FltObjects->Instance, FltObjects->FileObject);
+            Data->IoStatus.Status = STATUS_ACCESS_DENIED;
+            Data->IoStatus.Information = 0;
+        }
         return FLT_POSTOP_FINISHED_PROCESSING;
     }
 
@@ -800,7 +1487,37 @@ DlpPostCreate(_Inout_ PFLT_CALLBACK_DATA Data,
     }
 
     desiredAccess = Data->Iopb->Parameters.Create.SecurityContext->DesiredAccess;
+    if((desiredAccess & (FILE_READ_DATA|FILE_EXECUTE|GENERIC_READ|GENERIC_ALL|MAXIMUM_ALLOWED))!=0 &&
+        !DlpCaptureObserve(Data,FltObjects)){
+        FltCancelFileOpen(FltObjects->Instance,FltObjects->FileObject);
+        Data->IoStatus.Status=STATUS_ACCESS_DENIED;Data->IoStatus.Information=0;return FLT_POSTOP_FINISHED_PROCESSING;
+    }
     readReason = DlpReadReason(Data);
+
+    /* Separately enabled remote scope overrides even an approved local reader.
+     * Do not mutate the legacy reader list or its unknown/failure settings. */
+    if ((desiredAccess & (FILE_READ_DATA | FILE_EXECUTE | GENERIC_READ | GENERIC_ALL | MAXIMUM_ALLOWED)) != 0) {
+        ULONG unknownAction;
+        ULONG remoteMode = DlpRemoteScopeMode(Data, FALSE, &unknownAction);
+        if (remoteMode != DLP_REMOTE_OFF) {
+            ULONG remotePid = (ULONG)(ULONG_PTR)FltGetRequestorProcessId(Data);
+            BOOLEAN positive = FALSE;
+            BOOLEAN reported = FALSE;
+            ULONG remoteReason = remoteMode == DLP_REMOTE_AUDIT ? DLP_REASON_REMOTE_AUDIT : DLP_REASON_REMOTE_READ;
+            if (DlpExfilClassifyAndCache(FltObjects, Data, remotePid, &positive, remoteReason, &reported) == DLP_EXFIL_DENY) {
+                BOOLEAN deny = DlpRemoteShouldDeny(remoteMode, unknownAction, positive);
+                DlpAuditRead(FltObjects, remotePid, !deny ?
+                    (positive ? DLP_REASON_REMOTE_WOULD_SENSITIVE : DLP_REASON_REMOTE_WOULD_UNKNOWN) :
+                    (positive ? DLP_REASON_REMOTE_DENY_SENSITIVE : DLP_REASON_REMOTE_DENY_UNKNOWN), reported);
+                if (deny) {
+                    FltCancelFileOpen(FltObjects->Instance, FltObjects->FileObject);
+                    Data->IoStatus.Status = STATUS_ACCESS_DENIED;
+                    Data->IoStatus.Information = 0;
+                    return FLT_POSTOP_FINISHED_PROCESSING;
+                }
+            }
+        }
+    }
 
     /* Open-time read-deny (exfil channel). An untrusted process opening an
      * in-scope SENSITIVE file for read is denied the OPEN itself
@@ -820,7 +1537,7 @@ DlpPostCreate(_Inout_ PFLT_CALLBACK_DATA Data,
         /* The classify runs in BOTH monitor and enforce (its up-call is what raises
          * the would-block / block incident); only ENFORCE cancels the open. */
         if ((readReason == DLP_REASON_BLUETOOTH || DlpExfilLookup(exfilPid) || DlpSessionIsRemote(Data)) &&
-            DlpExfilClassifyAndCache(FltObjects, Data, exfilPid, &positive, readReason) == DLP_EXFIL_DENY &&
+            DlpExfilClassifyAndCache(FltObjects, Data, exfilPid, &positive, readReason, NULL) == DLP_EXFIL_DENY &&
             positive &&
             DlpReadMode(readReason) == DLP_EXFILREAD_ENABLED) {
             /* Cancel the OPEN only on a POSITIVE sensitive match — never on the
@@ -860,7 +1577,13 @@ DlpPostCreate(_Inout_ PFLT_CALLBACK_DATA Data,
         ctx->BluetoothPositive = 0;
         ctx->BluetoothEpoch = 0;
         ctx->ExfilVerdict = DLP_EXFIL_UNKNOWN;   /* contexts are NOT zeroed by FltMgr */
+        ctx->RemoteVerdict = DLP_EXFIL_UNKNOWN; ctx->RemotePositive = 0;
+        ctx->RemoteEpoch = 0; ctx->RemoteClassifiedClean = 0;
+        ctx->CaptureVerdict = DLP_EXFIL_UNKNOWN; ctx->CapturePositive = 0;
+        ctx->CaptureEpoch = 0; ctx->CaptureVersion = 0; ctx->CaptureClassifiedClean = 0; ctx->CaptureGeneration = 0; ctx->CaptureImmutable = 0;
         ctx->WriteEvicted = 0;
+                KeInitializeSpinLock(&ctx->InspectionLock); RtlZeroMemory(&ctx->Inspection, sizeof(ctx->Inspection));
+                ctx->ContentVersion = 0; ctx->VerdictVersion = 0; ctx->WritesInFlight = 0; ctx->WritableMapped = 0; ctx->NativeUnknownKind = 0; ctx->NativeUnknownVersion = 0; ctx->NativeUnknownEpoch = 0;
         ctx->ExfilPositive = 0;
 
         status = FltSetStreamContext(FltObjects->Instance, FltObjects->FileObject,
@@ -883,74 +1606,78 @@ DlpPostCreate(_Inout_ PFLT_CALLBACK_DATA Data,
 /* ------------------------------------------------------------------------- *
  *  IRP_MJ_WRITE (pre) -- mark the stream dirty; do NOT scan here            *
  * ------------------------------------------------------------------------- */
+static VOID
+DlpInvalidateStream(_Inout_ PDLP_STREAM_CONTEXT Ctx)
+{
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&Ctx->InspectionLock, &oldIrql);
+    InterlockedIncrement(&Ctx->ContentVersion);
+    Ctx->Inspection.Valid = 0;
+    Ctx->CaptureVerdict = DLP_EXFIL_UNKNOWN;
+    Ctx->CapturePositive = 0;
+    Ctx->CaptureClassifiedClean = 0;
+    KeReleaseSpinLock(&Ctx->InspectionLock, oldIrql);
+    InterlockedExchange(&Ctx->NativeUnknownKind, 0);
+    InterlockedExchange(&Ctx->ExfilVerdict, DLP_EXFIL_UNKNOWN);
+    InterlockedExchange(&Ctx->RemoteVerdict, DLP_EXFIL_UNKNOWN);
+    InterlockedExchange(&Ctx->RemotePositive, 0);
+    InterlockedExchange(&Ctx->RemoteClassifiedClean, 0);
+    InterlockedExchange(&Ctx->ExfilPositive, 0);
+    InterlockedExchange(&Ctx->BluetoothVerdict, DLP_EXFIL_UNKNOWN);
+    InterlockedExchange(&Ctx->BluetoothPositive, 0);
+}
+
 FLT_PREOP_CALLBACK_STATUS FLTAPI
 DlpPreWrite(_Inout_ PFLT_CALLBACK_DATA Data,
             _In_ PCFLT_RELATED_OBJECTS FltObjects,
             _Flt_CompletionContext_Outptr_ PVOID *CompletionContext)
 {
     PDLP_STREAM_CONTEXT ctx = NULL;
-    NTSTATUS status;
-
-    UNREFERENCED_PARAMETER(CompletionContext);
-
-    /* Paging writes must evict Bluetooth verdicts too. No up-call or name
-     * query here; FltGetStreamContext is legal through APC_LEVEL. */
+    *CompletionContext = NULL;
+    // Paging writes and trusted/service writes mutate the same data. Invalidate
+    // both before and after the actual operation; no FS calls or IPC in post-op.
     if (KeGetCurrentIrql() <= APC_LEVEL && FltObjects->FileObject != NULL &&
         NT_SUCCESS(FltGetStreamContext(FltObjects->Instance, FltObjects->FileObject,
-                                      (PFLT_CONTEXT *)&ctx)) && ctx != NULL) {
-        InterlockedExchange(&ctx->BluetoothVerdict, DLP_EXFIL_UNKNOWN);
-        InterlockedExchange(&ctx->BluetoothPositive, 0);
-        FltReleaseContext((PFLT_CONTEXT)ctx);
-        ctx = NULL;
-    }
-
-    /* Item 1: single top-of-callback gate. */
-    if (DlpShouldSkip(Data, FltObjects)) {
-        return FLT_PREOP_SUCCESS_NO_CALLBACK;
-    }
-
-    status = FltGetStreamContext(FltObjects->Instance, FltObjects->FileObject,
-                                 (PFLT_CONTEXT *)&ctx);
-    if (NT_SUCCESS(status)) {
-        InterlockedExchange(&ctx->BluetoothVerdict, DLP_EXFIL_UNKNOWN);
-        InterlockedExchange(&ctx->BluetoothPositive, 0);
-        InterlockedExchange(&ctx->Dirty, 1);
-
-        /* Read-deny cache coherence: a CONTENT change must invalidate any cached
-         * read-deny verdict for this file, or a file cached CLEAN and then
-         * overwritten with sensitive content would keep sailing through. On the
-         * FIRST write to this stream since it was last classified (WriteEvicted
-         * 0->1; re-armed by the classifier), drop the stream verdict and evict the
-         * cross-open file-id caches so the next read re-classifies the new content.
-         * Gated once per write-burst so the file-id query is not paid per write;
-         * only when read-deny is enabled (when off, this is a no-op and DlpPreWrite
-         * behaves exactly as before). PASSIVE + non-paging is guaranteed by
-         * DlpShouldSkip above, so FltQueryInformationFile is safe here. */
-        if (gDlpData.ExfilReadBlockEnabled != DLP_EXFILREAD_DISABLED &&
-            InterlockedCompareExchange(&ctx->WriteEvicted, 1, 0) == 0) {
-            FILE_INTERNAL_INFORMATION intInfo;
-            ULONGLONG fileId = 0;
-            InterlockedExchange(&ctx->ExfilVerdict, DLP_EXFIL_UNKNOWN);
-            InterlockedExchange(&ctx->ExfilPositive, 0);  /* verdict gone -> no stale positive */
-            RtlZeroMemory(&intInfo, sizeof(intInfo));
-            if (NT_SUCCESS(FltQueryInformationFile(FltObjects->Instance,
-                    FltObjects->FileObject, &intInfo, sizeof(intInfo),
-                    FileInternalInformation, NULL))) {
-                fileId = (ULONGLONG)intInfo.IndexNumber.QuadPart;
-            }
-            if (fileId != 0) {
-                DlpSensFileRemove(fileId, 0);
-                DlpCleanFileRemove(fileId, 0);
-            }
+            (PFLT_CONTEXT *)&ctx)) && ctx != NULL) {
+        KIRQL immutableIrql;
+        KeAcquireSpinLock(&ctx->InspectionLock, &immutableIrql);
+        if (ctx->CaptureImmutable != 0) {
+            KeReleaseSpinLock(&ctx->InspectionLock, immutableIrql);
+            FltReleaseContext((PFLT_CONTEXT)ctx);
+            /* Cache Manager can still persist pages dirtied before the guard
+             * was acquired. With no writable handles/views, this is writeback
+             * of the same logical bytes, not a new edit. Denying it corrupts
+             * ordinary cache flushing. Kernel components are trusted here. */
+            if (FlagOn(Data->Iopb->IrpFlags, IRP_PAGING_IO | IRP_SYNCHRONOUS_PAGING_IO))
+                return FLT_PREOP_SUCCESS_NO_CALLBACK;
+            Data->IoStatus.Status = STATUS_ACCESS_DENIED; Data->IoStatus.Information = 0;
+            return FLT_PREOP_COMPLETE;
         }
-
-        FltReleaseContext((PFLT_CONTEXT)ctx);
+        InterlockedIncrement(&ctx->WritesInFlight);
+        KeReleaseSpinLock(&ctx->InspectionLock, immutableIrql);
+        DlpInvalidateStream(ctx);
+        InterlockedExchange(&ctx->Dirty, 1);
+        InterlockedExchange(&ctx->Inspected, 0);
+        *CompletionContext = ctx; // reference retained for post-op
+        return FLT_PREOP_SUCCESS_WITH_CALLBACK;
     }
-
-    /* We never need the post-op for a write. */
     return FLT_PREOP_SUCCESS_NO_CALLBACK;
 }
 
+FLT_POSTOP_CALLBACK_STATUS FLTAPI
+DlpPostWrite(_Inout_ PFLT_CALLBACK_DATA Data,
+             _In_ PCFLT_RELATED_OBJECTS FltObjects,
+             _In_opt_ PVOID CompletionContext, _In_ FLT_POST_OPERATION_FLAGS Flags)
+{
+    PDLP_STREAM_CONTEXT ctx = (PDLP_STREAM_CONTEXT)CompletionContext;
+    UNREFERENCED_PARAMETER(Data); UNREFERENCED_PARAMETER(FltObjects); UNREFERENCED_PARAMETER(Flags);
+    if (ctx != NULL) {
+        DlpInvalidateStream(ctx);
+        InterlockedDecrement(&ctx->WritesInFlight);
+        FltReleaseContext((PFLT_CONTEXT)ctx);
+    }
+    return FLT_POSTOP_FINISHED_PROCESSING;
+}
 
 /* ------------------------------------------------------------------------- *
  *  IRP_MJ_SET_INFORMATION (pre) -- catch rename INTO the removable volume   *
@@ -964,20 +1691,47 @@ DlpPreSetInformation(_Inout_ PFLT_CALLBACK_DATA Data,
     PDLP_STREAM_CONTEXT ctx = NULL;
     NTSTATUS status;
 
-    UNREFERENCED_PARAMETER(CompletionContext);
+    *CompletionContext = NULL;
 
-    /* Item 1: single top-of-callback gate. */
-    if (DlpShouldSkip(Data, FltObjects)) {
+    infoClass = Data->Iopb->Parameters.SetFileInformation.FileInformationClass;
+    /* Position, access times and other ordinary metadata do not change bytes
+     * or names. Invalidating on every seek defeats cross-open classification
+     * and makes whole-drive runtime reads continually re-enter the scanner. */
+    if (infoClass != FileAllocationInformation &&
+        infoClass != FileEndOfFileInformation &&
+        infoClass != FileValidDataLengthInformation &&
+        infoClass != FileRenameInformation && infoClass != FileRenameInformationEx &&
+        infoClass != FileRenameInformationBypassAccessCheck && infoClass != FileRenameInformationExBypassAccessCheck &&
+        infoClass != FileLinkInformation && infoClass != FileLinkInformationEx &&
+        infoClass != FileLinkInformationBypassAccessCheck && infoClass != FileLinkInformationExBypassAccessCheck &&
+        infoClass != FileShortNameInformation &&
+        infoClass != FileDispositionInformation && infoClass != FileDispositionInformationEx) {
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
 
-    if (NT_SUCCESS(FltGetStreamContext(FltObjects->Instance, FltObjects->FileObject,
+    if (KeGetCurrentIrql() <= APC_LEVEL && FltObjects->FileObject != NULL &&
+        NT_SUCCESS(FltGetStreamContext(FltObjects->Instance, FltObjects->FileObject,
             (PFLT_CONTEXT *)&ctx)) && ctx != NULL) {
+        KIRQL immutableIrql;
+        KeAcquireSpinLock(&ctx->InspectionLock, &immutableIrql);
+        if (ctx->CaptureImmutable != 0) {
+            KeReleaseSpinLock(&ctx->InspectionLock, immutableIrql);
+            FltReleaseContext((PFLT_CONTEXT)ctx);
+            Data->IoStatus.Status = STATUS_ACCESS_DENIED; Data->IoStatus.Information = 0;
+            return FLT_PREOP_COMPLETE;
+        }
+        InterlockedIncrement(&ctx->WritesInFlight);
+        KeReleaseSpinLock(&ctx->InspectionLock, immutableIrql);
+        DlpInvalidateStream(ctx);
         InterlockedExchange(&ctx->BluetoothVerdict, DLP_EXFIL_UNKNOWN);
         InterlockedExchange(&ctx->BluetoothPositive, 0);
-        FltReleaseContext((PFLT_CONTEXT)ctx);
+        InterlockedExchange(&ctx->ExfilVerdict, DLP_EXFIL_UNKNOWN);
+        InterlockedExchange(&ctx->ExfilPositive, 0);
+        *CompletionContext = ctx;
         ctx = NULL;
     }
+    if (DlpShouldSkip(Data, FltObjects)) return *CompletionContext != NULL ?
+        FLT_PREOP_SUCCESS_WITH_CALLBACK : FLT_PREOP_SUCCESS_NO_CALLBACK;
     infoClass = Data->Iopb->Parameters.SetFileInformation.FileInformationClass;
 
     /* A rename/move whose destination is on our (removable) instance means a
@@ -1002,7 +1756,13 @@ DlpPreSetInformation(_Inout_ PFLT_CALLBACK_DATA Data,
                 ctx->BluetoothPositive = 0;
                 ctx->BluetoothEpoch = 0;
                 ctx->ExfilVerdict = DLP_EXFIL_UNKNOWN;
+                ctx->RemoteVerdict = DLP_EXFIL_UNKNOWN; ctx->RemotePositive = 0;
+                ctx->RemoteEpoch = 0; ctx->RemoteClassifiedClean = 0;
+        ctx->CaptureVerdict = DLP_EXFIL_UNKNOWN; ctx->CapturePositive = 0;
+        ctx->CaptureEpoch = 0; ctx->CaptureVersion = 0; ctx->CaptureClassifiedClean = 0; ctx->CaptureGeneration = 0; ctx->CaptureImmutable = 0;
                 ctx->WriteEvicted = 0;
+                KeInitializeSpinLock(&ctx->InspectionLock); RtlZeroMemory(&ctx->Inspection, sizeof(ctx->Inspection));
+                ctx->ContentVersion = 0; ctx->VerdictVersion = 0; ctx->WritesInFlight = 0; ctx->WritableMapped = 0; ctx->NativeUnknownKind = 0; ctx->NativeUnknownVersion = 0; ctx->NativeUnknownEpoch = 0;
                 ctx->ExfilPositive = 0;
                 if (!NT_SUCCESS(FltSetStreamContext(
                         FltObjects->Instance, FltObjects->FileObject,
@@ -1025,7 +1785,7 @@ DlpPreSetInformation(_Inout_ PFLT_CALLBACK_DATA Data,
         }
     }
 
-    return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    return *CompletionContext != NULL ? FLT_PREOP_SUCCESS_WITH_CALLBACK : FLT_PREOP_SUCCESS_NO_CALLBACK;
 }
 
 
@@ -1043,6 +1803,8 @@ DlpPreCleanup(_Inout_ PFLT_CALLBACK_DATA Data,
     NTSTATUS status;
 
     UNREFERENCED_PARAMETER(CompletionContext);
+
+    if (DlpCaptureImmutableOwnFile(FltObjects->FileObject)) return FLT_PREOP_SUCCESS_NO_CALLBACK;
 
     /* Item 1: the single top-of-callback gate. Supersedes the old piecemeal
      * self-skip / paging / FileObject checks and ADDS the mandatory PASSIVE_LEVEL
@@ -1112,7 +1874,10 @@ DlpInspectStream(_Inout_ PFLT_CALLBACK_DATA Data,
     ULONG pid;
     PVOID content = NULL;
     ULONG contentBytes = 0;      /* bytes actually shipped to the service   */
-    BOOLEAN truncated = FALSE;   /* file was larger than the cap            */
+    BOOLEAN truncated = FALSE;
+    UCHAR fullHash[32] = {0};
+    ULONGLONG fullSize = 0;
+    BOOLEAN hashComplete = FALSE;   /* file was larger than the cap            */
 
     UNREFERENCED_PARAMETER(Ctx);
 
@@ -1154,7 +1919,7 @@ DlpInspectStream(_Inout_ PFLT_CALLBACK_DATA Data,
      * ships no content and fails-safe; it must NEVER crash. Factored into
      * DlpReadStreamContent (shared byte-for-byte with the read-deny classifier). */
     (VOID)DlpReadStreamContent(FltObjects->Instance, FltObjects->FileObject,
-                               &content, &contentBytes, &truncated);
+                               &content, &contentBytes, &truncated, fullHash, &fullSize, &hashComplete);
 
     /* Destination-aware write decision (bulletproof design, Phase 1).
      *
@@ -1180,13 +1945,13 @@ DlpInspectStream(_Inout_ PFLT_CALLBACK_DATA Data,
         NTSTATUS verdictStatus =
             DlpQueryVerdict(&nameInfo->Name, fileId, pid,
                             content, contentBytes, truncated,
-                            DLP_REASON_WRITE, &block);
+                            DLP_REASON_WRITE, fullHash, fullSize, hashComplete, &block);
         /* ONLY an exact STATUS_SUCCESS is a genuine verdict. STATUS_TIMEOUT and
          * other IPC failures are NT_SUCCESS-*severity* but mean "no verdict" -- so
          * NT_SUCCESS() would wrongly accept them. Match the read-deny discipline. */
         if (verdictStatus != STATUS_SUCCESS) {
             block = TRUE;   /* no genuine verdict (incl. timeout) -> fail-secure block */
-        } else if (block && contentBytes > 0 && content != NULL) {
+        } else if (block && !truncated && contentBytes > 0 && content != NULL) {
             UCHAR sha[DLP_SHA256_LEN];
             DlpComputeSha256((const UCHAR *)content, contentBytes, sha);
             DlpBadHashInsert(sha);   /* seed the READ-deny fast path only */
@@ -1595,7 +2360,9 @@ DlpReadStreamContent(_In_ PFLT_INSTANCE Instance,
                      _In_ PFILE_OBJECT FileObject,
                      _Outptr_result_maybenull_ PVOID *Buffer,
                      _Out_ PULONG Length,
-                     _Out_ PBOOLEAN Truncated)
+                     _Out_ PBOOLEAN Truncated,
+                     _Out_writes_(32) UCHAR *FullHash,
+                     _Out_ PULONGLONG FullSize, _Out_ PBOOLEAN HashComplete)
 {
     NTSTATUS status;
     FILE_STANDARD_INFORMATION stdInfo;
@@ -1608,6 +2375,8 @@ DlpReadStreamContent(_In_ PFLT_INSTANCE Instance,
     *Buffer = NULL;
     *Length = 0;
     *Truncated = FALSE;
+    *FullSize = 0; *HashComplete = FALSE;
+    RtlZeroMemory(FullHash, 32);
 
     /* Stream size. A failed query fails-safe (no content). */
     RtlZeroMemory(&stdInfo, sizeof(stdInfo));
@@ -1624,6 +2393,7 @@ DlpReadStreamContent(_In_ PFLT_INSTANCE Instance,
         return STATUS_SUCCESS;
     }
     fileSize = (ULONGLONG)stdInfo.EndOfFile.QuadPart;
+    *FullSize = fileSize;
 
     if (fileSize > DLP_MAX_CONTENT) {
         readLen = DLP_MAX_CONTENT;
@@ -1653,6 +2423,33 @@ DlpReadStreamContent(_In_ PFLT_INSTANCE Instance,
         return status;                     /* no leak on the error path */
     }
 
+    /* A whole-file hash lets the read consumer find exactly the prediction
+     * computed by the at-rest walker, including containers larger than 4 MiB.
+     * Bound I/O to 64 MiB and reuse a 64 KiB scratch buffer, not a file-sized
+     * allocation. A missing tail/hash remains unknown. */
+    if (fileSize <= 64ULL * 1024 * 1024 && bytesRead == readLen) {
+        DLP_SHA256_CTX hash;
+        PVOID scratch = NULL;
+        ULONGLONG position = bytesRead;
+        DlpSha256Init(&hash);
+        DlpSha256Update(&hash, (const UCHAR *)buf, bytesRead);
+        if (position < fileSize) {
+#pragma warning(suppress: 4996)
+            scratch = ExAllocatePoolWithTag(NonPagedPoolNx, 64 * 1024, DLP_GENERAL_TAG);
+        }
+        while (scratch != NULL && position < fileSize) {
+            ULONG got = 0;
+            ULONG wanted = (ULONG)min(64 * 1024ULL, fileSize - position);
+            offset.QuadPart = (LONGLONG)position;
+            status = FltReadFile(Instance, FileObject, &offset, wanted, scratch,
+                FLTFL_IO_OPERATION_DO_NOT_UPDATE_BYTE_OFFSET, &got, NULL, NULL);
+            if (!NT_SUCCESS(status) || got != wanted) break;
+            DlpSha256Update(&hash, (const UCHAR *)scratch, got);
+            position += got;
+        }
+        if (scratch != NULL) ExFreePoolWithTag(scratch, DLP_GENERAL_TAG);
+        if (position == fileSize) { DlpSha256Final(&hash, FullHash); *HashComplete = TRUE; }
+    }
     *Buffer = buf;
     *Length = bytesRead;
     return STATUS_SUCCESS;
@@ -1673,23 +2470,55 @@ DlpExfilLookup(_In_ ULONG Pid)
     BOOLEAN found = FALSE;
     LONG epoch;
     ULONG i;
+    ULONGLONG created = 0;
+    PEPROCESS process = NULL;
+    BOOLEAN allowlist;
 
     if (Pid == 0) {
         return FALSE;                      /* PID 0 is never an exfil channel   */
     }
 
+    if (NT_SUCCESS(PsLookupProcessByProcessId((HANDLE)(ULONG_PTR)Pid, &process))) {
+        created = (ULONGLONG)PsGetProcessCreateTimeQuadPart(process);
+        ObDereferenceObject(process);
+    }
+
     KeAcquireSpinLock(&gDlpData.ExfilLock, &oldIrql);
     epoch = gDlpData.ExfilEpoch;
+    allowlist = gDlpData.ExfilAllowlist != 0;
     for (i = 0; i < DLP_EXFIL_MAX; i++) {
         if (gDlpData.Exfil[i].Valid &&
             gDlpData.Exfil[i].Epoch == epoch &&
             (ULONG)gDlpData.Exfil[i].Pid == Pid) {
-            found = TRUE;
+            found = !allowlist || (created != 0 && gDlpData.Exfil[i].Created == created);
             break;
         }
     }
     KeReleaseSpinLock(&gDlpData.ExfilLock, oldIrql);
-    return found;
+    return allowlist ? !found : found;
+}
+
+VOID
+DlpReaderReplace(_In_ const DLP_READER_UPDATE *Update)
+{
+    KIRQL oldIrql;
+    ULONG i;
+    LONG epoch;
+    KeAcquireSpinLock(&gDlpData.ExfilLock, &oldIrql);
+    epoch = InterlockedIncrement(&gDlpData.ExfilEpoch);
+    gDlpData.ExfilAllowlist = Update->Allowlist != 0;
+    for (i = 0; i < DLP_EXFIL_MAX; i++) {
+        gDlpData.Exfil[i].Valid = FALSE;
+        if (i < Update->Count && Update->Grants[i].Pid != 0 &&
+            Update->Grants[i].Created != 0 && Update->Grants[i].Reserved == 0) {
+            gDlpData.Exfil[i].Pid = (LONG)Update->Grants[i].Pid;
+            gDlpData.Exfil[i].Created = Update->Grants[i].Created;
+            gDlpData.Exfil[i].Epoch = epoch;
+            gDlpData.Exfil[i].Valid = TRUE;
+        }
+    }
+    gDlpData.ExfilCount = (LONG)Update->Count;
+    KeReleaseSpinLock(&gDlpData.ExfilLock, oldIrql);
 }
 
 VOID
@@ -1708,6 +2537,7 @@ DlpExfilReplace(_In_reads_(Count) const ULONG *Pids, _In_ ULONG Count)
     /* New generation: bump the epoch so any residual old entry reads as absent,
      * then overwrite the table with the new full set. */
     epoch = InterlockedIncrement(&gDlpData.ExfilEpoch);
+    gDlpData.ExfilAllowlist = 0; /* legacy blocklist snapshots contain restrictions */
     for (i = 0; i < DLP_EXFIL_MAX; i++) {
         if (i < n && Pids != NULL && Pids[i] != 0) {
             gDlpData.Exfil[i].Pid = (LONG)Pids[i];
@@ -1803,16 +2633,13 @@ DlpSessionIsRemote(_In_ PFLT_CALLBACK_DATA Data)
 
 
 /* ========================================================================= *
- *  Read-deny -- DlpPreRead (IRP_MJ_READ pre-op, read-deny-LLD §4)            *
+ *  Read-deny policy and private capture delivery (IRP_MJ_READ)              *
  *                                                                           *
- *  Denies a read ONLY when (requestor is an exfil channel) AND (content is   *
- *  sensitive) AND (file is in scope). All expensive work is gated behind      *
- *  DlpShouldSkip (PASSIVE, no re-entrancy) and the exfil-set lookup, so an    *
- *  ordinary process's reads exit after one spinlocked scan.                  *
- *                                                                           *
- *  RETURN CONTRACT: every allow/skip path returns SUCCESS_NO_CALLBACK (no    *
- *  post-op is registered on READ); only a deny returns FLT_PREOP_COMPLETE    *
- *  with STATUS_ACCESS_DENIED.                                                *
+ *  DlpPreReadPolicy preserves the existing exfil, remote and Bluetooth       *
+ *  policies and evaluates capture sensitivity. Its allowed reads return     *
+ *  SUCCESS_NO_CALLBACK; DlpPreRead adds a private buffer/post-op for scoped  *
+ *  untrusted Enforce reads before any bytes reach the original destination. *
+ *  Other policy paths retain their original completion behavior.            *
  * ------------------------------------------------------------------------- */
 
 /* Complete the read as denied (the tool's ReadFile fails -> its transfer aborts). */
@@ -1828,7 +2655,7 @@ DlpDenyRead(_Inout_ PFLT_CALLBACK_DATA Data)
  * PASSIVE from the classifier. Grabs/creates the per-FILE_OBJECT handle context,
  * flips DenyReported 0->1 exactly once, then resolves the file id and rings it. */
 static VOID
-DlpAuditSilentDeny(_In_ PCFLT_RELATED_OBJECTS FltObjects, _In_ ULONG Pid, _In_ ULONG Reason)
+DlpAuditRead(_In_ PCFLT_RELATED_OBJECTS FltObjects, _In_ ULONG Pid, _In_ ULONG Reason, _In_ BOOLEAN Reported)
 {
     PDLP_HANDLE_CONTEXT hctx = NULL;
     NTSTATUS status;
@@ -1842,7 +2669,7 @@ DlpAuditSilentDeny(_In_ PCFLT_RELATED_OBJECTS FltObjects, _In_ ULONG Pid, _In_ U
         if (!NT_SUCCESS(status) || hctx == NULL) {
             return;                         /* best-effort: skip audit, never deny */
         }
-        hctx->DenyReported = 0;
+        RtlZeroMemory(hctx, sizeof(*hctx));
         status = FltSetStreamHandleContext(FltObjects->Instance, FltObjects->FileObject,
                                            FLT_SET_CONTEXT_KEEP_IF_EXISTS,
                                            (PFLT_CONTEXT)hctx, NULL);
@@ -1857,7 +2684,8 @@ DlpAuditSilentDeny(_In_ PCFLT_RELATED_OBJECTS FltObjects, _In_ ULONG Pid, _In_ U
         }
     }
 
-    if (InterlockedCompareExchange(&hctx->DenyReported, 1, 0) == 0) {
+    if (DlpRemoteAuditEmit(InterlockedOr(&hctx->DenyReported, Reason >= DLP_REASON_REMOTE_DENY_SENSITIVE ? 2 : 1),
+            Reason >= DLP_REASON_REMOTE_DENY_SENSITIVE ? 2 : 1, Reported)) {
         ULONGLONG fileId = 0;
         FILE_INTERNAL_INFORMATION intInfo;
         RtlZeroMemory(&intInfo, sizeof(intInfo));
@@ -1870,6 +2698,11 @@ DlpAuditSilentDeny(_In_ PCFLT_RELATED_OBJECTS FltObjects, _In_ ULONG Pid, _In_ U
     FltReleaseContext((PFLT_CONTEXT)hctx);
 }
 
+static VOID DlpAuditSilentDeny(_In_ PCFLT_RELATED_OBJECTS FltObjects, _In_ ULONG Pid, _In_ ULONG Reason)
+{
+    DlpAuditRead(FltObjects, Pid, Reason, FALSE);
+}
+
 /* Shared read-deny classifier. Returns DLP_EXFIL_DENY or DLP_EXFIL_ALLOW and
  * caches the verdict in the stream context + the cross-open SensFile/CleanFile
  * rings so neither the buffered pre-op nor the section-sync pre-op re-reads. The
@@ -1878,10 +2711,22 @@ DlpAuditSilentDeny(_In_ PCFLT_RELATED_OBJECTS FltObjects, _In_ ULONG Pid, _In_ U
  * re-entrant DlpPreAcquireForSection on THIS thread waves that section through.
  * PASSIVE. Caller has confirmed: read-deny enabled, !DlpShouldSkip, exfil PID. */
 static LONG
+DlpNativeBinaryKind(_In_ PFLT_FILE_NAME_INFORMATION Name)
+{
+    UNICODE_STRING exe = RTL_CONSTANT_STRING(L"exe");
+    UNICODE_STRING dll = RTL_CONSTANT_STRING(L"dll");
+    UNICODE_STRING sys = RTL_CONSTANT_STRING(L"sys");
+    if (RtlEqualUnicodeString(&Name->Extension, &exe, TRUE)) return 1;
+    if (RtlEqualUnicodeString(&Name->Extension, &dll, TRUE)) return 2;
+    if (RtlEqualUnicodeString(&Name->Extension, &sys, TRUE)) return 3;
+    return 0;
+}
+
+static LONG
 DlpExfilClassifyAndCache(_In_ PCFLT_RELATED_OBJECTS FltObjects,
                          _Inout_ PFLT_CALLBACK_DATA Data,
                          _In_ ULONG Pid,
-                         _Out_opt_ PBOOLEAN Positive, _In_ ULONG Reason)
+                         _Out_opt_ PBOOLEAN Positive, _In_ ULONG Reason, _Out_opt_ PBOOLEAN Reported)
 {
     NTSTATUS status;
     PDLP_STREAM_CONTEXT ctx = NULL;
@@ -1889,17 +2734,29 @@ DlpExfilClassifyAndCache(_In_ PCFLT_RELATED_OBJECTS FltObjects,
     PFLT_FILE_NAME_INFORMATION nameInfo = NULL;
     ULONG volumeClass = DLP_VOL_REMOVABLE;   /* fallback: inspect-all           */
     LONG cached;
+    LONG version;
+    LONG policyEpoch;
     ULONGLONG fileId = 0;
     PVOID content = NULL;
     ULONG contentBytes = 0;
     BOOLEAN truncated = FALSE;
+    UCHAR fullHash[32] = {0};
+    ULONGLONG fullSize = 0;
+    BOOLEAN hashComplete = FALSE;
     BOOLEAN block = FALSE;
     BOOLEAN positiveMatch = FALSE;           /* TRUE only on a real sensitive hit */
     BOOLEAN upCalled = FALSE;                /* TRUE once a real verdict up-call ran */
     BOOLEAN guardHeld;
     UCHAR sha[DLP_SHA256_LEN];
     BOOLEAN bluetooth = (Reason == DLP_REASON_BLUETOOTH);
-    ULONG failBlock = bluetooth ? 1u : gDlpData.ExfilReadFailBlock;
+    BOOLEAN remote = (Reason == DLP_REASON_REMOTE_READ || Reason == DLP_REASON_REMOTE_AUDIT);
+    BOOLEAN capture = (Reason == DLP_REASON_CAPTURE_READ);
+    ULONG failBlock = (bluetooth || remote || capture) ? 1u : gDlpData.ExfilReadFailBlock;
+    LONG nativeKind;
+    KIRQL inspectionIrql;
+    DLP_INSPECTION_CACHE inspection;
+    BOOLEAN reuseInspection = FALSE;
+    LONG64 readGeneration = 0;
     volatile LONG *cachedVerdict, *cachedPositive, *cachedEpoch;
 
     /* `Positive` separates a genuine sensitive match (known-bad hash / real
@@ -1910,6 +2767,7 @@ DlpExfilClassifyAndCache(_In_ PCFLT_RELATED_OBJECTS FltObjects,
     if (Positive != NULL) {
         *Positive = FALSE;
     }
+    if (Reported != NULL) *Reported = FALSE;
 
     /* A. Get/attach the cross-open verdict cache (stream context). */
     status = FltGetStreamContext(FltObjects->Instance, FltObjects->FileObject,
@@ -1929,7 +2787,13 @@ DlpExfilClassifyAndCache(_In_ PCFLT_RELATED_OBJECTS FltObjects,
         ctx->BluetoothPositive = 0;
         ctx->BluetoothEpoch = 0;
         ctx->ExfilVerdict = DLP_EXFIL_UNKNOWN;
+        ctx->RemoteVerdict = DLP_EXFIL_UNKNOWN; ctx->RemotePositive = 0;
+        ctx->RemoteEpoch = 0; ctx->RemoteClassifiedClean = 0;
+        ctx->CaptureVerdict = DLP_EXFIL_UNKNOWN; ctx->CapturePositive = 0;
+        ctx->CaptureEpoch = 0; ctx->CaptureVersion = 0; ctx->CaptureClassifiedClean = 0; ctx->CaptureGeneration = 0; ctx->CaptureImmutable = 0;
         ctx->WriteEvicted = 0;
+                KeInitializeSpinLock(&ctx->InspectionLock); RtlZeroMemory(&ctx->Inspection, sizeof(ctx->Inspection));
+                ctx->ContentVersion = 0; ctx->VerdictVersion = 0; ctx->WritesInFlight = 0; ctx->WritableMapped = 0; ctx->NativeUnknownKind = 0; ctx->NativeUnknownVersion = 0; ctx->NativeUnknownEpoch = 0;
         ctx->ExfilPositive = 0;
         status = FltSetStreamContext(FltObjects->Instance, FltObjects->FileObject,
                                      FLT_SET_CONTEXT_KEEP_IF_EXISTS,
@@ -1945,9 +2809,39 @@ DlpExfilClassifyAndCache(_In_ PCFLT_RELATED_OBJECTS FltObjects,
         }
     }
 
-    cachedVerdict = bluetooth ? &ctx->BluetoothVerdict : &ctx->ExfilVerdict;
-    cachedPositive = bluetooth ? &ctx->BluetoothPositive : &ctx->ExfilPositive;
-    cachedEpoch = bluetooth ? &ctx->BluetoothEpoch : &ctx->Epoch;
+    if (capture) {
+        LONG captureCached;
+        if (!DlpCaptureMappedStateSafe(FltObjects->FileObject, ctx)) {
+            FltReleaseContext((PFLT_CONTEXT)ctx);
+            return DLP_EXFIL_DENY;
+        }
+        captureCached = DlpCaptureStreamVerdict(ctx, Positive);
+        if (captureCached != DLP_EXFIL_UNKNOWN) {
+            FltReleaseContext((PFLT_CONTEXT)ctx);
+            return captureCached;
+        }
+    }
+    version = InterlockedCompareExchange(&ctx->ContentVersion, 0, 0);
+    policyEpoch = InterlockedCompareExchange(&gDlpData.Epoch, 0, 0);
+    if (InterlockedCompareExchange(&ctx->WritableMapped, 0, 0) != 0) {
+        InterlockedExchange(&ctx->ExfilVerdict, DLP_EXFIL_UNKNOWN);
+        InterlockedExchange(&ctx->BluetoothVerdict, DLP_EXFIL_UNKNOWN);
+        InterlockedExchange(&ctx->RemoteVerdict, DLP_EXFIL_UNKNOWN);
+        InterlockedExchange(&ctx->CaptureVerdict, DLP_EXFIL_UNKNOWN);
+    }
+    if (InterlockedCompareExchange(&ctx->WritesInFlight, 0, 0) != 0) {
+        FltReleaseContext((PFLT_CONTEXT)ctx);
+        return failBlock ? DLP_EXFIL_DENY : DLP_EXFIL_ALLOW;
+    }
+    if (InterlockedCompareExchange(&ctx->VerdictVersion, 0, 0) != version) {
+        InterlockedExchange(&ctx->ExfilVerdict, DLP_EXFIL_UNKNOWN);
+        InterlockedExchange(&ctx->BluetoothVerdict, DLP_EXFIL_UNKNOWN);
+        InterlockedExchange(&ctx->RemoteVerdict, DLP_EXFIL_UNKNOWN);
+        InterlockedExchange(&ctx->CaptureVerdict, DLP_EXFIL_UNKNOWN);
+    }
+    cachedVerdict = capture ? &ctx->CaptureVerdict : (remote ? &ctx->RemoteVerdict : (bluetooth ? &ctx->BluetoothVerdict : &ctx->ExfilVerdict));
+    cachedPositive = capture ? &ctx->CapturePositive : (remote ? &ctx->RemotePositive : (bluetooth ? &ctx->BluetoothPositive : &ctx->ExfilPositive));
+    cachedEpoch = capture ? &ctx->CaptureEpoch : (remote ? &ctx->RemoteEpoch : (bluetooth ? &ctx->BluetoothEpoch : &ctx->Epoch));
     /* B. Verdict already decided for this file (any prior open)? O(1). This is the
      *    path that serves EVERY untrusted open after the first classification, so a
      *    cached DENY here is the repeat attempt to audit — once per open.
@@ -1963,7 +2857,10 @@ DlpExfilClassifyAndCache(_In_ PCFLT_RELATED_OBJECTS FltObjects,
      *    re-scores the file under the new content and re-caches it. */
     {
         LONG epochNow = InterlockedCompareExchange(&gDlpData.Epoch, 0, 0);
-        cached = InterlockedCompareExchange(cachedVerdict, 0, 0);
+        cached = capture ? DLP_EXFIL_UNKNOWN : InterlockedCompareExchange(cachedVerdict, 0, 0);
+        if (InterlockedCompareExchange(&gDlpData.InspectionPolicyBusy, 0, 0) != 0) {
+            cached = DLP_EXFIL_UNKNOWN;
+        }
         if ((cached == DLP_EXFIL_DENY || cached == DLP_EXFIL_ALLOW) &&
             InterlockedCompareExchange(cachedEpoch, 0, 0) != epochNow) {
             InterlockedExchange(cachedVerdict, DLP_EXFIL_UNKNOWN);
@@ -1974,16 +2871,39 @@ DlpExfilClassifyAndCache(_In_ PCFLT_RELATED_OBJECTS FltObjects,
             InterlockedExchange(cachedVerdict, DLP_EXFIL_UNKNOWN);
             cached = DLP_EXFIL_UNKNOWN;
         }
+        if (capture && (InterlockedCompareExchange(&ctx->CaptureVersion, 0, 0) != version ||
+                InterlockedCompareExchange(&ctx->WritableMapped, 0, 0) != 0)) cached = DLP_EXFIL_UNKNOWN;
+        if (capture && cached == DLP_EXFIL_ALLOW &&
+            !DlpCaptureCleanReusable(cached, InterlockedCompareExchange(&ctx->CaptureClassifiedClean, 0, 0),
+                InterlockedCompareExchange(&ctx->CaptureVersion, 0, 0), version,
+                InterlockedCompareExchange(cachedEpoch, 0, 0), epochNow,
+                InterlockedCompareExchange(&ctx->WritesInFlight, 0, 0),
+                InterlockedCompareExchange(&ctx->WritableMapped, 0, 0),
+                InterlockedCompareExchange(&gDlpData.InspectionPolicyBusy, 0, 0),
+                ctx->CaptureGeneration, InterlockedCompareExchange64(&gDlpData.InspectionGeneration, 0, 0),
+                InterlockedCompareExchange(&gDlpData.InspectionBusy, 0, 0))) cached = DLP_EXFIL_UNKNOWN;
+        if (remote && cached == DLP_EXFIL_ALLOW &&
+            !DlpRemoteCleanReusable(cached, InterlockedCompareExchange(&ctx->RemoteClassifiedClean, 0, 0),
+                InterlockedCompareExchange(&ctx->VerdictVersion, 0, 0), version,
+                InterlockedCompareExchange(cachedEpoch, 0, 0), epochNow,
+                InterlockedCompareExchange(&ctx->WritesInFlight, 0, 0),
+                InterlockedCompareExchange(&ctx->WritableMapped, 0, 0),
+                InterlockedCompareExchange(&gDlpData.InspectionPolicyBusy, 0, 0))) cached = DLP_EXFIL_UNKNOWN;
         if (cached != DLP_EXFIL_DENY && cached != DLP_EXFIL_ALLOW) {
             /* About to classify: stamp the epoch the new verdict is decided under.
              * If the epoch moves again mid-classification, the stored verdict is
              * stale on the next open and is simply re-scored — the safe direction. */
-            InterlockedExchange(cachedEpoch, epochNow);
+            if (!capture) InterlockedExchange(cachedEpoch, epochNow);
         }
     }
     if (cached == DLP_EXFIL_DENY || cached == DLP_EXFIL_ALLOW) {
+        /* Capture records are read atomically above, never through the legacy
+         * independently published fields below. */
+        if (capture) cached = DLP_EXFIL_UNKNOWN;
+    }
+    if (cached == DLP_EXFIL_DENY || cached == DLP_EXFIL_ALLOW) {
         if (cached == DLP_EXFIL_DENY) {
-            DlpAuditSilentDeny(FltObjects, Pid, Reason);
+            if (!remote && !capture) DlpAuditSilentDeny(FltObjects, Pid, Reason);
             /* Carry the cached DENY's positiveness so the OPEN-deny cancels EVERY
              * untrusted open of a known-sensitive file, not only the first (which took
              * the step-E path). Without this, once a file is classified its stream
@@ -2006,9 +2926,8 @@ DlpExfilClassifyAndCache(_In_ PCFLT_RELATED_OBJECTS FltObjects,
         Data, FLT_FILE_NAME_NORMALIZED | FLT_FILE_NAME_QUERY_DEFAULT, &nameInfo);
     if (!NT_SUCCESS(status) || nameInfo == NULL) {
         if (bluetooth) { FltReleaseContext((PFLT_CONTEXT)ctx); return DLP_EXFIL_DENY; }
-        InterlockedExchange(cachedVerdict, DLP_EXFIL_ALLOW);
         FltReleaseContext((PFLT_CONTEXT)ctx);
-        return DLP_EXFIL_ALLOW;
+        return failBlock ? DLP_EXFIL_DENY : DLP_EXFIL_ALLOW;
     }
     (VOID)FltParseFileNameInformation(nameInfo);
 
@@ -2018,12 +2937,30 @@ DlpExfilClassifyAndCache(_In_ PCFLT_RELATED_OBJECTS FltObjects,
         volumeClass = instCtx->VolumeClass;
         FltReleaseContext((PFLT_CONTEXT)instCtx);
     }
-    if (!bluetooth && volumeClass == DLP_VOL_FIXED &&
+    if (!bluetooth && !remote && !capture && volumeClass == DLP_VOL_FIXED &&
         !DlpConfigPathIsWatched(&nameInfo->Name)) {
         FltReleaseFileNameInformation(nameInfo);
+        InterlockedExchange(&ctx->VerdictVersion, version);
         InterlockedExchange(cachedVerdict, DLP_EXFIL_ALLOW);   /* out of scope */
         FltReleaseContext((PFLT_CONTEXT)ctx);
         return DLP_EXFIL_ALLOW;
+    }
+
+    /* An uninspectable native binary is still UNKNOWN. The classifier cannot
+     * extract/model these executable extensions. Retain a live UNKNOWN for
+     * this actual stream and unchanged data, then apply CURRENT failure policy.
+     * This is not a name/header exemption and never covers another ADS. */
+    nativeKind = DlpNativeBinaryKind(nameInfo);
+    if (!bluetooth && nativeKind != 0 && InterlockedCompareExchange(&gDlpData.InspectionReady, 0, 0) == 0 &&
+        InterlockedCompareExchange(&ctx->NativeUnknownKind, 0, 0) == nativeKind &&
+        InterlockedCompareExchange(&ctx->NativeUnknownEpoch, 0, 0) == policyEpoch &&
+        InterlockedCompareExchange(&ctx->NativeUnknownVersion, 0, 0) == version &&
+        InterlockedCompareExchange(&ctx->ContentVersion, 0, 0) == version &&
+        InterlockedCompareExchange(&ctx->WritesInFlight, 0, 0) == 0 &&
+        InterlockedCompareExchange(&ctx->WritableMapped, 0, 0) == 0) {
+        FltReleaseFileNameInformation(nameInfo);
+        FltReleaseContext((PFLT_CONTEXT)ctx);
+        return failBlock ? DLP_EXFIL_DENY : DLP_EXFIL_ALLOW;
     }
 
     /* D. Cross-open file-id caches (one FileInternalInformation query, reused for
@@ -2038,26 +2975,74 @@ DlpExfilClassifyAndCache(_In_ PCFLT_RELATED_OBJECTS FltObjects,
             fileId = (ULONGLONG)intInfo.IndexNumber.QuadPart;
         }
     }
-    if (!bluetooth && fileId != 0 && DlpSensFileLookup(fileId, 0)) {
-        /* Cross-open cache-hit deny (no up-call) with a FRESH stream context: audit
-         * it once per open. (When the stream context persists instead, step B above
-         * serves the same file and audits there — the per-open handle context keeps
-         * either path to exactly one event per attempt.) */
-        DlpAuditSilentDeny(FltObjects, Pid, Reason);
-        InterlockedExchange(cachedVerdict, DLP_EXFIL_DENY);
-        InterlockedExchange(cachedPositive, 1);  /* known-sensitive -> open-deny */
-        FltReleaseFileNameInformation(nameInfo);
-        FltReleaseContext((PFLT_CONTEXT)ctx);
-        if (Positive != NULL) {
-            *Positive = TRUE;                  /* known-sensitive (cross-open)    */
+    /* No global file-number allow cache: NTFS streams share a file number,
+     * and numbers are only volume-local. The FltMgr stream context binds the
+     * actual (instance, stream) and is invalidated on every mutation. */
+
+    /* Recheck current policy/ML for the exact bytes already inspected. This
+     * cache is stream-local metadata, not a CLEAN verdict or a path exemption.
+     * Writes, mapped writers, renames and content/policy epochs invalidate it. */
+    RtlZeroMemory(&inspection, sizeof(inspection));
+    if (!bluetooth && InterlockedCompareExchange(&gDlpData.InspectionReady, 0, 0) != 0) {
+        KeAcquireSpinLock(&ctx->InspectionLock, &inspectionIrql);
+        if (DlpInspectionMatches(&ctx->Inspection, version, policyEpoch) &&
+            InterlockedCompareExchange(&ctx->ContentVersion, 0, 0) == version &&
+            InterlockedCompareExchange(&ctx->WritesInFlight, 0, 0) == 0 &&
+            InterlockedCompareExchange(&ctx->WritableMapped, 0, 0) == 0) {
+            inspection = ctx->Inspection;
+            reuseInspection = TRUE;
         }
-        return DLP_EXFIL_DENY;
+        KeReleaseSpinLock(&ctx->InspectionLock, inspectionIrql);
     }
-    if (!bluetooth && fileId != 0 && DlpCleanFileLookup(fileId, 0)) {
-        InterlockedExchange(cachedVerdict, DLP_EXFIL_ALLOW);
-        FltReleaseFileNameInformation(nameInfo);
-        FltReleaseContext((PFLT_CONTEXT)ctx);
-        return DLP_EXFIL_ALLOW;
+    if (reuseInspection) {
+        NTSTATUS memoStatus;
+        RtlCopyMemory(sha, inspection.PrefixHash, sizeof(sha));
+        truncated = (inspection.Size > DLP_MAX_CONTENT);
+        /* A newly learned positive hash always overrides an older UNKNOWN. */
+        if (!capture && InterlockedCompareExchange(&gDlpData.InspectionPolicyBusy, 0, 0) == 0 &&
+            DlpBadHashLookup(inspection.PrefixHash)) {
+            block = TRUE;
+            positiveMatch = TRUE;
+            goto inspectionScored;
+        }
+        /* A live unsupported-format reply remains UNKNOWN. Native bytes can
+         * reuse it only until the scanner begins publishing any ML result or
+         * policy change. Policy is applied afresh; no CLEAN verdict is seeded. */
+        readGeneration = InterlockedCompareExchange64(&gDlpData.InspectionGeneration, 0, 0);
+        if (InterlockedCompareExchange(&gDlpData.InspectionReady, 0, 0) == 2 &&
+            DlpInspectionLeaseMatches(&inspection, version, policyEpoch, nativeKind,
+                readGeneration, InterlockedCompareExchange(&gDlpData.InspectionBusy, 0, 0)) &&
+            readGeneration == InterlockedCompareExchange64(&gDlpData.InspectionGeneration, 0, 0)) {
+            FltReleaseFileNameInformation(nameInfo);
+            FltReleaseContext((PFLT_CONTEXT)ctx);
+            return failBlock ? DLP_EXFIL_DENY : DLP_EXFIL_ALLOW;
+        }
+        memoStatus = DlpQueryVerdict(&nameInfo->Name, fileId, Pid, NULL, 0,
+            TRUE, capture ? DLP_REASON_CAPTURE_CACHED : (remote ? (Reason == DLP_REASON_REMOTE_AUDIT ? DLP_REASON_REMOTE_AUDIT_CACHED : DLP_REASON_REMOTE_CACHED) :
+                DLP_REASON_READ_CACHED), inspection.Hash, inspection.Size, TRUE, &block);
+        if (memoStatus == STATUS_SUCCESS) {
+            upCalled = TRUE;
+            positiveMatch = block;
+            goto inspectionScored;
+        }
+        if (memoStatus != STATUS_MORE_PROCESSING_REQUIRED) {
+            if (memoStatus == STATUS_RETRY || memoStatus == STATUS_NOT_FOUND || memoStatus == STATUS_NOT_SUPPORTED) {
+                KeAcquireSpinLock(&ctx->InspectionLock, &inspectionIrql);
+                if (DlpInspectionMatches(&ctx->Inspection, version, policyEpoch)) {
+                    ctx->Inspection.Pending = (memoStatus == STATUS_RETRY);
+                    ctx->Inspection.StableUnknown = (memoStatus == STATUS_NOT_SUPPORTED);
+                    ctx->Inspection.DecisionGeneration = readGeneration;
+                }
+                KeReleaseSpinLock(&ctx->InspectionLock, inspectionIrql);
+            }
+            FltReleaseFileNameInformation(nameInfo);
+            FltReleaseContext((PFLT_CONTEXT)ctx);
+            return (memoStatus == STATUS_RETRY ||
+                (memoStatus != STATUS_NOT_FOUND && memoStatus != STATUS_NOT_SUPPORTED && inspection.Pending) ||
+                failBlock) ? DLP_EXFIL_DENY : DLP_EXFIL_ALLOW;
+        }
+        /* An evicted fingerprint result must be re-inspected, never inferred
+         * clean from its absence. Continue with the original content path. */
     }
 
     /* E. SYNCHRONOUS classify (first time this file is seen by an exfil PID under
@@ -2065,38 +3050,42 @@ DlpExfilClassifyAndCache(_In_ PCFLT_RELATED_OBJECTS FltObjects,
      *    call. Guarded so the cached read's own data-section creation re-enters
      *    DlpPreAcquireForSection on this thread and is waved through. */
     guardHeld = DlpClassifyEnter();
+    if (capture && !guardHeld) {
+        FltReleaseFileNameInformation(nameInfo);
+        FltReleaseContext((PFLT_CONTEXT)ctx);
+        return DLP_EXFIL_DENY;
+    }
     status = DlpReadStreamContent(FltObjects->Instance, FltObjects->FileObject,
-                                  &content, &contentBytes, &truncated);
+                                  &content, &contentBytes, &truncated, fullHash, &fullSize, &hashComplete);
     if (guardHeld) {
         DlpClassifyExit();
     }
-    if (!NT_SUCCESS(status) || content == NULL || contentBytes == 0) {
-        if (content != NULL) {
-            ExFreePoolWithTag(content, DLP_GENERAL_TAG);
+    if (status == STATUS_SUCCESS && contentBytes == 0 && !truncated) {
+        if (capture) {
+            readGeneration = InterlockedCompareExchange64(&gDlpData.InspectionGeneration, 0, 0);
+            goto inspectionScored;
         }
+        if (content != NULL) ExFreePoolWithTag(content, DLP_GENERAL_TAG);
         FltReleaseFileNameInformation(nameInfo);
-        /* Unverifiable content read by an exfil tool -> fail-safe. Do NOT seed the
-         * cross-open rings on a transient failure; only cache per-file (stream ctx). */
-        if (bluetooth) { FltReleaseContext((PFLT_CONTEXT)ctx); return DLP_EXFIL_DENY; }
-        if (failBlock) {
-            InterlockedExchange(cachedVerdict, DLP_EXFIL_DENY);
-            InterlockedExchange(cachedPositive, 0);  /* fail-safe: reads denied, opens not cancelled */
-            FltReleaseContext((PFLT_CONTEXT)ctx);
-            return DLP_EXFIL_DENY;
-        }
-        InterlockedExchange(cachedVerdict, DLP_EXFIL_ALLOW);
         FltReleaseContext((PFLT_CONTEXT)ctx);
-        return DLP_EXFIL_ALLOW;
+        return DLP_EXFIL_ALLOW; // a complete empty stream contains no data
+    }
+    if (!NT_SUCCESS(status) || content == NULL || contentBytes == 0) {
+        if (content != NULL) ExFreePoolWithTag(content, DLP_GENERAL_TAG);
+        FltReleaseFileNameInformation(nameInfo);
+        FltReleaseContext((PFLT_CONTEXT)ctx);
+        return failBlock ? DLP_EXFIL_DENY : DLP_EXFIL_ALLOW;
     }
 
     DlpComputeSha256((const UCHAR *)content, contentBytes, sha);
-    if (!bluetooth && DlpBadHashLookup(sha)) {
+    if (!bluetooth && !capture && InterlockedCompareExchange(&gDlpData.InspectionPolicyBusy, 0, 0) == 0 && DlpBadHashLookup(sha)) {
         block = TRUE;                          /* known-bad content -> deny       */
         positiveMatch = TRUE;
     } else {
-        NTSTATUS vstatus =
-            DlpQueryVerdict(&nameInfo->Name, fileId, Pid, content, contentBytes,
-                            truncated, Reason, &block);
+        NTSTATUS vstatus;
+        readGeneration = InterlockedCompareExchange64(&gDlpData.InspectionGeneration, 0, 0);
+        vstatus = DlpQueryVerdict(&nameInfo->Name, fileId, Pid, content, contentBytes,
+                            truncated, Reason, fullHash, fullSize, hashComplete, &block);
         /* ONLY an exact STATUS_SUCCESS is a genuine verdict. STATUS_TIMEOUT (and
          * other IPC failures) are NT_SUCCESS-*severity* codes but mean "no verdict"
          * -- treating them as a real BLOCK would deny every read under agent load
@@ -2109,25 +3098,88 @@ DlpExfilClassifyAndCache(_In_ PCFLT_RELATED_OBJECTS FltObjects,
             /* Genuine verdict -> seed the matching cross-open cache. */
             if (block) {
                 positiveMatch = TRUE;          /* real sensitive match            */
-                if (!bluetooth) DlpBadHashInsert(sha);         /* seed the fast path              */
-                if (!bluetooth) DlpSensFileInsert(fileId, 0);
+
             } else {
-                if (!bluetooth) DlpCleanFileInsert(fileId, 0); /* bound future up-calls           */
+                /* Complete clean replies are cached only on this stream. */
             }
-        } else if (bluetooth) {
+        } else {
+            // Unknown, timeout and unavailable do not seed ANY allow/deny cache.
+            if (!bluetooth && hashComplete && InterlockedCompareExchange(&gDlpData.InspectionReady, 0, 0) != 0 &&
+                (vstatus == STATUS_NOT_FOUND || vstatus == STATUS_RETRY || vstatus == STATUS_NOT_SUPPORTED)) {
+                KeAcquireSpinLock(&ctx->InspectionLock, &inspectionIrql);
+                if (version == InterlockedCompareExchange(&ctx->ContentVersion, 0, 0) &&
+                    policyEpoch == InterlockedCompareExchange(&gDlpData.Epoch, 0, 0) &&
+                    InterlockedCompareExchange(&ctx->WritesInFlight, 0, 0) == 0 &&
+                    InterlockedCompareExchange(&ctx->WritableMapped, 0, 0) == 0) {
+                    RtlCopyMemory(ctx->Inspection.Hash, fullHash, 32);
+                    RtlCopyMemory(ctx->Inspection.PrefixHash, sha, 32);
+                    ctx->Inspection.Size = fullSize;
+                    ctx->Inspection.Version = version;
+                    ctx->Inspection.Epoch = policyEpoch;
+                    ctx->Inspection.Pending = (vstatus == STATUS_RETRY);
+                    ctx->Inspection.NativeKind = DlpHasPeHeader((const UCHAR *)content, contentBytes) ? nativeKind : 0;
+                    ctx->Inspection.StableUnknown = (vstatus == STATUS_NOT_SUPPORTED);
+                    ctx->Inspection.DecisionGeneration = readGeneration;
+                    ctx->Inspection.Valid = 1;
+                }
+                KeReleaseSpinLock(&ctx->InspectionLock, inspectionIrql);
+            }
+            if (!bluetooth && nativeKind != 0 && vstatus == STATUS_NOT_FOUND &&
+                DlpHasPeHeader((const UCHAR *)content, contentBytes) &&
+                version == InterlockedCompareExchange(&ctx->ContentVersion, 0, 0) &&
+                policyEpoch == InterlockedCompareExchange(&gDlpData.Epoch, 0, 0) &&
+                InterlockedCompareExchange(&ctx->WritesInFlight, 0, 0) == 0 &&
+                InterlockedCompareExchange(&ctx->WritableMapped, 0, 0) == 0) {
+                InterlockedExchange(&ctx->NativeUnknownVersion, version);
+                InterlockedExchange(&ctx->NativeUnknownEpoch, policyEpoch);
+                InterlockedExchange(&ctx->NativeUnknownKind, nativeKind);
+            }
             ExFreePoolWithTag(content, DLP_GENERAL_TAG);
             FltReleaseFileNameInformation(nameInfo);
             FltReleaseContext((PFLT_CONTEXT)ctx);
-            return DLP_EXFIL_DENY; /* unknown: fail closed, cache nothing */
-        } else {
-            /* Up-call failed (no client / timeout). Fail-safe; no cross-open seed. */
-            block = (failBlock != 0);
+            return (vstatus == STATUS_RETRY || failBlock) ? DLP_EXFIL_DENY : DLP_EXFIL_ALLOW;
         }
     }
 
-    ExFreePoolWithTag(content, DLP_GENERAL_TAG);
+inspectionScored:
+    if (content != NULL) ExFreePoolWithTag(content, DLP_GENERAL_TAG);
     FltReleaseFileNameInformation(nameInfo);
 
+    if (capture) {
+        BOOLEAN current = DlpCaptureMappedStateSafe(FltObjects->FileObject, ctx);
+        KeAcquireSpinLock(&ctx->InspectionLock, &inspectionIrql);
+        current = current && version == ctx->ContentVersion &&
+            policyEpoch == InterlockedCompareExchange(&gDlpData.Epoch, 0, 0) &&
+            ctx->WritesInFlight == 0 && ctx->WritableMapped == 0 &&
+            readGeneration == InterlockedCompareExchange64(&gDlpData.InspectionGeneration, 0, 0) &&
+            InterlockedCompareExchange(&gDlpData.InspectionPolicyBusy, 0, 0) == 0 &&
+            InterlockedCompareExchange(&gDlpData.InspectionBusy, 0, 0) == 0;
+        if (current) {
+            ctx->CaptureVersion = version;
+            ctx->CaptureEpoch = policyEpoch;
+            ctx->CaptureGeneration = readGeneration;
+            ctx->CapturePositive = block && positiveMatch;
+            ctx->CaptureClassifiedClean = !block;
+            ctx->CaptureVerdict = block ? DLP_EXFIL_DENY : DLP_EXFIL_ALLOW;
+            InterlockedExchange(&ctx->WriteEvicted, 0);
+        }
+        KeReleaseSpinLock(&ctx->InspectionLock, inspectionIrql);
+        FltReleaseContext((PFLT_CONTEXT)ctx);
+        if (Positive != NULL) *Positive = current && block && positiveMatch;
+        return current && !block ? DLP_EXFIL_ALLOW : DLP_EXFIL_DENY;
+    }
+
+    if (version != InterlockedCompareExchange(&ctx->ContentVersion, 0, 0) ||
+        policyEpoch != InterlockedCompareExchange(&gDlpData.Epoch, 0, 0) ||
+        InterlockedCompareExchange(&ctx->WritesInFlight, 0, 0) != 0) {
+        FltReleaseContext((PFLT_CONTEXT)ctx);
+        return failBlock ? DLP_EXFIL_DENY : DLP_EXFIL_ALLOW;
+    }
+    InterlockedExchange(&ctx->VerdictVersion, version);
+    /* Remote sensitivity is independent of the local ML action. In particular,
+     * a remote restriction on an ML Audit finding must not seed a legacy deny
+     * and change later local reads. Its positive stays in RemoteVerdict only. */
+    if (block && !bluetooth && !remote && !capture && !truncated) DlpBadHashInsert(sha);
     /* A fresh verdict was just produced for the CURRENT content and seeded into the
      * cross-open caches. Re-arm the write-eviction gate so the NEXT write to this
      * stream invalidates this verdict (handles repeated overwrite/read cycles). */
@@ -2137,24 +3189,232 @@ DlpExfilClassifyAndCache(_In_ PCFLT_RELATED_OBJECTS FltObjects,
         /* A real up-call verdict is already surfaced by the guard's incident; a
          * known-bad-hash or fail-secure deny (no up-call) is NOT, so ring-audit
          * those — once per open via the handle context. */
-        if (!upCalled) {
+        if (!upCalled && !remote && !capture) {
             DlpAuditSilentDeny(FltObjects, Pid, Reason);
         }
-        InterlockedExchange(cachedVerdict, DLP_EXFIL_DENY);
+        /* Publish the sensitive marker before the DENY verdict. A concurrent
+         * cache-only mapping must not observe a real positive as unresolved
+         * under the explicit audit-unknown policy. Interlocked operations
+         * provide the required publication ordering. */
         InterlockedExchange(cachedPositive, positiveMatch ? 1 : 0);
+        if (InterlockedCompareExchange(&ctx->WritableMapped, 0, 0) == 0)
+            InterlockedExchange(cachedVerdict, DLP_EXFIL_DENY);
         FltReleaseContext((PFLT_CONTEXT)ctx);
         if (Positive != NULL) {
             *Positive = positiveMatch;
         }
+        if (Reported != NULL) *Reported = upCalled && positiveMatch;
         return DLP_EXFIL_DENY;
     }
-    InterlockedExchange(cachedVerdict, DLP_EXFIL_ALLOW);
+    if (remote) InterlockedExchange(&ctx->RemoteClassifiedClean, 1);
+    if (InterlockedCompareExchange(&ctx->WritableMapped, 0, 0) == 0)
+        InterlockedExchange(cachedVerdict, DLP_EXFIL_ALLOW);
     FltReleaseContext((PFLT_CONTEXT)ctx);
     return DLP_EXFIL_ALLOW;
 }
 
-FLT_PREOP_CALLBACK_STATUS FLTAPI
-DlpPreRead(_Inout_ PFLT_CALLBACK_DATA Data,
+/* Independent remote policy: PASSIVE only; never hold this lock over FS/IPC. */
+static VOID DlpRemoteLockShared(VOID)
+{
+    KeEnterCriticalRegion();
+    ExAcquirePushLockShared(&gDlpData.RemoteControlLock);
+}
+static VOID DlpRemoteUnlockShared(VOID)
+{
+    ExReleasePushLockShared(&gDlpData.RemoteControlLock);
+    KeLeaveCriticalRegion();
+}
+VOID DlpRemoteControlQuery(_Out_ DLP_REMOTE_ACK *Ack)
+{
+    RtlZeroMemory(Ack, sizeof(*Ack));
+    Ack->Version = DLP_REMOTE_VERSION;
+    Ack->Protocol = DLP_REMOTE_PROTOCOL;
+    DlpRemoteLockShared();
+    Ack->Mode = gDlpData.RemoteControl.Mode;
+    Ack->Generation = gDlpData.RemoteControl.Generation;
+    Ack->SessionCount = gDlpData.RemoteControl.SessionCount;
+    Ack->RootCount = gDlpData.RemoteControl.RootCount;
+    Ack->Scope = gDlpData.RemoteControl.Scope;
+    Ack->UnknownAction = gDlpData.RemoteControl.UnknownAction;
+    Ack->ProcessCount = gDlpData.RemoteControl.ProcessCount;
+    DlpRemoteUnlockShared();
+}
+NTSTATUS DlpRemoteControlReplace(_In_ const DLP_REMOTE_UPDATE *Update, _In_ ULONG WireProtocol)
+{
+    ULONG i;
+    NTSTATUS status = STATUS_SUCCESS;
+    if (!DlpRemoteUpdateValid(Update)) return STATUS_INVALID_PARAMETER;
+    if (Update->Mode != DLP_REMOTE_OFF && Update->Scope == DLP_REMOTE_SCOPE_DIRECTORIES &&
+        gBluetoothSystemRoot.Length == 0) return STATUS_DEVICE_NOT_READY;
+    /* Preserve v1 directory-scope validation. All-files is an explicit v2
+     * policy and has no Windows-directory or native-binary exemption. */
+    for (i = 0; Update->Scope == DLP_REMOTE_SCOPE_DIRECTORIES && i < Update->RootCount; ++i) {
+        UNICODE_STRING root;
+        RtlInitUnicodeString(&root, Update->Roots[i]);
+        if (gBluetoothSystemRoot.Length != 0 &&
+            (DlpRemotePathWithin(&root, &gBluetoothSystemRoot) ||
+             DlpRemotePathWithin(&gBluetoothSystemRoot, &root))) return STATUS_ACCESS_DENIED;
+    }
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&gDlpData.RemoteControlLock);
+    if (!DlpRemoteGenerationNew(Update->Generation, gDlpData.RemoteControl.Generation)) status = STATUS_REVISION_MISMATCH;
+    /* A legacy enabled snapshot cannot silently remove v3 process restrictions.
+     * Explicit Off remains available for authorized downgrade maintenance. */
+    else if (Update->Mode != DLP_REMOTE_OFF &&
+        !DlpRemoteLegacyProcessesRepresentable(WireProtocol, gDlpData.RemoteControl.ProcessCount))
+        status = STATUS_REVISION_MISMATCH;
+    else {
+        RtlCopyMemory(&gDlpData.RemoteControl, Update, sizeof(*Update));
+        InterlockedExchange(&gDlpData.RemoteControlMode, (LONG)Update->Mode);
+    }
+    ExReleasePushLockExclusive(&gDlpData.RemoteControlLock);
+    KeLeaveCriticalRegion();
+    return status;
+}
+static ULONG DlpRemoteRequestorModeLocked(ULONG SessionId, ULONG ProcessId, ULONGLONG Created)
+{
+    return DlpRemoteRequestorMatches(&gDlpData.RemoteControl, SessionId, ProcessId, Created) ?
+        gDlpData.RemoteControl.Mode : DLP_REMOTE_OFF;
+}
+static BOOLEAN DlpRemotePathWithin(_In_ const UNICODE_STRING *Root,
+                                   _In_ const UNICODE_STRING *Path)
+{
+    if (!RtlPrefixUnicodeString(Root, Path, TRUE)) return FALSE;
+    return DlpRemotePrefixBoundary(Root->Length, Path->Buffer, Path->Length);
+}
+static ULONG DlpRemoteScopeMode(_In_ PFLT_CALLBACK_DATA Data, _In_ BOOLEAN CacheOnly,
+                                _Out_ PULONG UnknownAction)
+{
+    PEPROCESS process;
+    PACCESS_TOKEN token;
+    LUID logon = {0};
+    ULONG session, pid, mode, scope, i;
+    ULONGLONG logonId, created;
+    NTSTATUS status;
+    PFLT_FILE_NAME_INFORMATION name = NULL;
+    *UnknownAction = DLP_REMOTE_UNKNOWN_BLOCK;
+    if (InterlockedCompareExchange(&gDlpData.RemoteControlMode, 0, 0) == DLP_REMOTE_OFF) return DLP_REMOTE_OFF;
+    process = FltGetRequestorProcess(Data);
+    if (process == NULL) return DLP_REMOTE_OFF;
+    session = PsGetProcessSessionId(process);
+    pid = (ULONG)(ULONG_PTR)PsGetProcessId(process);
+    created = (ULONGLONG)PsGetProcessCreateTimeQuadPart(process);
+    DlpRemoteLockShared();
+    mode = DlpRemoteRequestorModeLocked(session, pid, created);
+    scope = gDlpData.RemoteControl.Scope;
+    *UnknownAction = gDlpData.RemoteControl.UnknownAction;
+    DlpRemoteUnlockShared();
+    if (mode == DLP_REMOTE_OFF) return mode;
+    /* Unrestricted services are the common session-zero case. Do not query
+     * their token or file names merely because remote protection is enabled. */
+    token = PsReferencePrimaryToken(process);
+    if (token != NULL) {
+        if (!NT_SUCCESS(SeQueryAuthenticationIdToken(token, &logon))) RtlZeroMemory(&logon, sizeof(logon));
+        PsDereferencePrimaryToken(token);
+    }
+    logonId = ((ULONGLONG)(ULONG)logon.HighPart << 32) | logon.LowPart;
+    if (logonId == 0) DlpDenyReport((ULONG)(ULONG_PTR)FltGetRequestorProcessId(Data), 0,
+        DLP_REASON_REMOTE_IDENTITY_UNKNOWN);
+    /* All-files scope is independent of directory names, mount letters,
+     * extensions and normalization success. Keep the existing callback safety
+     * gates. Session zero is covered only for explicitly identified processes;
+     * ordinary services remain outside this additional gate. */
+    if (scope == DLP_REMOTE_SCOPE_ALL_FILES) return mode;
+    status = FltGetFileNameInformation(Data, FLT_FILE_NAME_NORMALIZED |
+        (CacheOnly ? FLT_FILE_NAME_QUERY_CACHE_ONLY : FLT_FILE_NAME_QUERY_DEFAULT), &name);
+    if (!NT_SUCCESS(status) || name == NULL) {
+        /* The legacy selected-directory contract needs proof of membership.
+         * Recheck in case all-files was published while querying the name. */
+        DlpDenyReport((ULONG)(ULONG_PTR)FltGetRequestorProcessId(Data), 0, DLP_REASON_REMOTE_SCOPE_UNKNOWN);
+        DlpRemoteLockShared();
+        mode = gDlpData.RemoteControl.Scope == DLP_REMOTE_SCOPE_ALL_FILES ?
+            DlpRemoteRequestorModeLocked(session, pid, created) : DLP_REMOTE_OFF;
+        *UnknownAction = gDlpData.RemoteControl.UnknownAction;
+        DlpRemoteUnlockShared();
+        return mode;
+    }
+    DlpRemoteLockShared();
+    mode = DlpRemoteRequestorModeLocked(session, pid, created);
+    *UnknownAction = gDlpData.RemoteControl.UnknownAction;
+    if (mode != DLP_REMOTE_OFF && gDlpData.RemoteControl.Scope == DLP_REMOTE_SCOPE_DIRECTORIES) {
+        for (i = 0; i < gDlpData.RemoteControl.RootCount; ++i) {
+            UNICODE_STRING root;
+            RtlInitUnicodeString(&root, gDlpData.RemoteControl.Roots[i]);
+            if (DlpRemotePathWithin(&root, &name->Name)) break;
+        }
+        if (i == gDlpData.RemoteControl.RootCount) mode = DLP_REMOTE_OFF;
+    }
+    DlpRemoteUnlockShared();
+    FltReleaseFileNameInformation(name);
+    return mode;
+}
+static BOOLEAN DlpRemoteVolumeWatched(_In_ PFLT_VOLUME Volume)
+{
+    WCHAR buffer[DLP_REMOTE_ROOT_CHARS];
+    UNICODE_STRING volume = {0};
+    ULONG i;
+    BOOLEAN found = FALSE;
+    if (InterlockedCompareExchange(&gDlpData.RemoteControlMode, 0, 0) == DLP_REMOTE_OFF) return FALSE;
+    DlpRemoteLockShared();
+    found = gDlpData.RemoteControl.Mode != DLP_REMOTE_OFF &&
+        gDlpData.RemoteControl.Scope == DLP_REMOTE_SCOPE_ALL_FILES;
+    DlpRemoteUnlockShared();
+    if (found) return TRUE; /* new supported fixed/removable/network mounts */
+    volume.Buffer = buffer;
+    volume.MaximumLength = sizeof(buffer);
+    if (!NT_SUCCESS(FltGetVolumeName(Volume, &volume, NULL))) return FALSE;
+    DlpRemoteLockShared();
+    for (i = 0; i < gDlpData.RemoteControl.RootCount; ++i) {
+        UNICODE_STRING root;
+        RtlInitUnicodeString(&root, gDlpData.RemoteControl.Roots[i]);
+        if (DlpRemotePathWithin(&volume, &root)) { found = TRUE; break; }
+    }
+    DlpRemoteUnlockShared();
+    return found;
+}
+
+/* Cache-only on every new section type, including images in remote scope.
+ * Existing OS image exemptions remain unchanged outside remote scope. */
+static BOOLEAN DlpRemoteDenySection(_In_ PFLT_CALLBACK_DATA Data,
+                                    _In_ PCFLT_RELATED_OBJECTS FltObjects)
+{
+    ULONG unknownAction;
+    ULONG remoteMode = DlpRemoteScopeMode(Data, TRUE, &unknownAction);
+    LONG remoteVerdict = DLP_EXFIL_UNKNOWN;
+    BOOLEAN positive = FALSE;
+    BOOLEAN deny;
+    PDLP_STREAM_CONTEXT ctx = NULL;
+    if (remoteMode == DLP_REMOTE_OFF) return FALSE;
+    if (NT_SUCCESS(FltGetStreamContext(FltObjects->Instance, FltObjects->FileObject,
+            (PFLT_CONTEXT *)&ctx)) && ctx != NULL) {
+        LONG current = InterlockedCompareExchange(&ctx->RemoteVerdict, 0, 0);
+        LONG version = InterlockedCompareExchange(&ctx->VerdictVersion, 0, 0);
+        LONG currentVersion = InterlockedCompareExchange(&ctx->ContentVersion, 0, 0);
+        LONG epoch = InterlockedCompareExchange(&ctx->RemoteEpoch, 0, 0);
+        LONG currentEpoch = InterlockedCompareExchange(&gDlpData.Epoch, 0, 0);
+        LONG writing = InterlockedCompareExchange(&ctx->WritesInFlight, 0, 0);
+        LONG mapped = InterlockedCompareExchange(&ctx->WritableMapped, 0, 0);
+        LONG publishing = InterlockedCompareExchange(&gDlpData.InspectionPolicyBusy, 0, 0);
+        if (DlpRemoteCleanReusable(current, InterlockedCompareExchange(&ctx->RemoteClassifiedClean, 0, 0),
+                version, currentVersion, epoch, currentEpoch, writing, mapped, publishing)) remoteVerdict = DLP_EXFIL_ALLOW;
+        else if (current == DLP_EXFIL_DENY && version == currentVersion && epoch == currentEpoch &&
+                 writing == 0 && mapped == 0 && publishing == 0) {
+            remoteVerdict = DLP_EXFIL_DENY;
+            positive = InterlockedCompareExchange(&ctx->RemotePositive, 0, 0) != 0;
+        }
+        FltReleaseContext((PFLT_CONTEXT)ctx);
+    }
+    if (remoteVerdict == DLP_EXFIL_ALLOW) return FALSE;
+    /* No name/file-ID queries, content reads or IPC on section acquisition. */
+    deny = DlpRemoteShouldDeny(remoteMode, unknownAction, positive);
+    DlpDenyReport((ULONG)(ULONG_PTR)FltGetRequestorProcessId(Data), 0, !deny ?
+        (positive ? DLP_REASON_REMOTE_WOULD_SENSITIVE : DLP_REASON_REMOTE_WOULD_UNKNOWN) :
+        (positive ? DLP_REASON_REMOTE_DENY_SENSITIVE : DLP_REASON_REMOTE_DENY_UNKNOWN));
+    return deny;
+}
+
+static FLT_PREOP_CALLBACK_STATUS
+DlpPreReadPolicy(_Inout_ PFLT_CALLBACK_DATA Data,
            _In_ PCFLT_RELATED_OBJECTS FltObjects,
            _Flt_CompletionContext_Outptr_ PVOID *CompletionContext)
 {
@@ -2165,12 +3425,33 @@ DlpPreRead(_Inout_ PFLT_CALLBACK_DATA Data,
 
     /* 1. Kill-switch (default OFF). Monitor AND enforce both classify here; only
      *    enforce denies (step 5). */
-    if (gDlpData.ExfilReadBlockEnabled == DLP_EXFILREAD_DISABLED && gDlpData.BluetoothMode == 0) {
+    if (gDlpData.ExfilReadBlockEnabled == DLP_EXFILREAD_DISABLED && gDlpData.BluetoothMode == 0 && gDlpData.CaptureMode == 0 &&
+        InterlockedCompareExchange(&gDlpData.RemoteControlMode, 0, 0) == DLP_REMOTE_OFF) {
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
     /* 2. Top-of-callback gate: PASSIVE + no re-entrancy + skip agent/System. */
     if (DlpShouldSkip(Data, FltObjects)) {
+        if (Data->Iopb->Parameters.Read.Length != 0 && !DlpCaptureCachedAllow(Data, FltObjects))
+            return DlpDenyRead(Data);
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+    if (Data->Iopb->Parameters.Read.Length != 0) {
+        if(!DlpCaptureObserve(Data,FltObjects))return DlpDenyRead(Data);
+        ULONG unknownAction;
+        ULONG remoteMode = DlpRemoteScopeMode(Data, FALSE, &unknownAction);
+        if (remoteMode != DLP_REMOTE_OFF) {
+            BOOLEAN positive = FALSE;
+            BOOLEAN reported = FALSE;
+            ULONG remoteReason = remoteMode == DLP_REMOTE_AUDIT ? DLP_REASON_REMOTE_AUDIT : DLP_REASON_REMOTE_READ;
+            pid = (ULONG)(ULONG_PTR)FltGetRequestorProcessId(Data);
+            if (DlpExfilClassifyAndCache(FltObjects, Data, pid, &positive, remoteReason, &reported) == DLP_EXFIL_DENY) {
+                BOOLEAN deny = DlpRemoteShouldDeny(remoteMode, unknownAction, positive);
+                DlpAuditRead(FltObjects, pid, !deny ?
+                    (positive ? DLP_REASON_REMOTE_WOULD_SENSITIVE : DLP_REASON_REMOTE_WOULD_UNKNOWN) :
+                    (positive ? DLP_REASON_REMOTE_DENY_SENSITIVE : DLP_REASON_REMOTE_DENY_UNKNOWN), reported);
+                if (deny) return DlpDenyRead(Data);
+            }
+        }
     }
     /* 3. Only exfil-channel PIDs -- or a requestor in a flagged REMOTE (RDP)
      *    session -- are subject to read-deny. The common case (ordinary app on the
@@ -2189,7 +3470,7 @@ DlpPreRead(_Inout_ PFLT_CALLBACK_DATA Data,
 
     /* 5. Classify (cache-first; reads + up-calls at most once per file/epoch).
      *    DlpDenyRead completes the buffered read as STATUS_ACCESS_DENIED. */
-    verdict = DlpExfilClassifyAndCache(FltObjects, Data, pid, NULL, reason);
+    verdict = DlpExfilClassifyAndCache(FltObjects, Data, pid, NULL, reason, NULL);
     if (verdict == DLP_EXFIL_DENY &&
         DlpReadMode(reason) == DLP_EXFILREAD_ENABLED) {
         return DlpDenyRead(Data);   /* MONITOR: classify ran (would-block reported); allow */
@@ -2198,13 +3479,287 @@ DlpPreRead(_Inout_ PFLT_CALLBACK_DATA Data,
 }
 
 
+/* The ordinary-read delivery barrier follows Microsoft's swapBuffers model.
+ * https://github.com/microsoft/Windows-driver-samples/tree/main/filesys/miniFilter/swapBuffers
+ * Lower drivers fill only our private buffer. A current classification and,
+ * for sensitive content, a committed kernel grant authorize copying the result
+ * to the original locked buffer. Observer acknowledgement is not a permit. */
+#define DLP_CAPTURE_READ_TAG 'RplD'
+#define DLP_CAPTURE_READ_LIMIT (4u * 1024u * 1024u)
+typedef struct _DLP_CAPTURE_READ_STAMP {
+    LONG Version;
+    LONG Epoch;
+    LONG Verdict;
+    LONG64 Generation;
+} DLP_CAPTURE_READ_STAMP, *PDLP_CAPTURE_READ_STAMP;
+typedef struct _DLP_CAPTURE_READ_CONTEXT {
+    PDLP_STREAM_CONTEXT Stream;
+    PVOID PrivateBuffer;
+    PVOID OriginalSystemBuffer;
+    ULONG AllocationLength;
+    ULONG RequestedLength;
+    DLP_CAPTURE_READ_STAMP Stamp;
+    DLP_CAPTURE_GRANT_TOKEN Grant;
+    PEPROCESS Reader;
+    BOOLEAN GrantHeld;
+    BOOLEAN RundownHeld;
+} DLP_CAPTURE_READ_CONTEXT, *PDLP_CAPTURE_READ_CONTEXT;
+
+static BOOLEAN DlpCaptureDeliveryStamp(PFILE_OBJECT FileObject, PDLP_STREAM_CONTEXT Stream,
+                                   PDLP_CAPTURE_READ_STAMP Stamp)
+{
+    KIRQL irql;
+    BOOLEAN clean;
+    LONG epoch = InterlockedCompareExchange(&gDlpData.Epoch, 0, 0);
+    LONG64 generation = InterlockedCompareExchange64(&gDlpData.InspectionGeneration, 0, 0);
+    if (!DlpCaptureMappedStateSafe(FileObject, Stream)) return FALSE;
+    KeAcquireSpinLock(&Stream->InspectionLock, &irql);
+    clean = DlpCaptureSnapshotReusable(Stream->CaptureImmutable, Stream->CaptureVerdict,
+        Stream->CaptureClassifiedClean, Stream->CapturePositive,
+        Stream->CaptureVersion, Stream->ContentVersion, Stream->CaptureEpoch, epoch,
+        Stream->WritesInFlight, Stream->WritableMapped,
+        InterlockedCompareExchange(&gDlpData.InspectionPolicyBusy, 0, 0),
+        Stream->CaptureGeneration, generation,
+        InterlockedCompareExchange(&gDlpData.InspectionBusy, 0, 0));
+    if (clean) {
+        Stamp->Version = Stream->CaptureVersion;
+        Stamp->Epoch = epoch;
+        Stamp->Verdict = Stream->CaptureVerdict;
+        Stamp->Generation = Stream->CaptureGeneration;
+    }
+    /* The terminal verdict belongs to this immutable stream, not to the
+     * replaceable user-mode result cache. Semantic changes still invalidate
+     * it, and are frozen while committed leases exist. */
+    clean = clean && epoch == InterlockedCompareExchange(&gDlpData.Epoch, 0, 0) &&
+        InterlockedCompareExchange(&gDlpData.InspectionPolicyBusy, 0, 0) == 0;
+    KeReleaseSpinLock(&Stream->InspectionLock, irql);
+    return clean;
+}
+
+static VOID DlpCaptureReadFree(PCFLT_RELATED_OBJECTS Objects, PDLP_CAPTURE_READ_CONTEXT Read)
+{
+    if (Read->GrantHeld) DlpCaptureGrantCancel(&Read->Grant);
+    if (Read->Reader != NULL) ObDereferenceObject(Read->Reader);
+    if (Read->PrivateBuffer != NULL) {
+        RtlSecureZeroMemory(Read->PrivateBuffer, Read->AllocationLength);
+        FltFreePoolAlignedWithTag(Objects->Instance, Read->PrivateBuffer, DLP_CAPTURE_READ_TAG);
+    }
+    if (Read->Stream != NULL) FltReleaseContext((PFLT_CONTEXT)Read->Stream);
+    if (Read->RundownHeld) ExReleaseRundownProtection(&DlpCaptureImmutableRundown);
+    ExFreePoolWithTag(Read, DLP_CAPTURE_READ_TAG);
+}
+
+static FLT_POSTOP_CALLBACK_STATUS FLTAPI DlpPostReadSafe(
+    _Inout_ PFLT_CALLBACK_DATA Data, _In_ PCFLT_RELATED_OBJECTS Objects,
+    _In_opt_ PVOID CompletionContext, _In_ FLT_POST_OPERATION_FLAGS Flags)
+{
+    PDLP_CAPTURE_READ_CONTEXT read = (PDLP_CAPTURE_READ_CONTEXT)CompletionContext;
+    DLP_CAPTURE_READ_STAMP current = {0};
+    BOOLEAN deliver;
+    NT_ASSERT(KeGetCurrentIrql() <= APC_LEVEL);
+    if (read == NULL) return FLT_POSTOP_FINISHED_PROCESSING;
+    if (FlagOn(Flags, FLTFL_POST_OPERATION_DRAINING)) {
+        DlpCaptureReadFree(Objects, read);
+        return FLT_POSTOP_FINISHED_PROCESSING;
+    }
+    deliver = NT_SUCCESS(Data->IoStatus.Status) && Data->IoStatus.Information <= read->RequestedLength &&
+        Data->IoStatus.Information <= read->AllocationLength &&
+        DlpCaptureDeliveryStamp(Objects->FileObject, read->Stream, &current) &&
+        current.Version == read->Stamp.Version && current.Epoch == read->Stamp.Epoch &&
+        current.Generation == read->Stamp.Generation && current.Verdict == read->Stamp.Verdict;
+    if (deliver) {
+        KeEnterCriticalRegion(); ExAcquirePushLockShared(&gDlpData.CaptureLock);
+        deliver = gDlpData.CaptureMode == 2 && current.Epoch == gDlpData.Epoch &&
+            DlpCaptureActivationReady(read->Reader, (ULONG)current.Epoch);
+        if (deliver && current.Verdict == DLP_EXFIL_DENY) {
+            deliver = read->GrantHeld && NT_SUCCESS(DlpCaptureGrantCommit(&read->Grant,
+                read->Reader, (ULONG)current.Epoch));
+            if (deliver) read->GrantHeld = FALSE;
+        }
+        ExReleasePushLockShared(&gDlpData.CaptureLock); KeLeaveCriticalRegion();
+    }
+    if (!deliver) {
+        Data->IoStatus.Status = STATUS_ACCESS_DENIED;
+        Data->IoStatus.Information = 0;
+    } else if (Data->IoStatus.Information != 0) {
+        /* The pinned destination is valid in every process context. Only the
+         * private immutable snapshot is copied, after a coherent final check;
+         * a subsequent file mutation cannot change these approved bytes. */
+        __try {
+            RtlCopyMemory(read->OriginalSystemBuffer, read->PrivateBuffer,
+                (SIZE_T)Data->IoStatus.Information);
+        } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+            Data->IoStatus.Status = GetExceptionCode();
+            Data->IoStatus.Information = 0;
+        }
+    }
+    DlpCaptureReadFree(Objects, read);
+    return FLT_POSTOP_FINISHED_PROCESSING;
+}
+
+FLT_POSTOP_CALLBACK_STATUS FLTAPI DlpPostRead(
+    _Inout_ PFLT_CALLBACK_DATA Data, _In_ PCFLT_RELATED_OBJECTS FltObjects,
+    _In_opt_ PVOID CompletionContext, _In_ FLT_POST_OPERATION_FLAGS Flags)
+{
+    PDLP_CAPTURE_READ_CONTEXT read = (PDLP_CAPTURE_READ_CONTEXT)CompletionContext;
+    FLT_POSTOP_CALLBACK_STATUS postStatus;
+    if (read == NULL) return FLT_POSTOP_FINISHED_PROCESSING;
+    /* No user bytes were touched, including cancellation, lower-stack failure,
+     * teardown, or inability to queue a safe completion. Filter Manager owns
+     * the swapped MDL and restores the original IOPB before calling us, just as
+     * in swapBuffers. Do not restore IOPB pointers or free that MDL here. */
+    if (FlagOn(Flags, FLTFL_POST_OPERATION_DRAINING)) {
+        /* Data is a COPY during detach: only clean up our completion context.
+         * Do not modify IoStatus, queue completion, or copy private bytes to
+         * the original destination. That destination remains untouched. */
+        DlpCaptureReadFree(FltObjects, read);
+        return FLT_POSTOP_FINISHED_PROCESSING;
+    }
+    if (!NT_SUCCESS(Data->IoStatus.Status) || Data->IoStatus.Information == 0) {
+        Data->IoStatus.Information = 0;
+        DlpCaptureReadFree(FltObjects, read);
+        return FLT_POSTOP_FINISHED_PROCESSING;
+    }
+    if (FltDoCompletionProcessingWhenSafe(Data, FltObjects, CompletionContext, Flags,
+            DlpPostReadSafe, &postStatus)) return postStatus;
+    Data->IoStatus.Status = STATUS_ACCESS_DENIED;
+    Data->IoStatus.Information = 0;
+    DlpCaptureReadFree(FltObjects, read);
+    return FLT_POSTOP_FINISHED_PROCESSING;
+}
+
+FLT_PREOP_CALLBACK_STATUS FLTAPI DlpPreRead(
+    _Inout_ PFLT_CALLBACK_DATA Data, _In_ PCFLT_RELATED_OBJECTS FltObjects,
+    _Flt_CompletionContext_Outptr_ PVOID *CompletionContext)
+{
+    PDLP_CAPTURE_READ_CONTEXT read = NULL;
+    PDLP_INSTANCE_CONTEXT instance = NULL;
+    PDLP_HANDLE_CONTEXT handle = NULL;
+    PEPROCESS reader;
+    PMDL privateMdl = NULL;
+    PMDL originalMdl;
+    NTSTATUS status;
+    ULONG length = Data->Iopb->Parameters.Read.Length, allocationLength, sector;
+    FLT_PREOP_CALLBACK_STATUS policy;
+    *CompletionContext = NULL;
+    /* The private-snapshot read path is the other half of create-time
+     * containment: it delivers bytes out of a lease under a committed grant.
+     * Without a lease there is nothing for it to serve, so the sensitivity
+     * scope uses the ordinary policy read path, which classifies and holds the
+     * read until this reader's windows are verified excluded. */
+    if (length == 0 || gDlpData.CaptureMode != 2 || !DlpCaptureCreateContainment() ||
+            DlpCaptureTrustedIo(Data, FltObjects))
+        return DlpPreReadPolicy(Data, FltObjects, CompletionContext);
+    /* An unsafe/unresolvable scope cannot authorize an unbuffered disclosure. */
+    if (KeGetCurrentIrql() > APC_LEVEL) return DlpDenyRead(Data);
+    if (DlpCaptureScope(Data, KeGetCurrentIrql() != PASSIVE_LEVEL || IoGetTopLevelIrp() != NULL) != 2 &&
+        !DlpCaptureObjectImmutable(FltObjects))
+        return DlpPreReadPolicy(Data, FltObjects, CompletionContext);
+    if (FlagOn(Data->Iopb->IrpFlags, IRP_PAGING_IO | IRP_SYNCHRONOUS_PAGING_IO)) {
+        PDLP_STREAM_CONTEXT stream = NULL;
+        DLP_CAPTURE_READ_STAMP stamp = {0};
+        BOOLEAN permitted = FALSE;
+        /* A readonly section can fault in Cache Manager context, long after
+         * the viewer closes its handle. CREATE already committed disclosure
+         * (including sticky capture closure for sensitive content) before
+         * releasing that handle. The retained share-deny lease keeps these
+         * bytes immutable; no new reader identity/IPC belongs on paging I/O.
+         * The fresh activation contract must also cover handle delegation.
+         * Pending leases and pre-activation views cannot use this path. */
+        if (NT_SUCCESS(FltGetStreamContext(FltObjects->Instance, FltObjects->FileObject,
+                (PFLT_CONTEXT *)&stream)) && stream != NULL) {
+            permitted = DlpCaptureDeliveryStamp(FltObjects->FileObject, stream, &stamp);
+            FltReleaseContext((PFLT_CONTEXT)stream);
+        }
+        return permitted ? FLT_PREOP_SUCCESS_NO_CALLBACK : DlpDenyRead(Data);
+    }
+    if (FLT_IS_FASTIO_OPERATION(Data)) return FLT_PREOP_DISALLOW_FASTIO;
+    /* MDL-read/compressed/minor operations have different output ownership.
+     * They need their own verified protocol; never let them use a plain copy. */
+    if (!FLT_IS_IRP_OPERATION(Data) || Data->Iopb->MinorFunction != 0 ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL || IoGetTopLevelIrp() != NULL ||
+        length > DLP_CAPTURE_READ_LIMIT) return DlpDenyRead(Data);
+    reader = FltGetRequestorProcess(Data);
+    if (reader == NULL || !NT_SUCCESS(FltGetStreamHandleContext(FltObjects->Instance,
+            FltObjects->FileObject, (PFLT_CONTEXT *)&handle)) || handle == NULL) return DlpDenyRead(Data);
+    status = handle->CaptureAdmitted != 0 &&
+        handle->CaptureOpenEpoch == InterlockedCompareExchange(&gDlpData.Epoch, 0, 0) &&
+        handle->CaptureReaderPid == (ULONG)(ULONG_PTR)PsGetProcessId(reader) &&
+        handle->CaptureReaderCreated == (ULONGLONG)PsGetProcessCreateTimeQuadPart(reader) &&
+        handle->CaptureReaderSession == PsGetProcessSessionId(reader) ? STATUS_SUCCESS : STATUS_ACCESS_DENIED;
+    FltReleaseContext((PFLT_CONTEXT)handle);
+    if (!NT_SUCCESS(status)) return DlpDenyRead(Data);
+    policy = DlpPreReadPolicy(Data, FltObjects, CompletionContext);
+    if (policy != FLT_PREOP_SUCCESS_NO_CALLBACK) return policy;
+    allocationLength = length;
+    if (FlagOn(Data->Iopb->IrpFlags, IRP_NOCACHE)) {
+        if (!NT_SUCCESS(FltGetInstanceContext(FltObjects->Instance, (PFLT_CONTEXT *)&instance)) || instance == NULL)
+            return DlpDenyRead(Data);
+        sector = instance->SectorSize;
+        FltReleaseContext((PFLT_CONTEXT)instance);
+        if (sector == 0 || length > MAXULONG - (sector - 1)) return DlpDenyRead(Data);
+        allocationLength = (length + sector - 1) & ~(sector - 1);
+    }
+    if (!ExAcquireRundownProtection(&DlpCaptureImmutableRundown)) return DlpDenyRead(Data);
+    /* Ownership leaves this callback through CompletionContext on success;
+     * DlpPostRead/DlpPostReadSafe release it on every completion path. */
+#pragma warning(suppress: 4996 28197)
+    read = ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(*read), DLP_CAPTURE_READ_TAG);
+    if (read == NULL) {
+        ExReleaseRundownProtection(&DlpCaptureImmutableRundown);
+        return DlpDenyRead(Data);
+    }
+    RtlZeroMemory(read, sizeof(*read));
+    read->RundownHeld = TRUE;
+    ObReferenceObject(reader);
+    read->Reader = reader;
+    read->AllocationLength = allocationLength;
+    read->RequestedLength = length;
+    if (!NT_SUCCESS(FltGetStreamContext(FltObjects->Instance, FltObjects->FileObject,
+            (PFLT_CONTEXT *)&read->Stream)) || read->Stream == NULL ||
+        !DlpCaptureDeliveryStamp(FltObjects->FileObject, read->Stream, &read->Stamp)) goto deny;
+    if (read->Stamp.Verdict == DLP_EXFIL_DENY) {
+        status = DlpCaptureGrantAcquire(reader, (ULONG)read->Stamp.Epoch, &read->Grant);
+        if (!NT_SUCCESS(status)) goto deny;
+        read->GrantHeld = TRUE;
+    }
+    /* Lock the ORIGINAL destination before replacing either parameter. The
+     * original MDL remains owned by Filter Manager/I/O manager until completion. */
+    if (Data->Iopb->Parameters.Read.MdlAddress == NULL) {
+        status = FltLockUserBuffer(Data);
+        if (!NT_SUCCESS(status)) goto deny;
+    }
+    originalMdl = Data->Iopb->Parameters.Read.MdlAddress;
+    if (originalMdl == NULL || originalMdl->Next != NULL || MmGetMdlByteCount(originalMdl) < length) goto deny;
+    read->OriginalSystemBuffer = MmGetSystemAddressForMdlSafe(originalMdl, NormalPagePriority | MdlMappingNoExecute);
+    if (read->OriginalSystemBuffer == NULL) goto deny;
+    read->PrivateBuffer = FltAllocatePoolAlignedWithTag(FltObjects->Instance,
+        NonPagedPoolNx, allocationLength, DLP_CAPTURE_READ_TAG);
+    if (read->PrivateBuffer == NULL) goto deny;
+    RtlZeroMemory(read->PrivateBuffer, allocationLength);
+    privateMdl = IoAllocateMdl(read->PrivateBuffer, allocationLength, FALSE, FALSE, NULL);
+    if (privateMdl == NULL) goto deny;
+    MmBuildMdlForNonPagedPool(privateMdl);
+    Data->Iopb->Parameters.Read.ReadBuffer = read->PrivateBuffer;
+    Data->Iopb->Parameters.Read.MdlAddress = privateMdl;
+    FltSetCallbackDataDirty(Data);
+    *CompletionContext = read;
+    return FLT_PREOP_SUCCESS_WITH_CALLBACK;
+deny:
+    /* Ownership transfers only after the IOPB swap. On a pre-op failure the
+     * replacement MDL is still ours; the original locked MDL is never ours. */
+    if (privateMdl != NULL) IoFreeMdl(privateMdl);
+    DlpCaptureReadFree(FltObjects, read);
+    return DlpDenyRead(Data);
+}
+
 /* ------------------------------------------------------------------------- *
  *  DlpPreAcquireForSection (IRP_MJ_ACQUIRE_FOR_SECTION_SYNCHRONIZATION, pre) *
  *                                                                           *
  *  The MAPPED-read half of read-deny. When an exfil PID creates a data       *
  *  section over a file, the ensuing reads are page faults (paging I/O) that   *
  *  never reach DlpPreRead -- so we block the SECTION here. This callback is   *
- *  cache-only (stream ctx / SensFile / CleanFile, seeded by the DlpPreRead    *
+ *  cache-only (versioned stream context, seeded by DlpPreRead               *
  *  classifier); we never read or up-call on the delicate section path, and an *
  *  UNKNOWN mapping by an exfil PID fails secure per ExfilReadFailBlock.       *
  * ------------------------------------------------------------------------- */
@@ -2216,12 +3771,12 @@ DlpPreAcquireForSection(_Inout_ PFLT_CALLBACK_DATA Data,
     ULONG pid, reason;
     LONG verdict = DLP_EXFIL_UNKNOWN;
     PDLP_STREAM_CONTEXT ctx = NULL;
-    ULONGLONG fileId = 0;
 
     *CompletionContext = NULL;
 
     /* 1. Kill-switch. */
-    if (gDlpData.ExfilReadBlockEnabled != DLP_EXFILREAD_ENABLED && gDlpData.BluetoothMode != 1) {
+    if (gDlpData.ExfilReadBlockEnabled != DLP_EXFILREAD_ENABLED && gDlpData.BluetoothMode != 1 && gDlpData.CaptureMode == 0 &&
+        InterlockedCompareExchange(&gDlpData.RemoteControlMode, 0, 0) == DLP_REMOTE_OFF) {
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
     /* 2. Our OWN classification read lazily creates this file's data section on
@@ -2234,17 +3789,39 @@ DlpPreAcquireForSection(_Inout_ PFLT_CALLBACK_DATA Data,
             != SyncTypeCreateSection) {
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
-    /* 4. Leave EXECUTE mappings (image / DLL load) alone -- you cannot execute a
-     *    data document, and we must not interfere with code loading. Data read/
-     *    copy-on-write maps (what a file transfer uses) fall through. */
-    if (FlagOn(Data->Iopb->Parameters.AcquireForSectionSynchronization.PageProtection,
-               PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
-               PAGE_EXECUTE_WRITECOPY)) {
+    /* Capture access control is at CREATE, backed by a retained immutable
+     * file handle and session admission. This callback also serves cache
+     * initialization; it has no supported arbitrary policy-denial contract.
+     * Do not fail a section here or infer user mapping from PAGE_READWRITE.
+     * The independent legacy channel policies below retain their behavior. */
+    /* Executable data mappings can read sensitive bytes too. Only a real
+     * image section is exempt from document classification. */
+    if (FlagOn(Data->Iopb->Parameters.AcquireForSectionSynchronization.AllocationAttributes, SEC_IMAGE)) {
+        if (InterlockedCompareExchange(&gDlpData.RemoteControlMode, 0, 0) != DLP_REMOTE_OFF &&
+            !DlpShouldSkip(Data, FltObjects) && DlpRemoteDenySection(Data, FltObjects)) {
+            Data->IoStatus.Status = STATUS_INSUFFICIENT_RESOURCES;
+            Data->IoStatus.Information = 0;
+            return FLT_PREOP_COMPLETE;
+        }
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+    if (FltObjects->FileObject != NULL && FltObjects->FileObject->WriteAccess &&
+        FlagOn(Data->Iopb->Parameters.AcquireForSectionSynchronization.PageProtection,
+            PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY) &&
+        NT_SUCCESS(FltGetStreamContext(FltObjects->Instance, FltObjects->FileObject,
+            (PFLT_CONTEXT *)&ctx)) && ctx != NULL) {
+        InterlockedExchange(&ctx->WritableMapped, 1);
+        DlpInvalidateStream(ctx);
+        FltReleaseContext((PFLT_CONTEXT)ctx); ctx = NULL;
     }
     /* 5. PASSIVE + FileObject + skip agent/System (paging flag is irrelevant here). */
     if (DlpShouldSkip(Data, FltObjects)) {
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+    if (DlpRemoteDenySection(Data, FltObjects)) {
+        Data->IoStatus.Status = STATUS_INSUFFICIENT_RESOURCES;
+        Data->IoStatus.Information = 0;
+        return FLT_PREOP_COMPLETE;
     }
     /* 6. Only exfil-channel PIDs -- or a requestor in a flagged REMOTE (RDP)
      *    session (mapped-read half of the same gate). */
@@ -2255,11 +3832,9 @@ DlpPreAcquireForSection(_Inout_ PFLT_CALLBACK_DATA Data,
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
 
-    /* 7. Cache-only decision:
-     *      stream ctx  -> authoritative (DENY/ALLOW),
-     *      else SensFile by file id (cross-open) -> deny,
-     *      else CleanFile -> allow,
-     *      else UNKNOWN -> fail-safe (ExfilReadFailBlock). */
+    /* 7. Cache-only decision for this actual stream and current content version.
+     * No carrier-wide file-id allow can authorize a different ADS.
+     * UNKNOWN falls back to ExfilReadFailBlock. */
     if (NT_SUCCESS(FltGetStreamContext(FltObjects->Instance, FltObjects->FileObject,
                                        (PFLT_CONTEXT *)&ctx)) && ctx != NULL) {
         verdict = InterlockedCompareExchange((reason == DLP_REASON_BLUETOOTH ? &ctx->BluetoothVerdict : &ctx->ExfilVerdict), 0, 0);
@@ -2269,27 +3844,14 @@ DlpPreAcquireForSection(_Inout_ PFLT_CALLBACK_DATA Data,
          * through to the epoch-checked file-id caches and then the fail-safe — and
          * the buffered-read classifier re-scores and re-stamps it. */
         if (verdict != DLP_EXFIL_UNKNOWN &&
-            InterlockedCompareExchange((reason == DLP_REASON_BLUETOOTH ? &ctx->BluetoothEpoch : &ctx->Epoch), 0, 0) !=
-                InterlockedCompareExchange(&gDlpData.Epoch, 0, 0)) {
+            (InterlockedCompareExchange(&ctx->VerdictVersion, 0, 0) != InterlockedCompareExchange(&ctx->ContentVersion, 0, 0) ||
+             InterlockedCompareExchange(&ctx->WritesInFlight, 0, 0) != 0 ||
+             InterlockedCompareExchange((reason == DLP_REASON_BLUETOOTH ? &ctx->BluetoothEpoch : &ctx->Epoch), 0, 0) !=
+                InterlockedCompareExchange(&gDlpData.Epoch, 0, 0))) {
             verdict = DLP_EXFIL_UNKNOWN;
         }
         FltReleaseContext((PFLT_CONTEXT)ctx);
     }
-    if (reason != DLP_REASON_BLUETOOTH && verdict == DLP_EXFIL_UNKNOWN) {
-        FILE_INTERNAL_INFORMATION intInfo;
-        RtlZeroMemory(&intInfo, sizeof(intInfo));
-        if (NT_SUCCESS(FltQueryInformationFile(FltObjects->Instance,
-                FltObjects->FileObject, &intInfo, sizeof(intInfo),
-                FileInternalInformation, NULL))) {
-            fileId = (ULONGLONG)intInfo.IndexNumber.QuadPart;
-        }
-        if (fileId != 0 && DlpSensFileLookup(fileId, 0)) {
-            verdict = DLP_EXFIL_DENY;
-        } else if (fileId != 0 && DlpCleanFileLookup(fileId, 0)) {
-            verdict = DLP_EXFIL_ALLOW;
-        }
-    }
-
     /* Deny a KNOWN-sensitive mapping; and, when fail-secure is configured, also
      * deny an UNKNOWN one (an exfil tool mapping an in-scope file we have not yet
      * cleared -- e.g. it maps without ever issuing a buffered read the classifier
@@ -2299,7 +3861,10 @@ DlpPreAcquireForSection(_Inout_ PFLT_CALLBACK_DATA Data,
      * MmCreateSection then aborts the mmap/copy. */
     if (verdict == DLP_EXFIL_DENY ||
         (verdict == DLP_EXFIL_UNKNOWN && (reason == DLP_REASON_BLUETOOTH || gDlpData.ExfilReadFailBlock))) {
-        Data->IoStatus.Status = STATUS_ACCESS_DENIED;
+        /* This FSFilter callback permits an insufficient-resources failure for
+         * section creation. Use that supported status rather than an ordinary
+         * IRP access-denied status. No section is created on denial. */
+        Data->IoStatus.Status = STATUS_INSUFFICIENT_RESOURCES;
         Data->IoStatus.Information = 0;
         return FLT_PREOP_COMPLETE;
     }

@@ -43,6 +43,12 @@ cl.exe /nologo /c /W4 /WX /wd4324 /wd4201 /wd4214 /sdl /guard:cf /GS /O2 /GF /Gy
   /Fobuild\out\comms.obj src\comms.c
 if errorlevel 1 goto :fail
 
+echo === compile capture_process.c ===
+cl.exe /nologo /c /W4 /WX /wd4324 /wd4201 /wd4214 /sdl /guard:cf /GS /O2 /GF /Gy /GR- /kernel ^
+  /D_WIN64 /D_AMD64_ /DAMD64 /DNTDDI_VERSION=0x0A000000 /D_WIN32_WINNT=0x0A00 ^
+  /Fobuild\out\capture_process.obj src\capture_process.c
+if errorlevel 1 goto :fail
+
 echo === compile dlpflt.rc (version resource) ===
 setlocal
 set INCLUDE=%RCINCLUDE%
@@ -53,7 +59,7 @@ endlocal
 echo === link dlpflt.sys ===
 link.exe /NOLOGO /OUT:build\out\dlpflt.sys /DRIVER /SUBSYSTEM:NATIVE,10.00 /ENTRY:GsDriverEntry ^
   /NODEFAULTLIB /RELEASE /INTEGRITYCHECK /GUARD:CF ^
-  build\out\dlpflt.obj build\out\comms.obj build\out\dlpflt.res ^
+  build\out\dlpflt.obj build\out\comms.obj build\out\capture_process.obj build\out\dlpflt.res ^
   fltMgr.lib ntoskrnl.lib hal.lib wdmsec.lib BufferOverflowFastFailK.lib
 if errorlevel 1 goto :fail
 

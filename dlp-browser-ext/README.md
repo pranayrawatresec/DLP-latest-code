@@ -23,7 +23,8 @@ itself is done by the Rust `dlp-agent browser-host` subcommand (a separate task)
 - Drag-and-drop of files onto a page.
 - Paste of text into a page.
 - Programmatic uploads via `fetch()` / `XMLHttpRequest` whose body is a
-  `File` / `Blob` / `FormData` (the common webmail + cloud-web-UI path). Hooked in
+  `File` / `Blob` / `FormData`, text, `URLSearchParams`, `ArrayBuffer` or a supported
+  `Request` body. Hooked in
   the page's own JS realm by `inject.js` because MV3 `webRequest` **cannot** block
   request bodies.
 
@@ -46,12 +47,11 @@ itself is done by the Rust `dlp-agent browser-host` subcommand (a separate task)
   picked file's disk *path*, but not its *content* — so for binary uploads
   (PDF/DOCX/XLSX/…) the extension reads the file's bytes and sends them
   (`scan_bytes`, base64) to the host, which runs the full `verdict_bytes` engine
-  (extract → fingerprint). This is the endpoint-DLP / Purview-equivalent binary
-  path. Caps/limits, stated honestly: content is read up to **4 MiB** (matching
-  the host + kernel cap); a file larger than that is sent truncated (best-effort —
-  structured formats like DOCX may not extract from a prefix). **Images still need
-  OCR**, which is deferred, so an image upload is not content-matched. If the bytes
-  can't be read at all, it falls back to name-only (`scan_file`).
+  (extract → fingerprints and enabled ML). The complete captured body must fit
+  the **4 MiB** host limit; oversized, unreadable and unsupported bodies receive
+  no-send behavior instead of sending a prefix or using name-only approval.
+  Image bytes need an applicable image/OCR handler to become inspectable; they
+  do not become clean merely because text extraction cannot read them.
 
 ---
 
@@ -99,8 +99,8 @@ does not carry thresholds; it trusts the host's verdict and enforces it.
 |---|---|
 | `manifest.json` | MV3 manifest. Background service worker + two content scripts (ISOLATED `content.js`, MAIN-world `inject.js`). Permissions: `nativeMessaging`, `scripting`; `host_permissions: <all_urls>`. |
 | `background.js` | Owns the single `connectNative("com.dlp.browser_host")` port, speaks the pinned protocol, correlates requests by `id`, applies fail-secure on host loss. |
-| `content.js` | ISOLATED world. Hooks file inputs / drag-drop / paste / form-submit, reads text prefixes, requests verdicts from the background, cancels blocked uploads, shows an in-page banner. Bridges the MAIN-world fetch/XHR hook. |
-| `inject.js` | MAIN world. Wraps `fetch` / `XMLHttpRequest.send` to screen `File`/`Blob`/`FormData` bodies and abort on a block verdict. |
+| `content.js` | ISOLATED world. Holds supported file input / drag-drop / paste content for inspection before replaying approved events. Shows an in-page banner and bridges the MAIN-world hook. |
+| `inject.js` | MAIN world. Captures bounded immutable fetch/XHR bodies and sends them after approval. A page can still bypass or tamper with MAIN-world cooperation. |
 | `nativehost/com.dlp.browser_host.json` | Native messaging host manifest template (path + `allowed_origins` with the extension-id placeholder). |
 | `install-native-host.ps1` | Writes the launcher `.cmd`, materialises the host manifest, and registers it under Chrome + Edge `NativeMessagingHosts` (HKCU or HKLM). |
 

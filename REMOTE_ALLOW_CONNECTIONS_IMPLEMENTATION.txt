@@ -1,0 +1,74 @@
+REMOTE CONNECTIONS WITH SENSITIVE-READ ENFORCEMENT - 2026-10-07
+
+Requested behavior
+Allow RustDesk/AnyDesk/configured remote-tool network connections while Enforce
+continues to deny new sensitive-file reads in sessions with observed remote risk.
+The application reader approval (for example, Edge) does not override this deny.
+
+Policy
+The existing mode and file policy stay intact. Admission is now explicit:
+  deny_configured_tools: original behavior; Enforce installs exact-tool WFP denies.
+  allow_connections: Enforce applies file controls without installing that network
+    deny. Audit still observes without additional remote enforcement.
+Existing defaults and authored policy values are preserved. No automatic change
+to this option, ordinary reader rules, ML settings or other network scopes occurs.
+Tool paths remain required for identifying remote processes. Known-tool detection
+supplements configured paths; a running process is risk evidence, not proof that
+a peer has connected. Use canonical installed executable paths.
+
+Endpoint transition
+The new agent acknowledges the current driver snapshot, attached volumes and
+completed observation before removing retained remote-owned WFP blocks when
+switching Enforce to allow_connections. This guard also applies after restart.
+Cleanup errors or incomplete read readiness retain existing blocks and report
+degraded state. Read enforcement is still attempted if the connection gate fails.
+Unrelated WFP/egress policies are not removed.
+
+Status reports admission, network_state_verified, network_policy_applied and
+sensitive_read_controls_applied separately. For healthy Enforce+allow_connections:
+  admission=allow_connections, mode=enforce, fresh=true, policy_current=true,
+  driver_protocol=2, driver_applied=true, volumes_attached=true,
+  network_filters=0, network_state_verified=true, network_policy_applied=true,
+  sensitive_read_controls_applied=true, configured_controls_applied=true,
+  last_error=null; the tested viewer session must be in restricted_sessions.
+These attest applied controls only, not universal capture prevention or the
+absence of independent network rules.
+
+Compatibility
+No minifilter source or wire-format change is needed; driver protocol 2 remains.
+New agents request management policy contract 3 and store cache schema 3.
+Legacy caches 1/2 remain readable; only equivalent inert Off projections permit
+same-version representation migration. Enabled same-version mutations and
+rollbacks remain rejected. Older agents receive 426 for enabled allow_connections
+and retain previous cached policy. Off is projected into older supported admission
+semantics for cleanup. Old-agent policy_current checks its local cache, so verify
+the actual admission and new agent version instead of relying on that flag alone.
+An old agent cannot read a schema-3 cache: rollback must preserve equivalent
+policy semantics and must not discard a concurrently changed enabled policy.
+
+Management migration 027_remote_allow_connections.sql only expands the CHECK.
+The local database migration was applied transactionally with snapshots and
+assertions that policy rows, versions, timestamps, defaults and other DLP policy
+digests were unchanged. The mTLS listener was restarted to load contract 3.
+The UI preserves the saved choice until an explicit versioned/audited save.
+
+Boundaries that remain
+- Previously rendered PDFs, existing data/handles/mappings and screenshots are
+  not revoked or blanked. This feature blocks new reads after risk is detected.
+- Observation is polled (up to five seconds between polls plus inventory work),
+  leaving a startup gap. Unseen inaccessible processes and custom tools are not
+  universally identified. Session-0/kernel exclusions remain.
+- All-files Unknown=Block can deny RustDesk/Edge DLLs or other resources. A failed
+  connection/launch caused by unknown content is an availability problem, not
+  evidence of sensitive-file detection. Keep that case separate in testing.
+- Service-mediated transfers, arbitrary capture, clipboard/file-transfer channels,
+  network shares and actual remote-peer behavior require their own validation.
+  Permission to connect is not a confidentiality guarantee for those channels.
+
+Evidence and manual acceptance
+D:\DLP_VM_TESTS\remote-allow-connections-20261007
+See RESULTS.txt for exact build/deployment state and checks. Manual acceptance:
+verify working connection, detected viewer session, fresh sensitive PDF denied,
+confirmed-clean PDF allowed, cold viewer launch, repeated opens, restart recovery,
+and restoration of the previous policy. Use synthetic test files and retain the
+VMware console for access while exercising strict unknown behavior.

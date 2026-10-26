@@ -6,55 +6,15 @@
 // background worker for a verdict over the PINNED native-messaging protocol,
 // and on "block" cancels the upload / form submit and warns the user in-page.
 //
-// It never reads binary file bytes for transport: text-like files are read as
-// text (scan_text); everything else is scanned by name only (scan_file). See
+// Complete file bytes are inspected through the local native host.
+// Requests above the inspection bound are held. See
 // README.md "Honest limits".
 
 'use strict';
 
 // --- config ---------------------------------------------------------------
 
-// Read at most this many bytes of a text-like file into the scan_text request.
-const MAX_TEXT_BYTES = 1024 * 1024; // 1 MiB
-
-// Read at most this many bytes of a BINARY file (PDF/DOCX/…) to send as content
-// for real content inspection (scan_bytes). Matches the host + kernel content cap.
-const MAX_SCAN_BYTES = 4 * 1024 * 1024; // 4 MiB
-
-// Extensions we treat as text and read inline. Everything else -> scan_file
-// (name only). This is deliberately conservative.
-const TEXT_EXTENSIONS = new Set([
-  'txt', 'text', 'csv', 'tsv', 'log', 'md', 'markdown', 'json', 'xml', 'yaml',
-  'yml', 'html', 'htm', 'rtf', 'ini', 'conf', 'cfg', 'sql', 'js', 'ts', 'py',
-  'java', 'c', 'h', 'cpp', 'cs', 'go', 'rs', 'sh', 'ps1', 'bat',
-]);
-
-// --- verdict plumbing -----------------------------------------------------
-
-function extOf(name) {
-  const i = String(name || '').lastIndexOf('.');
-  return i >= 0 ? name.slice(i + 1).toLowerCase() : '';
-}
-
-function isTextLike(file) {
-  if (file.type && file.type.startsWith('text/')) return true;
-  if (file.type === 'application/json' || file.type === 'application/xml') return true;
-  return TEXT_EXTENSIONS.has(extOf(file.name));
-}
-
-function readTextPrefix(file) {
-  return new Promise((resolve) => {
-    try {
-      const slice = file.slice(0, MAX_TEXT_BYTES);
-      const reader = new FileReader();
-      reader.onload = () => resolve(String(reader.result || ''));
-      reader.onerror = () => resolve('');
-      reader.readAsText(slice);
-    } catch (_e) {
-      resolve('');
-    }
-  });
-}
+const MAX_SCAN_BYTES = 4 * 1024 * 1024; // inspect complete files within this bound
 
 // Ask the background worker (which owns the native host) for a verdict.
 function requestVerdict(req) {
@@ -74,7 +34,7 @@ function requestVerdict(req) {
   });
 }
 
-// Read up to MAX_SCAN_BYTES of a Blob/File and return base64 (WITHOUT the
+// Read a size-checked Blob/File and return base64 (WITHOUT the
 // "data:...;base64," prefix), or '' on failure. The browser gives us the file's
 // CONTENT (it only hides the disk *path*), so readAsDataURL yields the bytes as
 // base64 — the browser-native way to encode a Blob without stack-blowing on large
@@ -99,18 +59,10 @@ function readBytesBase64(file) {
 
 // Scan a single File object. Returns a verdict object.
 async function scanFile(file, url, origin) {
-  if (isTextLike(file)) {
-    const text = await readTextPrefix(file);
-    return requestVerdict({ kind: 'scan_text', text, url, origin });
-  }
-  // Binary file (PDF/DOCX/XLSX/…): send its BYTES so the host runs real content
-  // inspection (verdict_bytes) — not name-only. This is the endpoint-DLP / Purview
-  // equivalent for binary uploads.
+  // A prefix cannot clear the whole upload, regardless of its extension.
+  if (file.size > MAX_SCAN_BYTES) return { verdict: 'block', reason: 'File exceeds complete-inspection limit' };
   const contentB64 = await readBytesBase64(file);
-  if (!contentB64) {
-    // Could not read the bytes → fall back to name-only (best effort).
-    return requestVerdict({ kind: 'scan_file', path: file.name, url, origin });
-  }
+  if (!contentB64 && file.size !== 0) return { verdict: 'block', reason: 'File bytes could not be inspected' };
   return requestVerdict({ kind: 'scan_bytes', path: file.name, content_b64: contentB64, url, origin });
 }
 
@@ -163,6 +115,8 @@ function verdictText(v) {
 const blockedInputs = new WeakSet();
 // Inputs with a scan still in flight — block submit until they resolve.
 const pendingInputs = new WeakSet();
+const approvedEvents = new WeakSet();
+const inputScans = new WeakMap();
 
 function pageUrl() {
   try { return location.href; } catch (_e) { return ''; }
@@ -177,9 +131,17 @@ document.addEventListener(
   async (ev) => {
     const el = ev.target;
     if (!el || el.tagName !== 'INPUT' || el.type !== 'file') return;
-    if (!el.files || el.files.length === 0) return;
+    if (approvedEvents.has(ev)) return;
+    if (!el.files || el.files.length === 0) {
+      inputScans.delete(el); pendingInputs.delete(el); blockedInputs.delete(el); return;
+    }
+    ev.stopImmediatePropagation();
+    const scanToken = {}; inputScans.set(el, scanToken);
 
     const files = Array.from(el.files);
+    // Hold the actual FileList too: a native form submit or polling script
+    // must not obtain the selected bytes while the decision is pending.
+    try { el.value = ''; } catch (_e) { blockedInputs.add(el); return; }
     pendingInputs.add(el);
     blockedInputs.delete(el);
 
@@ -196,60 +158,110 @@ document.addEventListener(
         showBanner('DLP warning: this upload contains flagged content' + worstReason, 'warn');
       }
     }
+    if (inputScans.get(el) !== scanToken) return;
     pendingInputs.delete(el);
 
     if (blocked) {
       blockedInputs.add(el);
       try { el.value = ''; } catch (_e) { /* readonly some frameworks */ }
       showBanner('DLP blocked this upload: sensitive data detected' + worstReason, 'block');
+    } else {
+      try {
+        const restored = new DataTransfer();
+        for (const file of files) restored.items.add(file);
+        el.files = restored.files;
+        approvedReplay(el, new Event('change', { bubbles: true }));
+      } catch (_e) { blockedInputs.add(el); showBanner('DLP could not release the approved selection', 'block'); }
     }
   },
   true // capture
 );
 
-// 2) drag-drop onto the page
-document.addEventListener(
-  'drop',
-  async (ev) => {
-    const dt = ev.dataTransfer;
-    if (!dt) return;
-    const files = dt.files ? Array.from(dt.files) : [];
-    if (files.length === 0) return;
+// Hold the event before any await. Default browser actions and page handlers
+// run synchronously; preventDefault after inspection is already too late.
+function holdEvent(ev) { ev.preventDefault(); ev.stopImmediatePropagation(); }
+function approvedReplay(target, event) {
+  approvedEvents.add(event);
+  target.dispatchEvent(event);
+}
 
-    // We cannot synchronously know the drop target's intent, so scan and warn.
-    for (const f of files) {
-      const v = await scanFile(f, pageUrl(), pageOrigin());
-      if (v.verdict === 'block') {
-        // Best effort: cancel the drop if still cancelable.
-        try { ev.preventDefault(); ev.stopPropagation(); } catch (_e) {}
-        showBanner('DLP blocked a dropped file: sensitive data detected' + verdictText(v), 'block');
-        break;
-      } else if (v.verdict === 'warn') {
-        showBanner('DLP warning on dropped file' + verdictText(v), 'warn');
-      }
+// 2) drag-drop onto the page.
+document.addEventListener('drop', async (ev) => {
+  if (approvedEvents.has(ev)) return;
+  const dt = ev.dataTransfer;
+  if (!dt) return;
+  const files = Array.from(dt.files || []);
+  const types = Array.from(dt.types || []);
+  if (!files.length && !types.length) return;
+  const target = ev.target;
+  const replay = new DataTransfer();
+  for (const f of files) replay.items.add(f);
+  const texts = [];
+  for (const type of types) {
+    if (type === 'Files') continue;
+    const text = dt.getData(type);
+    replay.setData(type, text); texts.push(text);
+  }
+  holdEvent(ev);
+  for (const f of files) {
+    const v = await scanFile(f, pageUrl(), pageOrigin());
+    if (v.verdict === 'block') { showBanner('DLP blocked a dropped file' + verdictText(v), 'block'); return; }
+  }
+  if (texts.length) {
+    for (const text of texts) {
+      const v = await scanText(text, pageUrl(), pageOrigin());
+      if (v.verdict === 'block') { showBanner('DLP blocked dropped content' + verdictText(v), 'block'); return; }
     }
-  },
-  true
-);
+  }
+  if (!target.isConnected) return;
+  approvedReplay(target, new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: replay }));
+}, true);
 
-// 3) paste of text into the page
-document.addEventListener(
-  'paste',
-  async (ev) => {
-    const cd = ev.clipboardData;
-    if (!cd) return;
-    const text = cd.getData('text/plain') || '';
-    if (!text) return;
-    const v = await scanText(text, pageUrl(), pageOrigin());
-    if (v.verdict === 'block') {
-      try { ev.preventDefault(); ev.stopPropagation(); } catch (_e) {}
-      showBanner('DLP blocked paste: sensitive data detected' + verdictText(v), 'block');
-    } else if (v.verdict === 'warn') {
-      showBanner('DLP warning on pasted text' + verdictText(v), 'warn');
-    }
-  },
-  true
-);
+// 3) paste. Snapshot every exposed format so benign plain text cannot mask a
+// sensitive HTML alternative. Preserve the original selection while waiting.
+document.addEventListener('paste', async (ev) => {
+  if (approvedEvents.has(ev)) return;
+  const cd = ev.clipboardData;
+  if (!cd) return;
+  const target = ev.target;
+  const text = cd.getData('text/plain') || '';
+  const replay = new DataTransfer();
+  const texts = [];
+  for (const type of Array.from(cd.types || [])) {
+    if (type === 'Files') continue;
+    const value = cd.getData(type);
+    replay.setData(type, value); texts.push(value);
+  }
+  const files = Array.from(cd.files || []);
+  for (const f of files) replay.items.add(f);
+  if (!texts.length && !files.length) return;
+  const selection = document.getSelection();
+  const range = selection && selection.rangeCount ? selection.getRangeAt(0).cloneRange() : null;
+  const start = target.selectionStart, end = target.selectionEnd, original = target.value;
+  holdEvent(ev);
+  for (const f of files) {
+    const v = await scanFile(f, pageUrl(), pageOrigin());
+    if (v.verdict === 'block') { showBanner('DLP blocked pasted file' + verdictText(v), 'block'); return; }
+  }
+  for (const value of texts) {
+    const v = await scanText(value, pageUrl(), pageOrigin());
+    if (v.verdict === 'block') { showBanner('DLP blocked paste' + verdictText(v), 'block'); return; }
+  }
+  if (!target.isConnected || document.activeElement !== target) return;
+  if (typeof original === 'string' && (target.value !== original || target.selectionStart !== start || target.selectionEnd !== end)) return;
+  const event = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: replay });
+  approvedEvents.add(event);
+  // Synthetic paste has no native default insertion. Honor application handlers
+  // first, then reproduce the plain-text insertion if they did not cancel it.
+  if (!target.dispatchEvent(event)) return;
+  if (typeof target.setRangeText === 'function' && typeof start === 'number') {
+    target.setRangeText(text, start, end, 'end');
+    target.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste', data: text }));
+  } else if (target.isContentEditable && range && selection) {
+    selection.removeAllRanges(); selection.addRange(range);
+    document.execCommand('insertText', false, text);
+  }
+}, true);
 
 // 4) form submit — cancel if any file input in the form was blocked or is still
 //    being scanned.

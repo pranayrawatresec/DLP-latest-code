@@ -376,6 +376,10 @@ impl MlEngine {
     ///
     /// Returns the label, the confidence, the chunk geometry and the raw logits.
     /// No text, no snippet, no fragment of the input.
+    pub fn covers_text(&self, text: &str) -> bool {
+        self.max_chars == 0 || text.char_indices().nth(self.max_chars).is_none()
+    }
+
     pub fn classify(&self, raw_text: &str) -> Result<MlPrediction, MlError> {
         let text = self.prepare(raw_text)?;
         let chunker = Chunker::new(&self.tokenizer, self.geometry)?;
@@ -652,10 +656,18 @@ static RUNTIME: OnceLock<Result<(), String>> = OnceLock::new();
 /// Publish an engine as this process's active one (call at startup, and again if
 /// a model update swaps the artifacts).
 pub fn set_active(engine: Arc<MlEngine>) {
+    if let Err(error) = try_set_active(engine) {
+        tracing::warn!(error=%error, "ML engine publication deferred; retaining active engine");
+    }
+}
+pub fn try_set_active(engine: Arc<MlEngine>) -> anyhow::Result<()> {
+    if active().as_ref().is_some_and(|current| Arc::ptr_eq(current, &engine)) { return Ok(()); }
+    let _publication = crate::readstate::begin(true)?;
     match ACTIVE.write() {
         Ok(mut w) => *w = Some(engine),
         Err(e) => *e.into_inner() = Some(engine),
     }
+    Ok(())
 }
 
 /// The active engine, if one has been published.
@@ -669,10 +681,18 @@ pub fn active() -> Option<Arc<MlEngine>> {
 /// Drop the active engine — used when the console turns the ML policy off, so a
 /// disabled feature does not keep 256 MB resident on an employee's PC.
 pub fn unload() {
+    if let Err(error) = try_unload() {
+        tracing::warn!(error=%error, "ML engine unload deferred; retaining active engine");
+    }
+}
+pub fn try_unload() -> anyhow::Result<()> {
+    if active().is_none() { return Ok(()); }
+    let _publication = crate::readstate::begin(true)?;
     match ACTIVE.write() {
         Ok(mut w) => *w = None,
         Err(e) => *e.into_inner() = None,
     }
+    Ok(())
 }
 
 /// Classify with this process's active engine.

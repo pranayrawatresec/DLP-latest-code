@@ -1,0 +1,385 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Capture Protection and Screen Sharing: Options and Design</title>
+<style>
+:root{--bg:#fff;--fg:#1d2330;--mut:#5b6577;--line:#d9dee8;--card:#f5f7fb;--acc:#1f5fbf;--ok:#17703a;--okbg:#e6f4ea;--bad:#a12622;--badbg:#fdeceb;--warn:#8a5a00;--warnbg:#fff4dc;--code:#eef1f7}
+@media(prefers-color-scheme:dark){:root{--bg:#12151c;--fg:#e3e7ef;--mut:#9aa4b6;--line:#2b3242;--card:#1a1f2a;--acc:#6aa5ff;--ok:#6fd195;--okbg:#14301f;--bad:#ff8c86;--badbg:#3a1a19;--warn:#f0c264;--warnbg:#33290f;--code:#202636}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.6 system-ui,Segoe UI,Roboto,sans-serif}
+.wrap{max-width:980px;margin:0 auto;padding:24px 16px 80px}
+h1{font-size:1.8rem;margin:.2em 0}
+h2{font-size:1.4rem;margin:2.2em 0 .5em;padding-top:.6em;border-top:2px solid var(--line)}
+h3{font-size:1.1rem;margin:1.4em 0 .4em}
+p{margin:.5em 0}
+.sub{color:var(--mut)}
+nav{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px 16px;margin:16px 0}
+nav a{color:var(--acc);text-decoration:none;margin-right:14px;white-space:nowrap;display:inline-block}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px 18px;margin:16px 0}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+@media(max-width:700px){.grid{grid-template-columns:1fr}}
+.pro,.con,.note{border-radius:8px;padding:10px 14px;margin:8px 0}
+.pro{background:var(--okbg);border-left:4px solid var(--ok)}
+.con{background:var(--badbg);border-left:4px solid var(--bad)}
+.note{background:var(--warnbg);border-left:4px solid var(--warn)}
+.pro b,.con b,.note b{display:block;margin-bottom:2px}
+ul{margin:.3em 0 .3em 1.2em;padding:0}
+li{margin:.2em 0}
+code,pre{background:var(--code);border-radius:4px;font:13.5px/1.5 Consolas,Menlo,monospace}
+code{padding:1px 5px}
+pre{padding:12px 14px;overflow-x:auto;border:1px solid var(--line)}
+table{border-collapse:collapse;width:100%;margin:12px 0;font-size:.95rem}
+th,td{border:1px solid var(--line);padding:7px 10px;text-align:left;vertical-align:top}
+th{background:var(--card)}
+.tablewrap{overflow-x:auto}
+.tag{display:inline-block;font-size:.78rem;padding:1px 8px;border-radius:99px;border:1px solid var(--line);color:var(--mut);margin-left:6px;vertical-align:middle}
+.tag.go{color:var(--ok);border-color:var(--ok)}
+.tag.later{color:var(--warn);border-color:var(--warn)}
+.flow{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:10px 0}
+.box{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:6px 10px;font-size:.9rem}
+.arrow{color:var(--mut)}
+.screen{display:flex;gap:14px;flex-wrap:wrap;margin:10px 0}
+.mon{border:2px solid var(--line);border-radius:8px;padding:10px;min-width:230px;flex:1;background:var(--bg)}
+.mon h4{margin:0 0 6px;font-size:.9rem;color:var(--mut)}
+.win{border-radius:6px;padding:8px;margin:5px 0;font-size:.88rem}
+.win.sens{background:#c0392b;color:#fff}
+.win.hole{background:repeating-linear-gradient(45deg,transparent 0 8px,var(--line) 8px 9px);border:1px dashed var(--mut);color:var(--mut)}
+.win.norm{background:var(--code)}
+.small{font-size:.88rem;color:var(--mut)}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<h1>Capture Protection and Screen Sharing</h1>
+<p class="sub">Why Google Meet / Teams "share entire screen" fails when capture protection is on, the five options we looked at, and the design we will build. Written 2026-10-22 for the DLP agent build 2026-10-21-test-x64.</p>
+
+<nav>
+<a href="#problem">1. The problem</a>
+<a href="#today">2. How it works today</a>
+<a href="#options">3. The five options</a>
+<a href="#compare">4. Comparison</a>
+<a href="#approach">5. Approach to build</a>
+<a href="#backend">6. Whole-feature backend</a>
+<a href="#test">7. Test plan</a>
+<a href="#risks">8. Risks and open points</a>
+</nav>
+
+<div class="note"><b>How to read this</b>"Verified in code" means I read the source in this repository. "To verify" means it is a claim from outside research or a design intention that has not been tested on your machines yet.</div>
+
+<!-- ============ 1 ============ -->
+<h2 id="problem">1. The problem</h2>
+<p>On the enrolled PC, with capture protection in <b>Enforce</b>, joining Google Meet and sharing the entire screen is blocked. With capture protection <b>Off</b> it works. The cause is verified in code, and it is by design:</p>
+<ul>
+<li>Capture hooks are injected into about 61 processes (your <code>capture-status</code> showed <code>instrumented: 61</code>). Chrome is almost certainly one of them.</li>
+<li>When any process in your desktop session reads a file the agent judges sensitive, the session is added to a "restricted" list (<code>restricted_sessions: [1]</code>).</li>
+<li>Every capture call made by any hooked process in a restricted session returns <code>E_ACCESSDENIED</code>. Meet's entire-screen share uses these APIs, so it fails.</li>
+<li>The restriction lasts until the reader process exits. Closing the file is not enough.</li>
+</ul>
+
+<div class="card">
+<b>Example</b>
+<p>You open <code>plan.docx</code> (classified as sensitive) in Chrome. Then you join a Meet call and click "Entire screen". Chrome asks Windows for a screen capture. The hook inside Chrome sees "session 1 is restricted" and refuses. Meet shows that sharing failed. Nothing in the console explains why, because attempts are not logged.</p>
+</div>
+
+<!-- ============ 2 ============ -->
+<h2 id="today">2. How it works today (three layers)</h2>
+<div class="tablewrap"><table>
+<tr><th>Layer</th><th>What it does</th><th>Where</th></tr>
+<tr><td><b>A. Window exclusion</b></td><td>A thread injected into the reader process marks every window of that process <code>WDA_EXCLUDEFROMCAPTURE</code>, re-applies it every 100 ms, and reads it back to confirm. Windows then leaves those windows out of every screenshot, recording and screen share.</td><td><code>capture_hook.cpp</code> (<code>HoldThread</code>, <code>DlpCaptureProtectWindows</code>), <code>windows.rs</code> (<code>authorize_reader</code>, <code>reverify_held</code>)</td></tr>
+<tr><td><b>B. Session-wide API deny</b></td><td>Hooks on GDI BitBlt, PrintWindow, DXGI DuplicateOutput/AcquireNextFrame and Windows Graphics Capture return access-denied for <em>every</em> hooked process in a restricted session.</td><td><code>capture_hook.cpp</code> (<code>Denied</code>), <code>capture_policy.h</code> (<code>CaptureBlocked</code>)</td></tr>
+<tr><td><b>C. Fail-closed read</b></td><td>The driver holds a sensitive read until the agent confirms layer A is in place for the reader. If it cannot be confirmed, the read is refused. This is why files closed for you.</td><td><code>mod.rs</code> (<code>authorize_sensitive_reader</code>), driver <code>dlpflt.sys</code></td></tr>
+</table></div>
+
+<div class="flow">
+<span class="box">Sensitive file read</span><span class="arrow">→</span>
+<span class="box">Driver holds the read</span><span class="arrow">→</span>
+<span class="box">Agent excludes reader's windows (A)</span><span class="arrow">→</span>
+<span class="box">Driver releases bytes</span><span class="arrow">→</span>
+<span class="box">Session marked restricted</span><span class="arrow">→</span>
+<span class="box">All captures denied (B)</span>
+</div>
+<p><b>Key observation.</b> In Enforce, bytes are released only after layer A is confirmed. So by the time layer B starts denying, the sensitive windows are already hidden from capture. Layer B is a second, blunt safety net on top of a protection that has already worked. That is why it can be narrowed without removing protection.</p>
+
+<!-- ============ 3 ============ -->
+<h2 id="options">3. The five options in detail</h2>
+
+<!-- Option 1 -->
+<h3>Option 1 &mdash; Make window exclusion the main control <span class="tag go">build</span></h3>
+<div class="card">
+<p><b>What it is.</b> Stop denying capture for the whole session. Let Meet, Teams, Zoom, snipping tools and recorders capture normally, and rely on Windows leaving the sensitive windows out of what they capture.</p>
+<p><b>Example.</b> You have <code>plan.docx</code> open in Notepad and a Meet call in Chrome. You share your entire screen. The other participants see your desktop, Chrome, and a <em>hole</em> where Notepad is. You still see Notepad on your monitor.</p>
+<div class="screen">
+<div class="mon"><h4>What you see</h4><div class="win sens">Notepad: plan.docx (sensitive)</div><div class="win norm">Chrome: Meet call</div></div>
+<div class="mon"><h4>What the other side sees</h4><div class="win hole">(Notepad window omitted)</div><div class="win norm">Chrome: Meet call</div></div>
+</div>
+<div class="grid">
+<div class="pro"><b>Advantages</b><ul>
+<li>Enforce becomes usable in offices that live in Teams, Meet and Zoom.</li>
+<li>Protection is at the Windows compositor, so it covers every capture tool, not only the four APIs we hook.</li>
+<li>Same idea used by Teams Premium, Azure Virtual Desktop and Venn Blue Border (from research, to verify per vendor).</li>
+<li>No extra code in the injected DLL. See section 5.</li>
+</ul></div>
+<div class="con"><b>Limitations</b><ul>
+<li>Covers only windows of the reader process (and same-image parents). Content shown by a different process, a console host or Explorer's preview pane is not covered (stated in our own status output).</li>
+<li>If the reader is Chrome, <em>all</em> Chrome windows disappear from the share, including the Meet tab. Use another app for sensitive files, or expect that.</li>
+<li>Short gap between a window appearing and the 100 ms sweep excluding it.</li>
+<li>Microsoft says the flag is not a security guarantee. An IOActive write-up says some direct-GPU capture paths may still capture flagged windows on certain GPU and driver combinations. To verify on your hardware.</li>
+<li>Does not stop a phone photo.</li>
+</ul></div>
+</div>
+</div>
+
+<!-- Option 2 -->
+<h3>Option 2 &mdash; Keep the API deny as a per-process fallback <span class="tag go">build</span></h3>
+<div class="card">
+<p><b>What it is.</b> Keep layer B, but only for a session that has a sensitive reader whose exclusion is <em>not</em> confirmed. A normal, confirmed reader no longer blocks anything.</p>
+<p><b>Example.</b> Notepad is confirmed excluded. Meet shares fine. Then a rarely used viewer opens a sensitive file and its exclusion fails the read-back check. Now the session is restricted and capture is denied until that viewer exits. The fail-secure rule still holds, but only where a real hole exists.</p>
+<div class="grid">
+<div class="pro"><b>Advantages</b><ul>
+<li>Keeps "fail secure, not fail open" from CLAUDE.md.</li>
+<li>Reuses what exists: the held set and the re-verification loop already know which readers are confirmed (<code>HELD</code>, <code>reverify_held</code>, <code>HOLD_FAILURES</code>).</li>
+<li>Together with option 1 it is a small change on the agent side only.</li>
+</ul></div>
+<div class="con"><b>Limitations</b><ul>
+<li>Detection is polled. There is a short window between a hold breaking and the next re-verify.</li>
+<li>When it triggers, Meet breaks again with no user-visible reason unless option 5 is built.</li>
+<li>A reader that cannot be held at all is refused at read time, so this fallback mainly covers a hold that breaks later.</li>
+</ul></div>
+</div>
+</div>
+
+<!-- Option 3 -->
+<h3>Option 3 &mdash; Trusted capturer list <span class="tag later">later</span></h3>
+<div class="card">
+<p><b>What it is.</b> A console list of apps allowed to capture (for example Teams, Zoom, Chrome), matched by signed publisher, with other capture tools still denied.</p>
+<p><b>Example.</b> While a sensitive file is open, Teams may share the screen but OBS and a third-party screenshot tool are denied.</p>
+<div class="grid">
+<div class="pro"><b>Advantages</b><ul>
+<li>Lets a customer allow meeting apps and block everything else, like Trellix's application-scoped rules.</li>
+<li>Publisher rules already exist for trusted readers (<code>trustedreaders.rs</code>) and could be reused.</li>
+</ul></div>
+<div class="con"><b>Limitations</b><ul>
+<li>After options 1 and 2, most of its value disappears: sensitive windows are already excluded from every tool, so there is little left to deny.</li>
+<li>Per-process rules need the injected DLL to know its own identity, or the agent to skip injecting trusted apps. Both are native changes (rebuild, sign, re-pin).</li>
+<li>Image names are spoofable. It must use the signed publisher.</li>
+<li>Adds a policy field in the console, the database and the shared structure.</li>
+</ul></div>
+</div>
+<p class="small">Decision: defer. Build only if a customer asks to keep the strict session-wide deny but exempt one app.</p>
+</div>
+
+<!-- Option 4 -->
+<h3>Option 4 &mdash; Watermark <span class="tag later">later</span></h3>
+<div class="card">
+<p><b>What it is.</b> Draw the user name and time over sensitive windows.</p>
+<p><b>Example.</b> Someone photographs the screen. The photo shows "pranay, 2026-10-22 14:05" across the document, so the leak can be traced to a person.</p>
+<div class="grid">
+<div class="pro"><b>Advantages</b><ul>
+<li>Covers the one thing blocking and exclusion cannot: a phone photo or a camera pointed at the monitor.</li>
+<li>Works as a deterrent and as evidence.</li>
+</ul></div>
+<div class="con"><b>Limitations</b><ul>
+<li>It is a deterrent, not a block.</li>
+<li>Needs an overlay window per sensitive window, kept in position and in the same session. The agent is a service in session 0, so the overlay has to be created from the user session.</li>
+<li>The overlay window itself must not be excluded from capture, or it vanishes from screenshots too (that may or may not be wanted).</li>
+</ul></div>
+</div>
+</div>
+
+<!-- Option 5 -->
+<h3>Option 5 &mdash; Audit trail and justification prompt <span class="tag go">build (audit part)</span></h3>
+<div class="card">
+<p><b>What it is.</b> Record when a sensitive reader is held, when a hold breaks, and when a session is restricted or released, as incidents in the console. Later: ask the user for a reason when a share is blocked.</p>
+<p><b>Example.</b> The incident list shows "10:41 Notepad held, 1 window excluded" and "10:52 Viewer.exe hold failed, session 1 restricted, capture denied". A reviewer can tell exactly why Meet broke.</p>
+<div class="grid">
+<div class="pro"><b>Advantages</b><ul>
+<li>Fills the gap <code>capture_attempt_audit_available: false</code> in a way a defence customer can inspect.</li>
+<li>Proves that exclusion was in place when a share happened.</li>
+<li>The agent already logs "sensitive reader held" locally; this sends it through the existing incident pipeline.</li>
+</ul></div>
+<div class="con"><b>Limitations</b><ul>
+<li>Per-attempt logging (each denied capture call) needs the hooks to report to the agent. That is a new DLL-to-agent channel, so it is not in phase 1.</li>
+<li>A justification prompt cannot run inside the hook. It needs a toast or dialog from the user session (the agent already registers the toast ID <code>Resec.DLP.Agent</code>). Later phase.</li>
+<li>Audit entries must not contain document text or pixels.</li>
+</ul></div>
+</div>
+</div>
+
+<!-- ============ 4 ============ -->
+<h2 id="compare">4. Comparison</h2>
+<div class="tablewrap"><table>
+<tr><th>Option</th><th>Fixes Meet/Teams share?</th><th>Protection kept</th><th>Change needed</th><th>Verdict</th></tr>
+<tr><td>1 Window exclusion main</td><td>Yes</td><td>Reader windows hidden from all capture tools</td><td>Agent policy and snapshot logic, console field</td><td>Build</td></tr>
+<tr><td>2 Per-process fallback</td><td>Yes (except unverified reader)</td><td>Fail-closed where exclusion is not confirmed</td><td>Same change as option 1</td><td>Build</td></tr>
+<tr><td>3 Trusted capturers</td><td>Marginal after 1+2</td><td>Blocks unknown tools in strict mode</td><td>Native DLL or injector change, policy, console</td><td>Later</td></tr>
+<tr><td>4 Watermark</td><td>No (not its purpose)</td><td>Deters photos</td><td>New overlay component</td><td>Later</td></tr>
+<tr><td>5 Audit and prompt</td><td>No (explains it)</td><td>Evidence, accountability</td><td>Agent incidents now; hook channel and prompt later</td><td>Audit now, rest later</td></tr>
+</table></div>
+
+<!-- ============ 5 ============ -->
+<h2 id="approach">5. The approach we will take to code it</h2>
+<p>Principle: reuse what already owns the invariant. The shared policy structure (<code>CaptureSnapshot</code>, 296 bytes, version 2) already lists the sessions that must be denied, and the hooks already deny exactly those sessions. So we change <em>what the agent puts in that list</em>, not the hooks.</p>
+
+<div class="card">
+<h3>Options 1 and 2 together: a new policy field <code>containment</code></h3>
+<p>One field, two values. Default stays the current behaviour so nothing changes until an admin opts in.</p>
+<ul>
+<li><code>session_deny</code> (default, today's behaviour): the restricted list = sessions of <em>all</em> sensitive readers.</li>
+<li><code>window_exclusion</code>: the restricted list = sessions that have a sensitive reader <em>not</em> currently confirmed held.</li>
+</ul>
+<pre>// agent: capture/mod.rs, snapshot()   (sketch, not final code)
+let sessions = match policy.containment {
+    Containment::SessionDeny      =&gt; ledger.sessions(),            // today
+    Containment::WindowExclusion  =&gt; ledger.sessions_not_held(),   // readers missing from HELD
+};</pre>
+<ul>
+<li><b>Why this is the simplest correct place.</b> <code>snapshot()</code> already builds the list the hooks read. The hook code (<code>CaptureBlocked</code>) and the 296-byte layout stay identical, so the signed capture natives do not change and the hash pins stay valid.</li>
+<li><b>Fail-closed rules kept as they are.</b> An unresolved ledger, a stale heartbeat, an unready observer, or a full ledger still make <code>ready = 0</code>, and the hook then denies everything. Those are not touched.</li>
+<li><b>What we need to add.</b> A small accessor in <code>windows.rs</code> that lists ledger readers missing from <code>HELD</code>, and the <code>containment</code> value in <code>capture-status.json</code> so support can see which mode is active.</li>
+</ul>
+</div>
+
+<div class="card">
+<h3>Console, server and agent plumbing for the field</h3>
+<ul>
+<li><b>Database.</b> New migration (031). The capture policy table is a single row with CHECK constraints that whitelist the exact set of JSON keys (migration 030). The whitelist is widened to allow <code>containment</code>, with a CHECK on its two values. It is optional, so existing rows stay valid.</li>
+<li><b>Server.</b> <code>lib/capturePolicy.js</code> (<code>FIELDS</code>, validation, default) and the route in <code>routes/capturePolicy.js</code>. Parameterised SQL only, <code>policy_author</code> role, an audit-log entry on every save, as for the other fields.</li>
+<li><b>Console.</b> A choice on the Screen capture page (<code>CapturePolicy.jsx</code>): "Block all capture while a sensitive file is open" or "Hide sensitive windows from capture". The second needs a clear explanation of the limits listed in option 1.</li>
+<li><b>Agent.</b> <code>Policy</code> in <code>capture/mod.rs</code> gets the field with a serde default of <code>session_deny</code>. <code>central.rs</code> parses the response.</li>
+</ul>
+<div class="note"><b>Rollout (updated at build time)</b>The agent's <code>Policy</code> uses <code>deny_unknown_fields</code> (verified), so an <em>old</em> agent would reject a document containing the new key. The server therefore sends the key only to agents that report status contract 3 and withholds it from older ones, which keep the strict <code>session_deny</code> behaviour. Rollout order is no longer critical; see Appendix C of the PDF guide.</div>
+</div>
+
+<div class="card">
+<h3>Option 5 (audit part)</h3>
+<ul>
+<li>Emit incidents from the agent when: a reader is held (with window count, no content), a hold fails verification, the restricted list gains or loses a session, or the mode changes.</li>
+<li>Use the existing incident dispatch path in the agent, so delivery, retry and mTLS behave like the other incident types.</li>
+<li>Contents: time, process image, session, window count, outcome. Never file text, file names that are classified, or pixels.</li>
+</ul>
+</div>
+
+<div class="card">
+<h3>Explicitly not in this build</h3>
+<ul>
+<li>Option 3 (trusted capturer list), option 4 (watermark), per-attempt hook logging and the justification prompt.</li>
+<li>Changes to the driver or its protocol (stays protocol 4, altitude 265000 for the test build).</li>
+<li>Any change to the injected DLL, the host or the pins.</li>
+</ul>
+</div>
+
+<div class="card">
+<h3>Why not change the DLL instead</h3>
+<p>We could add per-process logic inside the hook, but that would change the shared layout, force a rebuild, re-sign and re-pin of all seven native files, and add a larger code surface running inside Chrome and every other app. The agent-side change gets the same user result with far less risk and a much smaller review.</p>
+</div>
+
+<!-- ============ 6 ============ -->
+<h2 id="backend">6. Whole-feature backend description</h2>
+
+<h3>End-to-end data flow</h3>
+<div class="flow">
+<span class="box">Console: Screen capture page</span><span class="arrow">→</span>
+<span class="box">API route (policy_author, audited)</span><span class="arrow">→</span>
+<span class="box">PostgreSQL <code>capture_policy</code> row (versioned)</span><span class="arrow">→</span>
+<span class="box">Agent server (mTLS)</span><span class="arrow">→</span>
+<span class="box">Agent check-in / <code>central.rs</code></span><span class="arrow">→</span>
+<span class="box">Sealed local cache</span><span class="arrow">→</span>
+<span class="box"><code>Policy</code> in <code>mod.rs</code></span>
+</div>
+<div class="flow">
+<span class="box">Driver reports sensitive read</span><span class="arrow">→</span>
+<span class="box"><code>authorize_reader</code>: inject, exclude windows, read back</span><span class="arrow">→</span>
+<span class="box">Ledger + HELD set</span><span class="arrow">→</span>
+<span class="box"><code>snapshot()</code> picks restricted sessions by <code>containment</code></span><span class="arrow">→</span>
+<span class="box">Host publisher writes shared memory</span><span class="arrow">→</span>
+<span class="box">Hooks in apps read it</span>
+</div>
+
+<h3>Components and what each owns</h3>
+<div class="tablewrap"><table>
+<tr><th>Component</th><th>Owns</th><th>Change in this feature</th></tr>
+<tr><td>PostgreSQL <code>capture_policy</code></td><td>The one global policy row, its version, and the allowed key set</td><td>Migration widens the key CHECK and adds the value CHECK for <code>containment</code></td></tr>
+<tr><td>Server <code>lib/capturePolicy.js</code>, route</td><td>Validation, defaults, RBAC, audit entry</td><td>Accept and validate <code>containment</code></td></tr>
+<tr><td>Console <code>CapturePolicy.jsx</code></td><td>What the policy author sees</td><td>New choice with plain-language limits</td></tr>
+<tr><td>Agent <code>central.rs</code></td><td>Fetching, validating and caching the policy</td><td>Parses the new field</td></tr>
+<tr><td>Agent <code>capture/mod.rs</code></td><td>Policy, ledger, snapshot, reader authorization</td><td>Field, snapshot selection</td></tr>
+<tr><td>Agent <code>capture/windows.rs</code></td><td>Injection, HELD set, re-verification, status file</td><td>List readers not held; report mode in status</td></tr>
+<tr><td>Native hooks (<code>dlp-capture.dll</code>)</td><td>Capture API hooks, window exclusion thread</td><td><b>None</b></td></tr>
+<tr><td>Host publisher (<code>dlp-capture-host.exe</code>)</td><td>Writes the 296-byte shared snapshot</td><td><b>None</b></td></tr>
+<tr><td>Driver <code>dlpflt.sys</code></td><td>Holds sensitive reads until the agent confirms</td><td><b>None</b></td></tr>
+<tr><td>Agent incident dispatch</td><td>Delivery of events to the console</td><td>New capture events (option 5, audit part)</td></tr>
+</table></div>
+
+<h3>Behaviour by mode</h3>
+<div class="tablewrap"><table>
+<tr><th>Situation</th><th>Off</th><th>Audit</th><th>Enforce + session_deny</th><th>Enforce + window_exclusion</th></tr>
+<tr><td>Sensitive file open, reader confirmed held</td><td>No protection</td><td>Reader observed only</td><td>Windows excluded; all capture denied</td><td>Windows excluded; capture allowed</td></tr>
+<tr><td>Reader hold breaks or cannot be confirmed</td><td>n/a</td><td>n/a</td><td>Read refused; session denied</td><td>Read refused; session denied</td></tr>
+<tr><td>Agent stops publishing (heartbeat older than 5 s)</td><td>Allowed</td><td>Allowed</td><td>All capture denied</td><td>All capture denied</td></tr>
+<tr><td>Ledger full or reader identity unresolved</td><td>n/a</td><td>n/a</td><td>All capture denied</td><td>All capture denied</td></tr>
+<tr><td>Meet / Teams "share entire screen"</td><td>Works</td><td>Works</td><td><b>Blocked</b></td><td>Works; sensitive windows omitted</td></tr>
+</table></div>
+
+<h3>Fail-secure behaviour</h3>
+<ul>
+<li>The new mode never lowers any denial that exists for stale, unready or unresolved state. It only narrows the "healthy but sensitive reader present" case.</li>
+<li>Enforce still releases sensitive bytes only after exclusion is confirmed, so a sensitive window is never visible on screen without the flag.</li>
+<li>If the console is unreachable, the agent keeps its cached policy (existing behaviour). The default value of the new field is the strict one.</li>
+<li>Turning the mode back to <code>session_deny</code> takes effect on the next policy sync. The ledger is never cleared on policy transitions (existing rule), so a reader that is still alive stays recorded.</li>
+</ul>
+
+<h3>Security and compliance rules applied</h3>
+<ul>
+<li>Everything stays on premises and works air-gapped. No new network destination.</li>
+<li>Parameterised SQL only. The policy save writes an audit entry (append-only, hash-chained). No new UPDATE or DELETE path on the audit log.</li>
+<li>No secrets or document content in events, logs or the status file.</li>
+<li>No new dependencies.</li>
+<li>Separation of duties: <code>policy_author</code> changes the policy. <code>incident_reviewer</code> and <code>auditor</code> read the events.</li>
+</ul>
+
+<h3>Packaging and rollout</h3>
+<ol>
+<li>Build and test the agent. The native capture files are unchanged, so the existing signed files and <code>native-pins.json</code> are reused.</li>
+<li>Build the package with the existing test-signing builder. Driver and agent remain a matched pair (scan protocol 4, remote protocol 3, model V6.2.01).</li>
+<li>Install the new agent on every enrolled PC first.</li>
+<li>Apply the migration, restart the API and the agent listener.</li>
+<li>Pilot with the mode set to <code>window_exclusion</code> in Audit, then Enforce, on a few machines.</li>
+</ol>
+
+<!-- ============ 7 ============ -->
+<h2 id="test">7. Test plan</h2>
+<div class="tablewrap"><table>
+<tr><th>#</th><th>Test</th><th>Pass condition</th></tr>
+<tr><td>0</td><td>Run <code>affinity-test.ps1</code>: red window with exclusion on, then share entire screen in Meet and Teams with capture Off</td><td>Other side sees no red window; toggling the flag off shows it (done on the build PC for the GDI path: passed)</td></tr>
+<tr><td>1</td><td>Unit test: snapshot selection in both modes, with held, unheld and unresolved readers</td><td>Restricted list matches the table above</td></tr>
+<tr><td>2</td><td>Server tests: migration, validation, default, rejection of unknown values</td><td>Existing capture policy tests plus new cases pass</td></tr>
+<tr><td>3</td><td>Agent compatibility: old policy JSON without the field</td><td>Parses with <code>session_deny</code></td></tr>
+<tr><td>4</td><td>PC test: Enforce + <code>window_exclusion</code>, sensitive file in Notepad, Meet share</td><td>Share works; Notepad omitted from the shared view</td></tr>
+<tr><td>5</td><td>Same with Chrome as the reader</td><td>Documented behaviour: all Chrome windows omitted; no crash</td></tr>
+<tr><td>6</td><td>Break the hold (simulate failure)</td><td>Session denied; Meet share blocked; incident recorded</td></tr>
+<tr><td>7</td><td>Stop the agent for more than 5 s</td><td>Captures denied in injected apps (existing fail-closed)</td></tr>
+<tr><td>8</td><td>Switch back to <code>session_deny</code></td><td>Behaviour equals today's build</td></tr>
+<tr><td>9</td><td>Check the GPU/driver on your machines with Teams, Meet, Zoom and one DXGI-based recorder</td><td>Excluded window never appears</td></tr>
+</table></div>
+
+<!-- ============ 8 ============ -->
+<h2 id="risks">8. Risks and open points</h2>
+<div class="con"><b>Security trade-off to accept consciously</b>
+In <code>window_exclusion</code> a sensitive document pasted into a non-reader app would be visible in a share. The old session-wide deny covered that crudely. We must confirm that the clipboard controls in the agent cover this path, and say so in the console text. A site that cannot accept it keeps <code>session_deny</code>.</div>
+<ul>
+<li><b>GPU and driver coverage.</b> The claim that some direct-GPU paths may capture excluded windows is from one external source. Test 9 settles it for your hardware.</li>
+<li><b>Chrome as reader.</b> Excludes every Chrome window. Acceptable, but users will notice. Guidance: open sensitive files in a different app than the one used for meetings.</li>
+<li><b>Race at window creation.</b> The 100 ms sweep leaves a small gap. Already a documented limitation, not new.</li>
+<li><b>Agents on different versions.</b> Old agents reject the new key. Hence the rollout order.</li>
+<li><b>Phone photos.</b> Not solved here. That is option 4.</li>
+<li><b>Unfinished from earlier.</b> Performance of whole-drive read inspection, audit drops under heavy load and RustDesk active-session detection are open and unrelated to this change.</li>
+</ul>
+
+<p class="small">Sources for the competitive notes (Teams Premium, Azure Virtual Desktop, Venn, Safetica, Trellix, miniOrange, Microsoft's SetWindowDisplayAffinity page, IOActive) came from public web pages on 2026-10-22 and are summarised, not copied. Check each vendor's current documentation before quoting them to a customer.</p>
+
+</div>
+</body>
+</html>

@@ -33,8 +33,8 @@ pub enum NetMode {
     Blocklist,
 }
 
-/// Connection direction. WFP `ALE_AUTH_CONNECT` is the outbound-connect layer;
-/// direction is carried so the engine can be reused for inbound policy later.
+/// Connection direction. Explicit legacy rules and the allowlist default apply
+/// to outbound traffic. A remote-tool denial applies to both directions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Direction {
@@ -133,7 +133,7 @@ pub struct NetRule {
 
 /// Case-insensitive app-path match: full path equality, base-name equality, or a
 /// path suffix (so a rule may name just `anydesk.exe` or a full install path).
-fn app_matches(app_path: &str, pat: &str) -> bool {
+pub(crate) fn app_matches(app_path: &str, pat: &str) -> bool {
     let a = app_path.to_ascii_lowercase().replace('/', "\\");
     let p = pat.to_ascii_lowercase().replace('/', "\\");
     if p.is_empty() {
@@ -149,6 +149,9 @@ fn app_matches(app_path: &str, pat: &str) -> bool {
 impl NetRule {
     /// Does this rule match the connection? False if the rule has no matcher.
     pub fn matches(&self, conn: &Connection) -> bool {
+        if conn.direction != Direction::Outbound {
+            return false;
+        }
         let mut any = false;
         if let Some(app) = &self.match_app {
             any = true;
@@ -241,8 +244,10 @@ pub fn decide(policy: &NetPolicy, conn: &Connection) -> Decision {
 
     // 3. Default per mode. Allowlist is the only default-DENY (fail-secure).
     match policy.mode {
-        NetMode::Allowlist => Decision::Block("default-deny (allowlist mode)".into()),
-        NetMode::Blocklist | NetMode::Monitor => Decision::Permit,
+        NetMode::Allowlist if conn.direction == Direction::Outbound => {
+            Decision::Block("default-deny (allowlist mode)".into())
+        }
+        _ => Decision::Permit,
     }
 }
 
@@ -275,7 +280,12 @@ mod tests {
         }
     }
 
-    fn rule(app: Option<&str>, cidr: Option<&str>, port: Option<u16>, action: RuleAction) -> NetRule {
+    fn rule(
+        app: Option<&str>,
+        cidr: Option<&str>,
+        port: Option<u16>,
+        action: RuleAction,
+    ) -> NetRule {
         NetRule {
             match_app: app.map(|s| s.to_string()),
             match_cidr: cidr.map(|s| Cidr::parse(s).unwrap()),
@@ -286,27 +296,46 @@ mod tests {
     }
 
     fn policy(mode: NetMode, rules: Vec<NetRule>) -> NetPolicy {
-        NetPolicy { mode, rules, remote_tools: RemoteToolPolicy::default() }
+        NetPolicy {
+            mode,
+            rules,
+            remote_tools: RemoteToolPolicy::default(),
+        }
     }
 
     #[test]
     fn app_allow_rule_permits() {
-        let p = policy(NetMode::Allowlist, vec![rule(Some("curl.exe"), None, None, RuleAction::Permit)]);
-        assert_eq!(decide(&p, &conn(r"C:\bin\curl.exe", "1.1.1.1", 443)), Decision::Permit);
+        let p = policy(
+            NetMode::Allowlist,
+            vec![rule(Some("curl.exe"), None, None, RuleAction::Permit)],
+        );
+        assert_eq!(
+            decide(&p, &conn(r"C:\bin\curl.exe", "1.1.1.1", 443)),
+            Decision::Permit
+        );
     }
 
     #[test]
     fn app_deny_rule_blocks() {
-        let p = policy(NetMode::Blocklist, vec![rule(Some("ftp.exe"), None, None, RuleAction::Block)]);
+        let p = policy(
+            NetMode::Blocklist,
+            vec![rule(Some("ftp.exe"), None, None, RuleAction::Block)],
+        );
         assert!(decide(&p, &conn(r"C:\w\ftp.exe", "9.9.9.9", 21)).is_block());
     }
 
     #[test]
     fn cidr_match_blocks_and_non_match_falls_through() {
-        let p = policy(NetMode::Blocklist, vec![rule(None, Some("10.0.0.0/8"), None, RuleAction::Block)]);
+        let p = policy(
+            NetMode::Blocklist,
+            vec![rule(None, Some("10.0.0.0/8"), None, RuleAction::Block)],
+        );
         assert!(decide(&p, &conn("app.exe", "10.5.4.3", 80)).is_block());
         // Outside the CIDR → no rule matches → blocklist default permit.
-        assert_eq!(decide(&p, &conn("app.exe", "11.0.0.1", 80)), Decision::Permit);
+        assert_eq!(
+            decide(&p, &conn("app.exe", "11.0.0.1", 80)),
+            Decision::Permit
+        );
     }
 
     #[test]
@@ -320,18 +349,33 @@ mod tests {
 
     #[test]
     fn port_match_blocks() {
-        let p = policy(NetMode::Blocklist, vec![rule(None, None, Some(22), RuleAction::Block)]);
+        let p = policy(
+            NetMode::Blocklist,
+            vec![rule(None, None, Some(22), RuleAction::Block)],
+        );
         assert!(decide(&p, &conn("ssh.exe", "1.2.3.4", 22)).is_block());
-        assert_eq!(decide(&p, &conn("ssh.exe", "1.2.3.4", 443)), Decision::Permit);
+        assert_eq!(
+            decide(&p, &conn("ssh.exe", "1.2.3.4", 443)),
+            Decision::Permit
+        );
     }
 
     #[test]
     fn combined_matchers_are_anded() {
         // app AND port must both match.
-        let p = policy(NetMode::Blocklist, vec![rule(Some("git.exe"), None, Some(9418), RuleAction::Block)]);
+        let p = policy(
+            NetMode::Blocklist,
+            vec![rule(Some("git.exe"), None, Some(9418), RuleAction::Block)],
+        );
         assert!(decide(&p, &conn("git.exe", "1.2.3.4", 9418)).is_block());
-        assert_eq!(decide(&p, &conn("git.exe", "1.2.3.4", 443)), Decision::Permit);
-        assert_eq!(decide(&p, &conn("curl.exe", "1.2.3.4", 9418)), Decision::Permit);
+        assert_eq!(
+            decide(&p, &conn("git.exe", "1.2.3.4", 443)),
+            Decision::Permit
+        );
+        assert_eq!(
+            decide(&p, &conn("curl.exe", "1.2.3.4", 9418)),
+            Decision::Permit
+        );
     }
 
     #[test]
@@ -347,8 +391,15 @@ mod tests {
     #[test]
     fn remote_tool_blocks_when_opted_in() {
         // Opt-in (block_network) still cuts the tool's relay.
-        let rt = RemoteToolPolicy { default_action: ToolAction::BlockNetwork, overrides: Default::default() };
-        let p = NetPolicy { mode: NetMode::Blocklist, rules: vec![], remote_tools: rt };
+        let rt = RemoteToolPolicy {
+            default_action: ToolAction::BlockNetwork,
+            overrides: Default::default(),
+        };
+        let p = NetPolicy {
+            mode: NetMode::Blocklist,
+            rules: vec![],
+            remote_tools: rt,
+        };
         let d = decide(&p, &conn(r"C:\AnyDesk\AnyDesk.exe", "50.7.8.9", 443));
         assert!(d.is_block());
         assert!(d.reason().contains("anydesk"));
@@ -358,9 +409,16 @@ mod tests {
     fn remote_tool_detect_action_falls_through() {
         let mut rt = RemoteToolPolicy::default();
         rt.overrides.insert("rdp-out".into(), ToolAction::Detect);
-        let p = NetPolicy { mode: NetMode::Blocklist, rules: vec![], remote_tools: rt };
+        let p = NetPolicy {
+            mode: NetMode::Blocklist,
+            rules: vec![],
+            remote_tools: rt,
+        };
         // detect-only → not blocked by the tool set → blocklist default permit.
-        assert_eq!(decide(&p, &conn("mstsc.exe", "1.2.3.4", 3389)), Decision::Permit);
+        assert_eq!(
+            decide(&p, &conn("mstsc.exe", "1.2.3.4", 3389)),
+            Decision::Permit
+        );
     }
 
     #[test]
@@ -370,7 +428,10 @@ mod tests {
             NetMode::Blocklist,
             vec![rule(Some("anydesk.exe"), None, None, RuleAction::Permit)],
         );
-        assert_eq!(decide(&p, &conn(r"C:\x\anydesk.exe", "50.7.8.9", 443)), Decision::Permit);
+        assert_eq!(
+            decide(&p, &conn(r"C:\x\anydesk.exe", "50.7.8.9", 443)),
+            Decision::Permit
+        );
     }
 
     #[test]
@@ -383,7 +444,10 @@ mod tests {
                 rule(None, Some("0.0.0.0/0"), None, RuleAction::Block),
             ],
         );
-        assert_eq!(decide(&p, &conn("app.exe", "8.8.8.8", 443)), Decision::Permit);
+        assert_eq!(
+            decide(&p, &conn("app.exe", "8.8.8.8", 443)),
+            Decision::Permit
+        );
         // A different port hits the second rule and is blocked.
         assert!(decide(&p, &conn("app.exe", "8.8.8.8", 80)).is_block());
     }
@@ -397,7 +461,10 @@ mod tests {
     #[test]
     fn blocklist_default_permits() {
         let p = policy(NetMode::Blocklist, vec![]);
-        assert_eq!(decide(&p, &conn("app.exe", "8.8.8.8", 443)), Decision::Permit);
+        assert_eq!(
+            decide(&p, &conn("app.exe", "8.8.8.8", 443)),
+            Decision::Permit
+        );
     }
 
     #[test]
@@ -405,7 +472,10 @@ mod tests {
         // Monitor never default-denies — even with an allowlist-style intent it
         // permits and logs. (The banner/loop logs the intended verdict.)
         let p = policy(NetMode::Monitor, vec![]);
-        assert_eq!(decide(&p, &conn("app.exe", "8.8.8.8", 443)), Decision::Permit);
+        assert_eq!(
+            decide(&p, &conn("app.exe", "8.8.8.8", 443)),
+            Decision::Permit
+        );
     }
 
     #[test]
@@ -414,7 +484,10 @@ mod tests {
             NetMode::Allowlist,
             vec![rule(None, Some("192.168.0.0/16"), None, RuleAction::Permit)],
         );
-        assert_eq!(decide(&p, &conn("app.exe", "192.168.4.4", 443)), Decision::Permit);
+        assert_eq!(
+            decide(&p, &conn("app.exe", "192.168.4.4", 443)),
+            Decision::Permit
+        );
         assert!(decide(&p, &conn("app.exe", "8.8.8.8", 443)).is_block());
     }
 

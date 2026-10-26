@@ -168,6 +168,49 @@ pub fn match_image(app_path: &str) -> Option<&'static RemoteTool> {
         .find(|t| t.images.iter().any(|img| img.eq_ignore_ascii_case(&base)))
 }
 
+/// Incoming-capable hosts for session file protection. Keep this separate
+/// from `match_image`: outbound viewers remain valid network/exfil signals,
+/// but do not by themselves expose this endpoint's desktop.
+pub fn match_host_image(app_path: &str) -> Option<&'static RemoteTool> {
+    let base = basename(app_path);
+    if matches!(base.as_str(), "mstsc.exe" | "vncviewer.exe" | "tvnviewer.exe" | "strwinclt.exe") {
+        return None;
+    }
+    match_image(app_path).filter(|t| t.id != "rdp-out")
+}
+
+/// Signed version identity can retain host detection after a file is renamed.
+/// Callers MUST verify the Authenticode signature on the same stable file; a
+/// resource's CompanyName is not a publisher. A shared vendor alone never
+/// identifies a remote host (especially Microsoft/Google).
+pub fn match_verified_host_identity(
+    publisher: &str,
+    original_filename: &str,
+    product_name: &str,
+) -> Option<&'static RemoteTool> {
+    let product = product_name.trim().to_ascii_lowercase();
+    REMOTE_TOOLS.iter().find(|tool| {
+        if tool.id == "rdp-out" || !tool.publishers.iter().any(|p| p.eq_ignore_ascii_case(publisher.trim())) {
+            return false;
+        }
+        let original = basename(original_filename);
+        if !original.is_empty() {
+            // Requiring an exact host original name also prevents a renamed
+            // outbound VNC viewer from being classified as an incoming host.
+            return match_host_image(&original).is_some_and(|m| m.id == tool.id);
+        }
+        // Product fallback is deliberately narrow: VNC product names often
+        // describe both the viewer and server and are not sufficient evidence.
+        match tool.id {
+            "rustdesk" => product == "rustdesk",
+            "anydesk" => product == "anydesk",
+            "teamviewer" => matches!(product.as_str(), "teamviewer" | "teamviewer host" | "teamviewer quicksupport"),
+            "chrome-remote-desktop" => product == "chrome remote desktop host",
+            _ => false,
+        }
+    })
+}
+
 /// SECONDARY matcher: identify a tool by a relay hostname (exact or a subdomain
 /// of a known relay). Weaker than image matching — used only to enrich an
 /// incident, never as the sole basis to block.
@@ -251,6 +294,35 @@ mod tests {
         assert_eq!(match_image("vncserver.exe").unwrap().id, "realvnc");
         assert_eq!(match_image("tvnserver.exe").unwrap().id, "tightvnc");
         assert_eq!(match_image(r"D:\uvnc\winvnc.exe").unwrap().id, "ultravnc");
+    }
+
+    #[test]
+    fn session_host_matcher_excludes_outbound_viewers_without_changing_network_matching() {
+        for image in ["mstsc.exe", "vncviewer.exe", "tvnviewer.exe", "strwinclt.exe"] {
+            assert!(match_host_image(image).is_none(), "{image}");
+            assert!(match_image(image).is_some(), "existing network classification must remain for {image}");
+        }
+        for image in ["rustdesk.exe", "AnyDesk.exe", "TeamViewer_Service.exe", "vncserver.exe", "tvnserver.exe", "winvnc.exe", "remoting_host.exe", "srserver.exe", "logmein.exe"] {
+            assert!(match_host_image(image).is_some(), "{image}");
+        }
+    }
+
+    #[test]
+    fn renamed_identity_requires_host_resource_and_exact_verified_publisher() {
+        assert_eq!(match_verified_host_identity("AnyDesk Software GmbH", "AnyDesk.exe", "AnyDesk").unwrap().id, "anydesk");
+        assert_eq!(match_verified_host_identity("Purslane Ltd", "", "RustDesk").unwrap().id, "rustdesk");
+        assert_eq!(match_verified_host_identity("Google LLC", "remoting_host.exe", "Chrome Remote Desktop").unwrap().id, "chrome-remote-desktop");
+        for (publisher, original, product) in [
+            ("Google LLC", "chrome.exe", "Google Chrome"),
+            ("Microsoft Corporation", "mstsc.exe", "Remote Desktop"),
+            ("GlavSoft LLC", "tvnviewer.exe", "TightVNC"),
+            ("RealVNC Limited", "vncviewer.exe", "VNC Server"),
+            ("RealVNC Limited", "", "VNC"),
+            ("Untrusted Company", "rustdesk.exe", "RustDesk"),
+            ("AnyDesk Software GmbH attacker", "AnyDesk.exe", "AnyDesk"),
+        ] {
+            assert!(match_verified_host_identity(publisher, original, product).is_none(), "{publisher}/{original}/{product}");
+        }
     }
 
     #[test]

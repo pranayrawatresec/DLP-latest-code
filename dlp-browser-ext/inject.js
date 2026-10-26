@@ -55,82 +55,79 @@
     });
   }
 
-  function extIsText(name) {
-    return /\.(txt|text|csv|tsv|log|md|markdown|json|xml|ya?ml|html?|rtf|ini|conf|cfg|sql|js|ts|py|java|c|h|cpp|cs|go|rs|sh|ps1|bat)$/i.test(
-      String(name || '')
-    );
-  }
-  function isTextLike(blob, name) {
-    if (blob && blob.type && blob.type.indexOf('text/') === 0) return true;
-    if (blob && (blob.type === 'application/json' || blob.type === 'application/xml')) return true;
-    return extIsText(name);
-  }
-
-  async function readTextPrefix(blob) {
-    try {
-      const slice = blob.slice(0, MAX_TEXT_BYTES);
-      if (slice.text) return await slice.text();
-      return await new Response(slice).text();
-    } catch (_e) {
-      return '';
-    }
-  }
-
-  // base64 (no data: prefix) of up to MAX_SCAN_BYTES of a Blob, or '' on failure.
-  function readBytesBase64(blob) {
-    return new Promise((resolve) => {
-      try {
-        const slice = blob.slice(0, MAX_SCAN_BYTES);
-        const reader = new FileReader();
-        reader.onload = () => {
-          const s = String(reader.result || '');
-          const i = s.indexOf(',');
-          resolve(i >= 0 ? s.slice(i + 1) : '');
-        };
-        reader.onerror = () => resolve('');
-        reader.readAsDataURL(slice);
-      } catch (_e) {
-        resolve('');
-      }
-    });
-  }
-
-  // Collect scannable parts (File/Blob) from a request body. Returns an array of
-  // { blob, name }.
-  function partsFromBody(body) {
-    const parts = [];
-    if (!body) return parts;
-    if (typeof FormData !== 'undefined' && body instanceof FormData) {
-      for (const [, val] of body.entries()) {
-        if (val && typeof val === 'object' && 'size' in val) {
-          parts.push({ blob: val, name: val.name || 'form-blob' });
-        }
-      }
-    } else if (typeof File !== 'undefined' && body instanceof File) {
-      parts.push({ blob: body, name: body.name || 'file' });
-    } else if (typeof Blob !== 'undefined' && body instanceof Blob) {
-      parts.push({ blob: body, name: 'blob' });
-    }
-    return parts;
-  }
-
   // Returns the first blocking verdict, or null if all clear.
-  async function screenParts(parts) {
-    for (const p of parts) {
-      let payload;
-      if (isTextLike(p.blob, p.name)) {
-        payload = { kind: 'scan_text', text: await readTextPrefix(p.blob) };
-      } else {
-        // Binary body part: send the bytes for real content inspection.
-        const contentB64 = await readBytesBase64(p.blob);
-        payload = contentB64
-          ? { kind: 'scan_bytes', name: p.name, content_b64: contentB64 }
-          : { kind: 'scan_file', name: p.name };
-      }
-      const v = await askVerdict(payload);
-      if (v && v.verdict === 'block') return v;
+  // Capture the body and inspect exactly the immutable bytes released later.
+  // Never authorize a prefix or a mutable FormData/ArrayBuffer and then send a
+  // different version. Unknown streaming bodies wait for bounded inspection.
+  function bytesBase64(bytes) {
+    let text = '';
+    for (let i = 0; i < bytes.length; i += 8192) text += String.fromCharCode(...bytes.subarray(i, i + 8192));
+    return btoa(text);
+  }
+  async function inspectBlob(blob, name) {
+    if (blob.size > MAX_SCAN_BYTES) throw new Error('Upload exceeds complete-inspection limit');
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    const v = await askVerdict({ kind: 'scan_bytes', name, content_b64: bytesBase64(bytes) });
+    if (!v || !['allow', 'warn'].includes(v.verdict)) throw new Error((v && v.reason) || 'Upload blocked by DLP');
+    return new Blob([bytes], { type: blob.type });
+  }
+  async function inspectText(text) {
+    if (new TextEncoder().encode(text).length > MAX_SCAN_BYTES) throw new Error('Text exceeds complete-inspection limit');
+    const v = await askVerdict({ kind: 'scan_text', text });
+    if (!v || !['allow', 'warn'].includes(v.verdict)) throw new Error((v && v.reason) || 'Upload blocked by DLP');
+    return text;
+  }
+  function captureBody(body) {
+    if (body == null) return body;
+    if (typeof body === 'string') return body;
+    if (body instanceof URLSearchParams) return new URLSearchParams(body);
+    if (body instanceof FormData) return Array.from(body.entries());
+    if (body instanceof Blob) return body;
+    if (body instanceof ArrayBuffer) return body.slice(0);
+    if (ArrayBuffer.isView(body)) return body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength);
+    if (typeof ReadableStream !== 'undefined' && body instanceof ReadableStream) return body;
+    throw new Error('Upload body cannot be inspected');
+  }
+  async function inspectCaptured(body) {
+    if (body == null) return body;
+    if (typeof body === 'string') return inspectText(body);
+    if (body instanceof URLSearchParams) {
+      await inspectText(body.toString());
+      for (const [key, value] of body.entries()) { await inspectText(key); await inspectText(value); }
+      return body;
     }
-    return null;
+    if (Array.isArray(body)) {
+      const result = new FormData();
+      let size = 0;
+      for (const [name, value] of body) {
+        size += value instanceof Blob ? value.size : new TextEncoder().encode(String(value)).length;
+        if (size > MAX_SCAN_BYTES) throw new Error('Form exceeds complete-inspection limit');
+        if (value instanceof Blob) result.append(name, await inspectBlob(value, value.name || 'upload'), value.name || 'upload');
+        else { await inspectText(name); result.append(name, await inspectText(String(value))); }
+      }
+      return result;
+    }
+    if (body instanceof Blob) return inspectBlob(body, body.name || 'upload');
+    if (body instanceof ArrayBuffer) return inspectBlob(new Blob([body]), 'upload');
+    if (typeof ReadableStream !== 'undefined' && body instanceof ReadableStream) {
+      const reader = body.getReader();
+      const chunks = []; let size = 0;
+      let timer;
+      const deadline = new Promise((_, reject) => { timer = setTimeout(() => {
+        reader.cancel().catch(() => {}); reject(new Error('Stream inspection timeout'));
+      }, VERDICT_TIMEOUT_MS); });
+      try {
+        for (;;) {
+          const { done, value } = await Promise.race([reader.read(), deadline]);
+          if (done) break;
+          size += value.byteLength;
+          if (size > MAX_SCAN_BYTES) { await reader.cancel(); throw new Error('Stream exceeds complete-inspection limit'); }
+          chunks.push(value.slice());
+        }
+      } finally { clearTimeout(timer); reader.releaseLock(); }
+      return inspectBlob(new Blob(chunks), 'upload');
+    }
+    throw new Error('Upload body cannot be inspected');
   }
 
   // --- wrap fetch ---------------------------------------------------------
@@ -138,23 +135,20 @@
   if (typeof realFetch === 'function') {
     window.fetch = async function (input, init) {
       try {
-        let body = init && init.body;
-        if (!body && input && typeof input === 'object' && 'body' in input) {
-          // Request object; body is a stream we won't drain — skip.
-          body = null;
+        if (typeof Request !== 'undefined' && input instanceof Request) {
+          const request = new Request(input, init);
+          if (!request.body) return realFetch.call(this, request);
+          const snapshot = await inspectCaptured(captureBody(request.clone().body));
+          return realFetch.call(this, new Request(request, { body: snapshot }));
         }
-        const parts = partsFromBody(body);
-        if (parts.length > 0) {
-          const blocked = await screenParts(parts);
-          if (blocked) {
-            const reason = blocked.reason || 'sensitive data detected';
-            return Promise.reject(new DOMException('Upload blocked by DLP: ' + reason, 'AbortError'));
-          }
-        }
-      } catch (_e) {
-        // Never let the hook break the page; on internal error, fall through.
+        const snapshot = captureBody(init && init.body);
+        const options = init ? { ...init } : init;
+        if (options && options.headers) options.headers = new Headers(options.headers);
+        if (snapshot != null) options.body = await inspectCaptured(snapshot);
+        return realFetch.call(this, input, options);
+      } catch (error) {
+        throw new DOMException('Upload blocked by DLP: ' + error.message, 'AbortError');
       }
-      return realFetch.apply(this, arguments);
     };
   }
 
@@ -162,28 +156,24 @@
   const XHR = window.XMLHttpRequest;
   if (XHR && XHR.prototype && typeof XHR.prototype.send === 'function') {
     const realSend = XHR.prototype.send;
+    const realOpen = XHR.prototype.open;
+    const realAbort = XHR.prototype.abort;
+    const generations = new WeakMap();
+    XHR.prototype.open = function (...args) { generations.set(this, {}); return realOpen.apply(this, args); };
+    XHR.prototype.abort = function (...args) { generations.set(this, {}); return realAbort.apply(this, args); };
     XHR.prototype.send = function (body) {
-      const parts = partsFromBody(body);
-      if (parts.length === 0) {
-        return realSend.apply(this, arguments);
-      }
       const xhr = this;
-      const args = arguments;
-      screenParts(parts)
-        .then((blocked) => {
-          if (blocked) {
-            try { xhr.abort(); } catch (_e) {}
-            try {
-              xhr.dispatchEvent(new Event('error'));
-            } catch (_e) {}
-            return;
-          }
-          realSend.apply(xhr, args);
-        })
-        .catch(() => {
-          // On internal error, do not silently allow: fail-secure -> abort.
-          try { xhr.abort(); } catch (_e) {}
-        });
+      const generation = generations.get(xhr);
+      let snapshot;
+      try { snapshot = captureBody(body); }
+      catch (_e) { xhr.abort(); return; }
+      if (snapshot == null) return realSend.call(xhr, body);
+      inspectCaptured(snapshot).then((approved) => {
+        if (generations.get(xhr) === generation) realSend.call(xhr, approved);
+      }).catch(() => {
+        if (generations.get(xhr) !== generation) return;
+        try { xhr.abort(); xhr.dispatchEvent(new Event('error')); } catch (_e) {}
+      });
     };
   }
 })();

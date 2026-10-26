@@ -1,22 +1,17 @@
-//! WFP filter-spec builder + dry-run apply (Tier-2 plan §2.1, §2.5).
+//! Pure WFP policy compilation and explicit owned-session enforcement.
 //!
-//! This mirrors the USB-enforce dry-run contract EXACTLY (`src/usb/enforce.rs`):
-//!   * `WfpFilterSpec` is a pure, inspectable description of the `FWPM_FILTER0`
-//!     we WOULD add (layer / action / conditions / weight / provider+sublayer
-//!     GUIDs) — the analogue of `PlannedAction`.
-//!   * `plan_filter(...)` / `plan_filters(...)` are pure builders (no Win32).
-//!   * `apply(specs, WfpMode::DryRun)` returns `Planned(..)` executing NOTHING —
-//!     the named safety test asserts this without ever calling `FwpmFilterAdd0`.
-//!   * `apply(specs, WfpMode::Live)` is `#[cfg(windows)]` + `--enforce`, opens a
-//!     DYNAMIC WFP session (auto-cleanup on process exit), installs our provider
-//!     + sublayer and the filters transactionally, and is **never hit by tests**.
-//!     A non-Windows build gets a `bail!` stub so the crate stays cross-platform.
+//! Legacy configured rules are outbound-only; remote-tool app denies cover both
+//! directions and address families. The compiler preserves ordered rule priority
+//! using exact 64-bit weights and emits the allowlist's egress default block.
+//! Other firewall providers may independently block a permitted flow.
 //!
-//! Honesty (plan §0/§5): a live BLOCK filter stops the tool's *socket connect*.
-//! It does not stop a screen already being viewed (analog hole), a privileged
-//! payload that unhooks us, or encrypted exfil to an ALLOWED destination.
+//! Live callers must hold a RuleSession. Ordinary permits do not override other
+//! security products. ALE filter updates can reauthorize existing flows on their
+//! next packet; they cannot retract bytes or screen frames already transmitted.
 
-use super::rules::{Cidr, NetRule, RuleAction};
+use super::remote_tools::ToolAction;
+use super::rules::{Cidr, NetMode, NetPolicy, NetRule, RuleAction};
+pub use super::session::{persistent_installed_count, RuleLifetime, RuleSession};
 
 /// Our WFP provider + sublayer identity (stable, product-specific GUIDs). Teardown
 /// targets only these so we never disturb Windows' own or third-party filters.
@@ -27,13 +22,15 @@ pub const DLP_PROVIDER_GUID: Guid = Guid(0x7b2e_6f10_9c3a_4d21_b8e4_5f1a2c3d4e5f
 pub const DLP_SUBLAYER_GUID: Guid = Guid(0x7b2e_6f11_9c3a_4d21_b8e4_5f1a2c3d4e60);
 
 /// Default filter weight (mid-range; higher = evaluated earlier within a sublayer).
-pub const DEFAULT_WEIGHT: u8 = 10;
+pub const DEFAULT_WEIGHT: u64 = 10;
 
 /// The two ALE outbound-connect layers we install at (v4 + v6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WfpLayer {
     AleAuthConnectV4,
     AleAuthConnectV6,
+    AleAuthRecvAcceptV4,
+    AleAuthRecvAcceptV6,
 }
 
 /// BLOCK or PERMIT (the only two actions in this user-mode build — no callout).
@@ -61,7 +58,7 @@ pub struct WfpFilterSpec {
     pub layer: WfpLayer,
     pub action: WfpAction,
     pub conditions: Vec<WfpCondition>,
-    pub weight: u8,
+    pub weight: u64,
     pub provider: Guid,
     pub sublayer: Guid,
 }
@@ -98,7 +95,7 @@ pub fn layers_for(rule: &NetRule) -> Vec<WfpLayer> {
 }
 
 /// Build one filter spec for a rule at a given layer. Pure — no I/O.
-pub fn plan_filter(rule: &NetRule, layer: WfpLayer, weight: u8) -> WfpFilterSpec {
+pub fn plan_filter(rule: &NetRule, layer: WfpLayer, weight: u64) -> WfpFilterSpec {
     WfpFilterSpec {
         name: rule.note.clone().unwrap_or_else(|| "dlp-net-rule".into()),
         layer,
@@ -120,19 +117,24 @@ pub fn plan_filters(rule: &NetRule) -> Vec<WfpFilterSpec> {
 
 /// Build the BLOCK filter set for a remote-access tool identified by image path
 /// (both layers; app-id condition only — ports are unreliable, plan §2.2).
-pub fn plan_tool_block(app_path: &str, weight: u8) -> Vec<WfpFilterSpec> {
-    [WfpLayer::AleAuthConnectV4, WfpLayer::AleAuthConnectV6]
-        .into_iter()
-        .map(|layer| WfpFilterSpec {
-            name: format!("dlp-block-tool:{}", basename(app_path)),
-            layer,
-            action: WfpAction::Block,
-            conditions: vec![WfpCondition::AppId(app_path.to_string())],
-            weight,
-            provider: DLP_PROVIDER_GUID,
-            sublayer: DLP_SUBLAYER_GUID,
-        })
-        .collect()
+pub fn plan_tool_block(app_path: &str, weight: u64) -> Vec<WfpFilterSpec> {
+    [
+        WfpLayer::AleAuthConnectV4,
+        WfpLayer::AleAuthConnectV6,
+        WfpLayer::AleAuthRecvAcceptV4,
+        WfpLayer::AleAuthRecvAcceptV6,
+    ]
+    .into_iter()
+    .map(|layer| WfpFilterSpec {
+        name: format!("dlp-block-tool:{}", basename(app_path)),
+        layer,
+        action: WfpAction::Block,
+        conditions: vec![WfpCondition::AppId(app_path.to_string())],
+        weight,
+        provider: DLP_PROVIDER_GUID,
+        sublayer: DLP_SUBLAYER_GUID,
+    })
+    .collect()
 }
 
 fn basename(path: &str) -> String {
@@ -141,6 +143,98 @@ fn basename(path: &str) -> String {
         .next()
         .unwrap_or(path)
         .to_string()
+}
+
+/// Live app-id filters require a fully qualified, unambiguous image path.
+/// A basename cannot be resolved to every possible installation by WFP.
+pub fn validate_app_path(path: &str) -> anyhow::Result<()> {
+    let p = path.replace('/', "\\");
+    let b = p.as_bytes();
+    let drive = b.len() > 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\';
+    let unc = p.starts_with("\\\\")
+        && !p.starts_with("\\\\?\\")
+        && !p.starts_with("\\\\.\\")
+        && p[2..].split('\\').filter(|v| !v.is_empty()).count() >= 3;
+    anyhow::ensure!(
+        drive || unc,
+        "network app rule requires a full Windows image path: {path}"
+    );
+    let tail = if drive { &p[3..] } else { &p[2..] };
+    anyhow::ensure!(
+        !tail.is_empty()
+            && !tail.ends_with('\\')
+            && !tail
+                .chars()
+                .any(|c| matches!(c, '\0' | '*' | '?' | '"' | '%' | ':'))
+            && tail.split('\\').all(|c| !c.is_empty()
+                && c != "."
+                && c != ".."
+                && !c.ends_with('.')
+                && !c.ends_with(' ')),
+        "network app rule contains an ambiguous path: {path}"
+    );
+    Ok(())
+}
+
+/// Compile the ordered decision engine into filters in a single owned sublayer.
+/// Earlier explicit rules have greater exact 64-bit weights, then tool denies,
+/// then the egress default. Tool names must first be resolved to concrete paths.
+/// This does not discover unknown programs or grant a universal remote-access boundary.
+pub fn compile_policy(
+    policy: &NetPolicy,
+    tool_paths: &[String],
+) -> anyhow::Result<Vec<WfpFilterSpec>> {
+    if policy.mode == NetMode::Monitor {
+        return Ok(Vec::new());
+    }
+    anyhow::ensure!(policy.rules.len() <= 65536, "too many network rules");
+    let mut specs = Vec::new();
+    for (i, rule) in policy.rules.iter().enumerate() {
+        anyhow::ensure!(
+            rule.match_app.is_some() || rule.match_cidr.is_some() || rule.match_port.is_some(),
+            "network rule {i} has no matcher"
+        );
+        if let Some(path) = &rule.match_app {
+            validate_app_path(path)?;
+        }
+        if let Some(cidr) = &rule.match_cidr {
+            anyhow::ensure!(
+                cidr.prefix <= if cidr.is_v4() { 32 } else { 128 },
+                "network rule {i} has an invalid prefix"
+            );
+        }
+        for layer in layers_for(rule) {
+            specs.push(plan_filter(rule, layer, u64::MAX - i as u64));
+        }
+    }
+    let paths: std::collections::BTreeSet<_> = tool_paths
+        .iter()
+        .map(|p| p.replace('/', "\\").to_lowercase())
+        .collect();
+    for path in paths {
+        validate_app_path(&path)?;
+        if policy
+            .remote_tools
+            .match_app(&path)
+            .is_some_and(|m| matches!(m.action, ToolAction::BlockNetwork | ToolAction::Kill))
+        {
+            specs.extend(plan_tool_block(&path, DEFAULT_WEIGHT));
+        }
+    }
+    if policy.mode == NetMode::Allowlist {
+        for layer in [WfpLayer::AleAuthConnectV4, WfpLayer::AleAuthConnectV6] {
+            specs.push(WfpFilterSpec {
+                name: "dlp-egress-default-deny".into(),
+                layer,
+                action: WfpAction::Block,
+                conditions: Vec::new(),
+                weight: 1,
+                provider: DLP_PROVIDER_GUID,
+                sublayer: DLP_SUBLAYER_GUID,
+            });
+        }
+    }
+    Ok(specs)
 }
 
 /// Whether `apply()` is allowed to touch the system.
@@ -159,24 +253,24 @@ pub enum WfpApplyOutcome {
     Executed(usize),
 }
 
-/// Apply a filter set. `DryRun` executes NOTHING and returns `Planned`. `Live`
-/// installs the filters via WFP (Windows only, admin required) and returns
-/// `Executed(n)`. Tests only ever call `DryRun`.
+/// Pure preview compatibility API. Live use is rejected because a returned
+/// count cannot own the lifetime of installed filters; use `RuleSession`.
 pub fn apply(specs: &[WfpFilterSpec], mode: WfpMode) -> anyhow::Result<WfpApplyOutcome> {
     match mode {
         WfpMode::DryRun => Ok(WfpApplyOutcome::Planned(specs.to_vec())),
         WfpMode::Live => {
-            let n = execute_live(specs)?;
-            Ok(WfpApplyOutcome::Executed(n))
+            anyhow::bail!("live filters require an owned RuleSession; use RuleSession::open(...).replace(...)")
         }
     }
 }
 
-fn layer_guid(layer: WfpLayer) -> u128 {
+pub(super) fn layer_guid(layer: WfpLayer) -> u128 {
     match layer {
         // FWPM_LAYER_ALE_AUTH_CONNECT_V4 / _V6 (from the WFP headers).
         WfpLayer::AleAuthConnectV4 => 0xc38d57d1_05a7_4c33_904f_7fbceee60e82,
         WfpLayer::AleAuthConnectV6 => 0x4a72393b_319f_44bc_84c3_ba54dcb3b6b4,
+        WfpLayer::AleAuthRecvAcceptV4 => 0xe1cd9fe7_f4b5_4273_96c0_592e487b8650,
+        WfpLayer::AleAuthRecvAcceptV6 => 0xa3b42c97_9f04_4672_b87e_cee9c483257f,
     }
 }
 
@@ -187,216 +281,18 @@ fn layer_guid(layer: WfpLayer) -> u128 {
 // library builds cross-platform, exactly like usb::enforce::execute_live.
 // ---------------------------------------------------------------------------
 
-#[cfg(not(windows))]
-fn execute_live(_specs: &[WfpFilterSpec]) -> anyhow::Result<usize> {
-    anyhow::bail!("live WFP enforcement is only available on Windows")
-}
-
-#[cfg(windows)]
-fn execute_live(specs: &[WfpFilterSpec]) -> anyhow::Result<usize> {
-    use windows::core::{GUID, PCWSTR, PWSTR};
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
-        FwpmEngineOpen0, FwpmProviderAdd0, FwpmSubLayerAdd0, FwpmTransactionAbort0,
-        FwpmTransactionBegin0, FwpmTransactionCommit0, FWPM_PROVIDER0, FWPM_SESSION0,
-        FWPM_SESSION_FLAG_DYNAMIC, FWPM_SUBLAYER0, FWP_ACTION_BLOCK, FWP_ACTION_PERMIT,
-    };
-    use windows::Win32::Security::PSECURITY_DESCRIPTOR;
-
-    // Success + benign "already installed" codes (FWP_E_ALREADY_EXISTS).
-    const ERROR_OK: u32 = 0;
-    const FWP_E_ALREADY_EXISTS: u32 = 0x8032_0009;
-    // RPC_C_AUTHN_WINNT — the standard auth service for a local WFP session.
-    const RPC_C_AUTHN_WINNT: u32 = 10;
-
-    unsafe {
-        // 1. Open a DYNAMIC session (auto-teardown of everything we add on exit).
-        let mut session: FWPM_SESSION0 = std::mem::zeroed();
-        session.flags = FWPM_SESSION_FLAG_DYNAMIC;
-        let mut engine = HANDLE::default();
-        let rc = FwpmEngineOpen0(
-            PCWSTR::null(),
-            RPC_C_AUTHN_WINNT,
-            None,
-            Some(&session),
-            &mut engine,
-        );
-        if rc != ERROR_OK {
-            anyhow::bail!("FwpmEngineOpen0 failed: {rc:#x} (need admin/SYSTEM)");
-        }
-
-        // 2. Install our provider (idempotent).
-        let mut prov_name: Vec<u16> = "DLP Agent".encode_utf16().chain([0]).collect();
-        let mut provider: FWPM_PROVIDER0 = std::mem::zeroed();
-        provider.providerKey = GUID::from_u128(DLP_PROVIDER_GUID.0);
-        provider.displayData.name = PWSTR(prov_name.as_mut_ptr());
-        let rc = FwpmProviderAdd0(engine, &provider, PSECURITY_DESCRIPTOR::default());
-        if rc != ERROR_OK && rc != FWP_E_ALREADY_EXISTS {
-            anyhow::bail!("FwpmProviderAdd0 failed: {rc:#x}");
-        }
-
-        // 3. Install our sublayer (idempotent), owned by our provider.
-        let mut sub_name: Vec<u16> = "DLP Agent egress".encode_utf16().chain([0]).collect();
-        let mut prov_key = GUID::from_u128(DLP_PROVIDER_GUID.0);
-        let mut sublayer: FWPM_SUBLAYER0 = std::mem::zeroed();
-        sublayer.subLayerKey = GUID::from_u128(DLP_SUBLAYER_GUID.0);
-        sublayer.displayData.name = PWSTR(sub_name.as_mut_ptr());
-        sublayer.providerKey = &mut prov_key;
-        sublayer.weight = 0x8000;
-        let rc = FwpmSubLayerAdd0(engine, &sublayer, PSECURITY_DESCRIPTOR::default());
-        if rc != ERROR_OK && rc != FWP_E_ALREADY_EXISTS {
-            anyhow::bail!("FwpmSubLayerAdd0 failed: {rc:#x}");
-        }
-
-        // 4. Add filters transactionally.
-        let rc = FwpmTransactionBegin0(engine, 0);
-        if rc != ERROR_OK {
-            anyhow::bail!("FwpmTransactionBegin0 failed: {rc:#x}");
-        }
-
-        let mut added = 0usize;
-        for spec in specs {
-            let action = match spec.action {
-                WfpAction::Block => FWP_ACTION_BLOCK,
-                WfpAction::Permit => FWP_ACTION_PERMIT,
-            };
-            if let Err(e) = add_one_filter(engine, spec, action) {
-                let _ = FwpmTransactionAbort0(engine);
-                return Err(e);
-            }
-            added += 1;
-        }
-
-        let rc = FwpmTransactionCommit0(engine);
-        if rc != ERROR_OK {
-            let _ = FwpmTransactionAbort0(engine);
-            anyhow::bail!("FwpmTransactionCommit0 failed: {rc:#x}");
-        }
-
-        // Intentionally DO NOT close the engine handle: with a DYNAMIC session,
-        // closing it (FwpmEngineClose0) would immediately remove our filters. We
-        // simply never close it — the handle is a plain Copy value with no Drop,
-        // so it stays open for the process lifetime and Windows tears everything
-        // down when the process exits (auto-cleanup). `net-monitor` blocks after
-        // this call to keep the process (and thus the filters) alive.
-        let _keep_engine_open = engine;
-
-        tracing::warn!(filters = added, "live WFP enforcement: filters installed (dynamic session)");
-        Ok(added)
-    }
-}
-
-/// Build one `FWPM_FILTER0` (with its conditions) and add it. All backing storage
-/// (condition array, address masks, app-id blob, display name) is kept alive
-/// across the `FwpmFilterAdd0` call — WFP copies the filter, so blobs are freed
-/// immediately afterward.
-#[cfg(windows)]
-unsafe fn add_one_filter(
-    engine: windows::Win32::Foundation::HANDLE,
-    spec: &WfpFilterSpec,
-    action_type: windows::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_ACTION_TYPE,
-) -> anyhow::Result<()> {
-    use windows::core::{GUID, PCWSTR, PWSTR};
-    use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
-        FwpmFilterAdd0, FwpmFreeMemory0, FwpmGetAppIdFromFileName0, FWPM_CONDITION_ALE_APP_ID,
-        FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_CONDITION_IP_REMOTE_PORT, FWPM_FILTER0,
-        FWPM_FILTER_CONDITION0, FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE, FWP_MATCH_EQUAL, FWP_UINT16,
-        FWP_UINT8, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK,
-    };
-    use windows::Win32::Security::PSECURITY_DESCRIPTOR;
-
-    const ERROR_OK: u32 = 0;
-
-    // Backing storage that must outlive the FwpmFilterAdd0 call.
-    let mut conds: Vec<FWPM_FILTER_CONDITION0> = Vec::new();
-    let mut v4masks: Vec<Box<FWP_V4_ADDR_AND_MASK>> = Vec::new();
-    let mut v6masks: Vec<Box<FWP_V6_ADDR_AND_MASK>> = Vec::new();
-    let mut appid_blobs: Vec<*mut FWP_BYTE_BLOB> = Vec::new();
-    // Keep the wide app-id path buffers alive across FwpmGetAppIdFromFileName0.
-    let mut appid_paths: Vec<Vec<u16>> = Vec::new();
-
-    for cond in &spec.conditions {
-        let mut fc: FWPM_FILTER_CONDITION0 = std::mem::zeroed();
-        fc.matchType = FWP_MATCH_EQUAL;
-        match cond {
-            WfpCondition::AppId(path) => {
-                let path_w: Vec<u16> = path.encode_utf16().chain([0]).collect();
-                let mut blob: *mut FWP_BYTE_BLOB = std::ptr::null_mut();
-                let rc = FwpmGetAppIdFromFileName0(PCWSTR(path_w.as_ptr()), &mut blob);
-                if rc != ERROR_OK {
-                    anyhow::bail!("FwpmGetAppIdFromFileName0({path}) failed: {rc:#x}");
-                }
-                appid_paths.push(path_w);
-                appid_blobs.push(blob);
-                fc.fieldKey = FWPM_CONDITION_ALE_APP_ID;
-                fc.conditionValue.r#type = FWP_BYTE_BLOB_TYPE;
-                fc.conditionValue.Anonymous.byteBlob = blob;
-            }
-            WfpCondition::RemoteAddress(cidr) => {
-                fc.fieldKey = FWPM_CONDITION_IP_REMOTE_ADDRESS;
-                match cidr.base {
-                    std::net::IpAddr::V4(v4) => {
-                        let mask = if cidr.prefix == 0 { 0 } else { u32::MAX << (32 - cidr.prefix as u32) };
-                        let am = Box::new(FWP_V4_ADDR_AND_MASK { addr: u32::from(v4), mask });
-                        fc.conditionValue.r#type = FWP_V4_ADDR_MASK;
-                        fc.conditionValue.Anonymous.v4AddrMask = am.as_ref() as *const _ as *mut _;
-                        v4masks.push(am);
-                    }
-                    std::net::IpAddr::V6(v6) => {
-                        let am = Box::new(FWP_V6_ADDR_AND_MASK {
-                            addr: v6.octets(),
-                            prefixLength: cidr.prefix,
-                        });
-                        fc.conditionValue.r#type = FWP_V6_ADDR_MASK;
-                        fc.conditionValue.Anonymous.v6AddrMask = am.as_ref() as *const _ as *mut _;
-                        v6masks.push(am);
-                    }
-                }
-            }
-            WfpCondition::RemotePort(port) => {
-                fc.fieldKey = FWPM_CONDITION_IP_REMOTE_PORT;
-                fc.conditionValue.r#type = FWP_UINT16;
-                fc.conditionValue.Anonymous.uint16 = *port;
-            }
-        }
-        conds.push(fc);
-    }
-
-    let mut name_w: Vec<u16> = spec.name.encode_utf16().chain([0]).collect();
-    let mut prov_key = GUID::from_u128(spec.provider.0);
-
-    let mut filter: FWPM_FILTER0 = std::mem::zeroed();
-    filter.displayData.name = PWSTR(name_w.as_mut_ptr());
-    filter.layerKey = GUID::from_u128(layer_guid(spec.layer));
-    filter.subLayerKey = GUID::from_u128(spec.sublayer.0);
-    filter.providerKey = &mut prov_key;
-    filter.weight.r#type = FWP_UINT8;
-    filter.weight.Anonymous.uint8 = spec.weight;
-    filter.numFilterConditions = conds.len() as u32;
-    filter.filterCondition = if conds.is_empty() { std::ptr::null_mut() } else { conds.as_mut_ptr() };
-    filter.action.r#type = action_type;
-
-    let rc = FwpmFilterAdd0(engine, &filter, PSECURITY_DESCRIPTOR::default(), None);
-
-    // WFP has copied the filter — free the app-id blobs we allocated.
-    for blob in appid_blobs {
-        let mut p = blob as *mut core::ffi::c_void;
-        FwpmFreeMemory0(&mut p);
-    }
-    // v4masks/v6masks/name_w/appid_paths/prov_key drop here, after the add.
-
-    if rc != ERROR_OK {
-        anyhow::bail!("FwpmFilterAdd0({}) failed: {rc:#x}", spec.name);
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::netfilter::rules::{Cidr, NetRule, RuleAction};
 
-    fn rule(app: Option<&str>, cidr: Option<&str>, port: Option<u16>, action: RuleAction, note: &str) -> NetRule {
+    fn rule(
+        app: Option<&str>,
+        cidr: Option<&str>,
+        port: Option<u16>,
+        action: RuleAction,
+        note: &str,
+    ) -> NetRule {
         NetRule {
             match_app: app.map(|s| s.to_string()),
             match_cidr: cidr.map(|s| Cidr::parse(s).unwrap()),
@@ -408,7 +304,13 @@ mod tests {
 
     #[test]
     fn permit_rule_builds_permit_action() {
-        let r = rule(Some("curl.exe"), None, Some(443), RuleAction::Permit, "allow curl 443");
+        let r = rule(
+            Some("curl.exe"),
+            None,
+            Some(443),
+            RuleAction::Permit,
+            "allow curl 443",
+        );
         let specs = plan_filters(&r);
         // app/port-only rule → both v4 and v6 layers.
         assert_eq!(specs.len(), 2);
@@ -419,27 +321,43 @@ mod tests {
             assert_eq!(s.provider, DLP_PROVIDER_GUID);
             assert_eq!(s.sublayer, DLP_SUBLAYER_GUID);
             assert_eq!(s.name, "allow curl 443");
-            assert!(s.conditions.contains(&WfpCondition::AppId("curl.exe".into())));
+            assert!(s
+                .conditions
+                .contains(&WfpCondition::AppId("curl.exe".into())));
             assert!(s.conditions.contains(&WfpCondition::RemotePort(443)));
         }
     }
 
     #[test]
     fn v4_cidr_rule_is_v4_layer_only_with_address_condition() {
-        let r = rule(None, Some("10.0.0.0/8"), None, RuleAction::Block, "block 10/8");
+        let r = rule(
+            None,
+            Some("10.0.0.0/8"),
+            None,
+            RuleAction::Block,
+            "block 10/8",
+        );
         let specs = plan_filters(&r);
         assert_eq!(specs.len(), 1);
         assert_eq!(specs[0].layer, WfpLayer::AleAuthConnectV4);
         assert_eq!(specs[0].action, WfpAction::Block);
         assert_eq!(
             specs[0].conditions,
-            vec![WfpCondition::RemoteAddress(Cidr::parse("10.0.0.0/8").unwrap())]
+            vec![WfpCondition::RemoteAddress(
+                Cidr::parse("10.0.0.0/8").unwrap()
+            )]
         );
     }
 
     #[test]
     fn v6_cidr_rule_is_v6_layer_only() {
-        let r = rule(None, Some("2001:db8::/32"), None, RuleAction::Block, "block v6");
+        let r = rule(
+            None,
+            Some("2001:db8::/32"),
+            None,
+            RuleAction::Block,
+            "block v6",
+        );
         let specs = plan_filters(&r);
         assert_eq!(specs.len(), 1);
         assert_eq!(specs[0].layer, WfpLayer::AleAuthConnectV6);
@@ -448,11 +366,13 @@ mod tests {
     #[test]
     fn tool_block_spec_has_app_id_and_both_layers() {
         let specs = plan_tool_block(r"C:\AnyDesk\AnyDesk.exe", DEFAULT_WEIGHT);
-        assert_eq!(specs.len(), 2);
+        assert_eq!(specs.len(), 4);
         for s in &specs {
             assert_eq!(s.action, WfpAction::Block);
             assert_eq!(s.conditions.len(), 1);
-            assert!(matches!(&s.conditions[0], WfpCondition::AppId(p) if p.ends_with("AnyDesk.exe")));
+            assert!(
+                matches!(&s.conditions[0], WfpCondition::AppId(p) if p.ends_with("AnyDesk.exe"))
+            );
         }
     }
 
@@ -469,5 +389,159 @@ mod tests {
     fn dry_run_of_empty_set_is_empty_plan() {
         let outcome = apply(&[], WfpMode::DryRun).unwrap();
         assert_eq!(outcome, WfpApplyOutcome::Planned(vec![]));
+    }
+
+    fn compiled_action(
+        specs: &[WfpFilterSpec],
+        c: &crate::netfilter::rules::Connection,
+    ) -> WfpAction {
+        use crate::netfilter::rules::Direction;
+        let layer = match (c.direction, c.remote_ip.is_ipv4()) {
+            (Direction::Outbound, true) => WfpLayer::AleAuthConnectV4,
+            (Direction::Outbound, false) => WfpLayer::AleAuthConnectV6,
+            (Direction::Inbound, true) => WfpLayer::AleAuthRecvAcceptV4,
+            (Direction::Inbound, false) => WfpLayer::AleAuthRecvAcceptV6,
+        };
+        specs
+            .iter()
+            .filter(|s| {
+                s.layer == layer
+                    && s.conditions.iter().all(|condition| match condition {
+                        WfpCondition::AppId(p) => {
+                            c.app_path.replace('/', "\\").eq_ignore_ascii_case(p)
+                        }
+                        WfpCondition::RemoteAddress(cidr) => cidr.contains(&c.remote_ip),
+                        WfpCondition::RemotePort(port) => *port == c.remote_port,
+                    })
+            })
+            .max_by_key(|s| s.weight)
+            .map_or(WfpAction::Permit, |s| s.action)
+    }
+
+    #[test]
+    fn compiled_policy_matches_ordered_decisions_across_directions_and_address_families() {
+        use crate::netfilter::rules::{decide, Connection, Direction};
+        let paths = vec![
+            r"C:\Tools\AnyDesk.exe".to_string(),
+            r"C:\Apps\worker.exe".into(),
+        ];
+        for mode in [NetMode::Allowlist, NetMode::Blocklist] {
+            for reversed in [false, true] {
+                let mut policy = NetPolicy::monitor();
+                policy.mode = mode;
+                policy.remote_tools.default_action = ToolAction::BlockNetwork;
+                policy.rules = vec![
+                    rule(
+                        Some(&paths[0]),
+                        None,
+                        Some(443),
+                        RuleAction::Permit,
+                        "specific permit",
+                    ),
+                    rule(
+                        None,
+                        Some("0.0.0.0/0"),
+                        Some(443),
+                        RuleAction::Block,
+                        "later overlap",
+                    ),
+                    rule(
+                        None,
+                        Some("2001:db8::/32"),
+                        None,
+                        RuleAction::Permit,
+                        "v6 range",
+                    ),
+                ];
+                if reversed {
+                    policy.rules.reverse();
+                }
+                let compiled = compile_policy(&policy, &paths).unwrap();
+                for image in &paths {
+                    for ip in ["10.0.0.9", "203.0.113.5", "2001:db8::9", "2001:db9::9"] {
+                        for port in [443, 5900] {
+                            for direction in [Direction::Inbound, Direction::Outbound] {
+                                let c = Connection {
+                                    app_path: image.clone(),
+                                    remote_ip: ip.parse().unwrap(),
+                                    remote_port: port,
+                                    direction,
+                                };
+                                assert_eq!(
+                                    compiled_action(&compiled, &c) == WfpAction::Block,
+                                    decide(&policy, &c).is_block(),
+                                    "mode={mode:?} reverse={reversed} connection={c:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_order_changes_overlapping_rule_result() {
+        use crate::netfilter::rules::{Connection, Direction};
+        let c = Connection {
+            app_path: r"C:\Apps\worker.exe".into(),
+            remote_ip: "10.0.0.1".parse().unwrap(),
+            remote_port: 443,
+            direction: Direction::Outbound,
+        };
+        let mut policy = NetPolicy::monitor();
+        policy.mode = NetMode::Blocklist;
+        policy.rules = vec![
+            rule(None, None, Some(443), RuleAction::Permit, "first"),
+            rule(None, None, Some(443), RuleAction::Block, "second"),
+        ];
+        assert_eq!(
+            compiled_action(&compile_policy(&policy, &[]).unwrap(), &c),
+            WfpAction::Permit
+        );
+        policy.rules.reverse();
+        assert_eq!(
+            compiled_action(&compile_policy(&policy, &[]).unwrap(), &c),
+            WfpAction::Block
+        );
+    }
+
+    #[test]
+    fn allowlist_emits_real_egress_defaults_and_monitor_emits_nothing() {
+        let mut policy = NetPolicy::monitor();
+        policy.mode = NetMode::Allowlist;
+        let specs = compile_policy(&policy, &[]).unwrap();
+        assert_eq!(specs.len(), 2);
+        assert!(specs
+            .iter()
+            .all(|s| s.action == WfpAction::Block && s.conditions.is_empty() && s.weight == 1));
+        policy.mode = NetMode::Monitor;
+        assert!(compile_policy(&policy, &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn live_compiler_rejects_unresolved_or_ambiguous_app_identity() {
+        for bad in [
+            "anydesk.exe",
+            r"Apps\tool.exe",
+            r"C:tool.exe",
+            r"C:\Apps\..\tool.exe",
+            r"C:\Apps\tool.exe:stream",
+            r"\\?\C:\Apps\tool.exe",
+            r"\Device\HarddiskVolume1\tool.exe",
+            r"C:\Apps\*.exe",
+        ] {
+            let mut policy = NetPolicy::monitor();
+            policy.mode = NetMode::Blocklist;
+            policy.rules = vec![rule(
+                Some(bad),
+                None,
+                None,
+                RuleAction::Block,
+                "invalid app",
+            )];
+            assert!(compile_policy(&policy, &[]).is_err(), "accepted {bad}");
+        }
+        assert!(validate_app_path(r"C:\Program Files\Tool\tool.exe").is_ok());
     }
 }

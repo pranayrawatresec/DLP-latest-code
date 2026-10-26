@@ -1,0 +1,225 @@
+CAPTURE-SIDE DLP IMPLEMENTATION - 2026-10-12
+
+CURRENT SOURCE NOTICE - 2026-10-14
+The sections below describe the older polling prototype. Current source is a
+paired capture-admission development build (observer/shared policy protocol 2,
+seven native payloads, fingerprint-or-ML sensitivity). It has not passed the
+positive document-viewing plus screenshot-denial acceptance test and has not
+been deployed to the VM. Read CAPTURE_ADMISSION_PROGRESS_20261014.txt before
+building or packaging. The historical five-file deployment instructions below
+must not be used to present the development build as an accepted release.
+
+CONSOLE UPDATE - 2026-10-13
+Current source also provides Sidebar -> Screen capture (/capture-policy).
+See CAPTURE_POLICY_CONSOLE_SETUP.txt for server startup and the manual VM agent
+update. Supporting agents apply console changes live and retain a validated
+offline cache. No kernel/native payload update is needed from the October 12
+capture pair. The first explicit console save establishes central authority;
+the local configuration procedure below is only its initial fallback. After
+central authority is established, use the console to select Off/Audit/Enforce.
+
+Implemented in the existing agent and minifilter. No protected viewer is needed.
+Notepad, Office and other applications keep their existing document windows.
+The component instruments capture operations in accessible local interactive
+processes and denies the supported operations when their session is restricted.
+This is an EXPERIMENTAL implementation with incomplete coverage. It cannot
+promise every screenshot tool or every Windows graphics path is blocked.
+
+BEHAVIOR AND SCOPE
+
+The [capture] section is the LOCAL fallback before a console capture policy is
+saved and received, independent of existing remote/read-deny policies. Missing
+local configuration means Off. A received console capture policy overrides this
+section, including when its mode is Off.
+Specify 1..16 existing local data folders; drive roots and network paths are
+rejected. Cross-drive junctions must be configured using their actual target
+directory, so the agent verifies attachment to the correct drive. Every file in
+these folders is treated as protected, including files
+the classifier would consider clean or unknown. Content-selective screenshot
+policy is not implemented. Existing IDM/ML detection remains a separate system.
+
+Approved-reader opens and reads are observed by the updated kernel. Enforce
+requires the agent to acknowledge protected-reader metadata before returning
+that new read/open. The agent publishes and acknowledges the blocked-session
+state first. Observation carries a path and process identity, never pixels.
+
+Protection applies to the ENTIRE interactive session, including other visible
+windows and tools, while any observed reader process remains alive. Closing a
+file handle or a document tab does not release protection: many applications
+cache document pixels or bytes. Exit the reader process to release its entry.
+Background readers such as Explorer or indexers can therefore cause prolonged
+restrictions. A reader that hands rendering to another process can outlive this
+identity relationship; protection of that delegated display is unverified.
+
+The agent automatically attempts accessible x86 and x64 interactive processes;
+there is no screenshot-application name allowlist. It does not instrument
+session-0 processes. It records failed/inaccessible processes and never calls
+that inventory universal coverage. Capture callbacks use a small read-only
+LocalSystem-owned shared-memory policy. Enforce denies on stale policy or an
+unready observer. Unknown reader state remains unresolved instead of clean.
+
+Exact PID + process creation time reader entries are persisted as a binary
+registry value CaptureReaders under HKLM\SYSTEM\CurrentControlSet\Services\
+DLPAgent. A restart retains entries for still-alive readers. Malformed state or
+registry failures require operator investigation and keep Enforce restricted.
+The state contains process metadata only. Do not clear it to bypass an active
+reader. A reboot clears live process identities; close/reopen test documents
+after enabling protection so their reads are observed.
+
+IMPLEMENTED PATHS IN SUCCESSFULLY INSTRUMENTED PROCESSES
+
+* GDI display-source BitBlt, StretchBlt, MaskBlt and PlgBlt.
+* PrintWindow.
+* DXGI CreateDXGIFactory/1/2-discovered output implementations:
+  DuplicateOutput, DuplicateOutput1 and returned AcquireNextFrame.
+* Windows Graphics Capture RoGetActivationFactory-discovered frame pools:
+  Create, CreateFreeThreaded and returned TryGetNextFrame.
+
+Calls return failure before the supported operation obtains sensitive pixels;
+the implementation does not guarantee every tool displays a blank image.
+Capturing applications must handle those API failures. Normal display-source
+GDI rendering can also fail while restricted. Memory-to-memory GDI blits are
+preserved because they are not sufficient evidence of new screen acquisition.
+
+LIMITATIONS THAT PREVENT A 100% CLAIM
+
+* Discovery is polled, and injection is sequential. Newly started processes can
+  capture before instrumentation, especially while an injector call is slow.
+* Late DXGI module loading is polled every 250 ms and has a race. Pre-existing
+  factory/frame-pool objects and cached interface entry points are unverified.
+* Enlisting existing threads reduces live patching hazards but does not prevent
+  concurrent thread creation. Compatibility and deadlock behavior in arbitrary
+  live applications require VM testing. The code does not bypass Windows code
+  integrity, protected-process or signature restrictions.
+* Protected/inaccessible processes, other graphics implementations, direct
+  lower-level interfaces, display/kernel drivers and already acquired frames
+  are outside verified coverage. Administrators can remove/tamper with DLP.
+* Session-0 capture services and delegated brokers may bypass this layer.
+* Files displayed before activation, mapped/pre-existing read paths, unsupported
+  filesystems, aliases, background readers and reader/display lifecycle changes
+  need runtime acceptance. Kernel capture scope is negotiated after the agent
+  starts; there is a boot/startup interval before observation becomes active.
+* It does not cover network documents or an external camera.
+* Audit records reader/instrumentation state only. Per-attempt capture logging
+  is not implemented; capture_attempt_audit_available is false. Audit and Off
+  do not apply policy denial to the supported calls.
+* max_processes bounds the instrumentation inventory, not a coverage promise.
+* Native files in this test build are unsigned. Signature-restricted programs
+  may reject them. Production signing must occur before pinning and rebuilding
+  the agent; the kernel also needs appropriate production signing/altitude.
+
+BUILD AND PACKAGE
+
+The paired build includes the new agent, new minifilter and FIVE native files.
+Do not combine it with the October 8 kernel/agent package. Scan framing stays
+version 4, but the added metadata reason and observer protocol 1 require both
+updated components. Default-Off installations do not require native payloads.
+
+From D:\DLP_GUIDE on the build workstation:
+  .\dlp-agent\native\capture\build.cmd x64
+  .\dlp-agent\native\capture\build.cmd x86
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\dlp-agent\native\capture\pin-payload.ps1
+  cd dlp-agent
+  cargo build --locked --release --bin dlp-agent
+  cd ..
+  .\dlp-minifilter\build\build-driver.bat
+
+The native component uses vendored Microsoft Detours 4.0.1 (MIT); subsequent
+builds do not download dependencies. See dlp-agent\native\README.txt. Changing
+or signing native files requires pinning first and rebuilding Rust afterwards.
+
+To create a fresh TEST package after validation:
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\dlp-agent\packaging\build-new-endpoint-package.ps1 -OutputDir D:\DLP_GUIDE\dlp-agent\packaging\endpoint-capture-test-20261012 -Release 2026-10-12-capture-test-x64 -VCRedistPath D:\DLP_GUIDE\dlp-agent\packaging\review-20261008\vc_redist.x64.exe -IncludeCapture
+
+That builder signs only the staged test kernel using the existing local test
+certificate. It does not install anything, change boot settings, enroll a PC,
+activate protection, or trust a certificate on the build workstation. Its
+manifest verifies the five native hashes are also embedded in the built agent.
+
+FRESH VM / NEW TEST PC SETUP
+
+1. Use a disposable Windows x64 test VM first. Capture must remain Off until
+   the existing endpoint functions and the paired driver installation pass.
+   Use Windows 10 1903 or newer for the tested WGC free-threaded API; acceptance
+   on your exact Windows version and graphics driver is still required.
+2. Copy the entire endpoint-capture-test-20261012 folder to C:\DLP-Install.
+   In target Administrator PowerShell, run:
+     powershell -NoProfile -ExecutionPolicy Bypass -File C:\DLP-Install\verify-package.ps1
+   Expect 21 verified payload files. Install the included
+   out\prerequisites\vc_redist.x64.exe if needed. On a dedicated test VM that
+   permits test-driver loading, disable Secure Boot in VM firmware and run:
+     certutil.exe -addstore Root C:\DLP-Install\out\dlpflt-test.cer
+     certutil.exe -addstore TrustedPublisher C:\DLP-Install\out\dlpflt-test.cer
+     bcdedit.exe /set testsigning on
+   Retain any device-encryption recovery key before changing boot settings.
+   Every command must succeed. REBOOT the target, then verify:
+     Get-AuthenticodeSignature C:\DLP-Install\out\dlpflt.sys | Format-List Status,StatusMessage
+   Expect Status=Valid. Production PCs that retain Secure Boot need a newly
+   Microsoft-signed driver; this test package does not provide that signature.
+   Review the existing central endpoint policies before enrollment, since the
+   first check-in can apply them. Capture configuration remains local.
+3. In an elevated target PowerShell, run the fresh installer with a real one-time
+   enrollment token and reachable server hostname matching its certificate:
+     powershell -NoProfile -ExecutionPolicy Bypass -File C:\DLP-Install\install-endpoint.ps1 -PackageDir C:\DLP-Install\out -Server https://YOUR-SERVER:8443 -Token YOUR-ONE-TIME-TOKEN
+   This installer refuses existing installations. Do not overwrite an active
+   endpoint with it. Default agent path: C:\Program Files\DLP Agent.
+4. Confirm DLPAgent is Running, dlpflt is loaded, and ordinary DLP policies work.
+   Confirm capture\x64 and capture\x86 were copied beside dlp-agent.exe.
+5. Create C:\DLP-Capture-Test and put PUBLIC synthetic test documents there.
+   Close all document viewers. Append this section to the TARGET's existing
+   C:\ProgramData\DLPAgent\agent.toml (do not replace its other settings):
+
+   [capture]
+   mode = "audit"
+   protected_paths = ['C:\DLP-Capture-Test']
+   poll_interval_ms = 1000
+   max_processes = 512
+
+6. For an endpoint not yet managed by the console capture policy, validate the
+   local fallback and reboot after saving work (the filter protects the agent):
+     & 'C:\Program Files\DLP Agent\dlp-agent.exe' capture-plan --json
+     Restart-Computer
+   After signing in:
+     & 'C:\Program Files\DLP Agent\dlp-agent.exe' capture-status --json
+   Plan is read-only and validates actual directories. Status is a service
+   report, not proof all capture paths are protected. Inspect fresh, mode,
+   observer_ready, unresolved_reader, inventory.failed/inaccessible and errors.
+   instrumentation_current remains false because full coverage is unverified;
+   universal_custom_tool_protection is always false. Fix observer/payload/state
+   errors before continuing. Audit should allow normal capture and show readers.
+7. For the local fallback, change only mode to "enforce", reboot, and reopen the synthetic
+   document. Wait for attempted instrumentation to settle, then execute the
+   acceptance matrix below. Do not treat a green service status as that test.
+8. For the local fallback, restore mode = "off" and reboot to stop policy denial.
+   For a console-managed endpoint, save Off in the console and confirm receipt.
+   Native hooks stay
+   loaded until applications exit. Reopen applications or reboot to remove
+   resident hooks. Unexpected agent termination keeps stale Enforce denied in
+   instrumented processes; stopping the service is not a safe release switch.
+
+REQUIRED VM ACCEPTANCE MATRIX (NOT YET RUN)
+
+Run with Notepad, Word, a PDF reader and a browser displaying public fixtures.
+For each capture tool record process/session, API if known, agent inventory,
+result, unrelated rendering impact and whether synthetic document text appears.
+
+* PrtSc, Alt+PrtSc, Win+PrtSc and Snipping Tool / Win+Shift+S.
+* Your installed third-party screenshot tools, OBS desktop/window capture and
+  an x86 + x64 custom test tool for each supported API.
+* Start the capture tool before opening the document and after opening it.
+* Start a new capture tool while restrictions are already active; this probes
+  the known discovery race. Record any successful capture as uncovered.
+* Acquire a preview/frame before protection, then protect; cached pixels cannot
+  be revoked, so distinguish cached output from new frame delivery.
+* Close a document tab but keep its viewer process alive; restriction remains.
+  Exit all readers and verify the session releases once exit is confirmed.
+* Restart DLPAgent with the reader alive; ensure restrictions survive. Test an
+  unreadable/corrupt reader-state value only in a disposable VM.
+* Agent/publisher failure, scanner disconnect, reboot/startup, simultaneous
+  viewers, multiple sessions, process churn and 32-bit software.
+* Measure open/read latency and CPU in the configured folders. Notifications
+  occur for every observed read and need an acknowledged policy publication.
+
+Automated builds/API tests are recorded in
+dlp-agent\packaging\capture-review-20261012\RESULTS.txt. They are not evidence
+that Snipping Tool, PrintScreen, OBS or every custom application is protected.

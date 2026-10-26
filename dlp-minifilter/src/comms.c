@@ -19,6 +19,7 @@ NEVER logged; it exists only in the in-flight message buffer.
 --*/
 
 #include "dlpflt.h"
+#include "capture_process.h"
 
 /* ------------------------------------------------------------------------- *
  *  Forward declarations                                                     *
@@ -36,6 +37,16 @@ static VOID DlpReadDword(_In_ HANDLE Key, _In_ PCWSTR Name, _Inout_ PULONG Out);
 
 static LONG DlpConfigExceptionFilter(_In_ ULONG Code);
 
+/* Serialize policy persistence separately from the capture read-path lock.
+ * Registry hive I/O must never run with CaptureLock held. DriverEntry calls
+ * DlpCapturePolicyLoad before publishing any filter port or I/O callbacks. */
+static EX_PUSH_LOCK DlpCapturePolicyUpdateLock;
+/* Kept across scanner disconnection so an unchanged protocol can reconnect
+ * without invalidating immutable mapped bytes. Protected by CaptureLock. */
+static ULONG DlpLastInspectionProtocol;
+
+static VOID DlpCaptureConfigCanonicalize(_Inout_ DLP_CAPTURE_CONFIG *Config);
+
 static NTSTATUS FLTAPI DlpPortMessage(
     _In_opt_ PVOID PortCookie,
     _In_reads_bytes_opt_(InputBufferLength) PVOID InputBuffer,
@@ -43,6 +54,54 @@ static NTSTATUS FLTAPI DlpPortMessage(
     _Out_writes_bytes_to_opt_(OutputBufferLength, *ReturnOutputBufferLength) PVOID OutputBuffer,
     _In_ ULONG OutputBufferLength,
     _Out_ PULONG ReturnOutputBufferLength);
+
+static NTSTATUS DlpCaptureApplyConfig(_In_ const DLP_CAPTURE_CONFIG *Config)
+{
+    NTSTATUS status = STATUS_SUCCESS;
+    BOOLEAN changed, cleanup = FALSE;
+    KeEnterCriticalRegion();
+    ExAcquirePushLockExclusive(&DlpCapturePolicyUpdateLock);
+    ExAcquirePushLockExclusive(&gDlpData.CaptureLock);
+    changed = RtlCompareMemory(&gDlpData.CaptureConfig, Config, sizeof(*Config)) != sizeof(*Config);
+    if (gDlpData.CaptureMaintenance || (changed && Config->Mode != 0 && DlpCaptureImmutableLeasesPresent())) {
+        status = STATUS_DEVICE_BUSY;
+        ExReleasePushLockExclusive(&gDlpData.CaptureLock);
+        goto finishUpdate;
+    }
+    if (!changed) { ExReleasePushLockExclusive(&gDlpData.CaptureLock); goto finishUpdate; }
+    /* This barrier blocks new leases/proofs while registry I/O runs without
+     * CaptureLock. Other classification publishers must observe it too. */
+    InterlockedExchange(&gDlpData.CaptureMaintenance, 1);
+    ExReleasePushLockExclusive(&gDlpData.CaptureLock);
+    status = DlpCapturePolicyStore(Config);
+    ExAcquirePushLockExclusive(&gDlpData.CaptureLock);
+    if (NT_SUCCESS(status)) {
+        RtlCopyMemory(&gDlpData.CaptureConfig, Config, sizeof(*Config));
+        InterlockedIncrement(&gDlpData.Epoch);
+        InterlockedExchange(&gDlpData.CaptureScope, (LONG)Config->Scope);
+        InterlockedExchange(&gDlpData.CaptureUnknownAction, (LONG)Config->UnknownAction);
+        InterlockedExchange(&gDlpData.CaptureMode, (LONG)Config->Mode);
+        DlpCaptureInvalidateProofs();
+        cleanup = Config->Mode == 0;
+    }
+    if (!cleanup) InterlockedExchange(&gDlpData.CaptureMaintenance, 0);
+    ExReleasePushLockExclusive(&gDlpData.CaptureLock);
+finishUpdate:
+    ExReleasePushLockExclusive(&DlpCapturePolicyUpdateLock);
+    KeLeaveCriticalRegion();
+    if (cleanup) {
+        /* No IPC/config/policy lock may be held across guard-handle close or
+         * rundown waits. Off has already been durably published. */
+        status = DlpCaptureImmutableMaintenanceOff();
+        if (NT_SUCCESS(status)) {
+            DlpCaptureProcessMaintenanceOff();
+            KeEnterCriticalRegion(); ExAcquirePushLockExclusive(&gDlpData.CaptureLock);
+            InterlockedExchange(&gDlpData.CaptureMaintenance, 0);
+            ExReleasePushLockExclusive(&gDlpData.CaptureLock); KeLeaveCriticalRegion();
+        }
+    }
+    return status;
+}
 
 #ifdef ALLOC_PRAGMA
 #pragma alloc_text(PAGE, DlpCreateCommunicationPort)
@@ -53,6 +112,8 @@ static NTSTATUS FLTAPI DlpPortMessage(
 #pragma alloc_text(PAGE, DlpReadDword)
 #pragma alloc_text(PAGE, DlpReadExfilPolicy)
 #pragma alloc_text(PAGE, DlpReadScanScope)
+#pragma alloc_text(PAGE, DlpCapturePolicyLoad)
+#pragma alloc_text(PAGE, DlpCapturePolicyStore)
 #endif
 
 
@@ -88,7 +149,7 @@ DlpCreateCommunicationPort(_In_ PFLT_FILTER Filter)
         DlpPortConnect,
         DlpPortDisconnect,
         DlpPortMessage,             /* user->kernel: DLP_CONFIG + DLP_EXFIL_UPDATE */
-        4);                         /* scanner (recv/reply) + exfil-push + deny-drain
+        6);                         /* scanner + exfil-push + deny-drain + remote
                                      * pull + 1 headroom. Each agent worker uses its
                                      * OWN connection so FilterSendMessage never shares
                                      * a handle with the scanner's FilterGetMessage;
@@ -112,6 +173,7 @@ DlpCloseCommunicationPort(VOID)
     /* ClientPort is closed by FltMgr via DisconnectNotify; clear defensively. */
     gDlpData.ClientPort = NULL;
     InterlockedExchange(&gDlpData.BluetoothReady, 0);
+    InterlockedExchange(&gDlpData.InspectionReady, 0);
     InterlockedExchange(&gDlpData.ServicePid, 0);
 }
 
@@ -166,6 +228,7 @@ DlpPortConnect(_In_ PFLT_PORT ClientPort,
     /* Scanner connection. ConnectNotify runs in the connecting process's context,
      * so PsGetCurrentProcessId() is the service PID we self-skip on (SPEC 2.4). */
     InterlockedExchange(&gDlpData.BluetoothReady, 0);
+    InterlockedExchange(&gDlpData.InspectionReady, 0);
     gDlpData.ClientPort = ClientPort;
     InterlockedExchange(&gDlpData.ServicePid,
                         (LONG)(ULONG_PTR)PsGetCurrentProcessId());
@@ -174,8 +237,11 @@ DlpPortConnect(_In_ PFLT_PORT ClientPort,
      * epoch so any known-bad hash / cached verdict from a previous session is
      * treated as a miss. Item 3 (H5): a new agent is healthy by definition, so
      * reset the circuit breaker. */
-    InterlockedIncrement(&gDlpData.Epoch);
-    InterlockedExchange(&gDlpData.ConsecutiveTimeouts, 0);
+    KeEnterCriticalRegion(); ExAcquirePushLockExclusive(&gDlpData.CaptureLock);
+    if (!DlpCaptureImmutableLeasesPresent() && !gDlpData.CaptureMaintenance)
+        InterlockedIncrement(&gDlpData.Epoch);
+    ExReleasePushLockExclusive(&gDlpData.CaptureLock); KeLeaveCriticalRegion();
+    DlpBreakerReset(&gDlpData.ConsecutiveTimeouts, &gDlpData.BreakerRetryAt);
 
     *ConnectionPortCookie = DLP_CONN_SCAN;
     return STATUS_SUCCESS;
@@ -199,6 +265,7 @@ DlpPortDisconnect(_In_opt_ PVOID ConnectionCookie)
         gDlpData.ClientPort = NULL;
     }
     InterlockedExchange(&gDlpData.BluetoothReady, 0);
+    InterlockedExchange(&gDlpData.InspectionReady, 0);
     InterlockedExchange(&gDlpData.ServicePid, 0);
 }
 
@@ -225,6 +292,44 @@ DlpConfigExceptionFilter(_In_ ULONG Code)
  * InputBuffer is user memory -- probe it and copy under SEH. The ERESOURCE
  * stays at PASSIVE_LEVEL, so the user copy (which may fault) is legal while it
  * is held; the lock is released on both the normal and exception paths. */
+/* Remote-policy mutation is owned by the live scanner's service process, not
+ * merely by any administrator who can open the legacy port. Service SID type
+ * must be UNRESTRICTED on DLPAgent; absence safely refuses this new feature. */
+BOOLEAN DlpCaptureServiceTokenProcess(_In_ PEPROCESS Process)
+{
+    PACCESS_TOKEN token;
+    PTOKEN_USER user = NULL;
+    PTOKEN_GROUPS groups = NULL;
+    UCHAR sidBuffer[SECURITY_MAX_SID_SIZE];
+    PSID serviceSid = (PSID)sidBuffer;
+    SID_IDENTIFIER_AUTHORITY authority = SECURITY_NT_AUTHORITY;
+    static const ULONG sub[] = {80, 392729379u, 3125887638u, 573060794u, 338941240u, 2807309953u};
+    ULONG i;
+    BOOLEAN authorized = FALSE;
+    token = PsReferencePrimaryToken(Process);
+    if (token == NULL) return FALSE;
+    if (!NT_SUCCESS(SeQueryInformationToken(token, TokenUser, (PVOID *)&user)) || user == NULL ||
+        !RtlEqualSid(user->User.Sid, SeExports->SeLocalSystemSid)) goto done;
+    if (!NT_SUCCESS(SeQueryInformationToken(token, TokenGroups, (PVOID *)&groups)) || groups == NULL) goto done;
+    if (!NT_SUCCESS(RtlInitializeSid(serviceSid, &authority, RTL_NUMBER_OF(sub)))) goto done;
+    for (i = 0; i < RTL_NUMBER_OF(sub); ++i) *RtlSubAuthoritySid(serviceSid, i) = sub[i];
+    for (i = 0; i < groups->GroupCount; ++i) {
+        /* TOKEN_GROUPS attributes: SE_GROUP_ENABLED / USE_FOR_DENY_ONLY. */
+        if (DlpRemoteGroupGrants(groups->Groups[i].Attributes) &&
+            RtlEqualSid(groups->Groups[i].Sid, serviceSid)) { authorized = TRUE; break; }
+    }
+done:
+    if (groups != NULL) ExFreePool(groups);
+    if (user != NULL) ExFreePool(user);
+    PsDereferencePrimaryToken(token);
+    return authorized;
+}
+static BOOLEAN DlpRemoteControllerAuthorized(VOID)
+{
+    return (LONG)(ULONG_PTR)PsGetCurrentProcessId() == InterlockedCompareExchange(&gDlpData.ServicePid, 0, 0) &&
+        DlpCaptureServiceTokenProcess(PsGetCurrentProcess());
+}
+
 static NTSTATUS FLTAPI
 DlpPortMessage(_In_opt_ PVOID PortCookie,
                _In_reads_bytes_opt_(InputBufferLength) PVOID InputBuffer,
@@ -256,6 +361,239 @@ DlpPortMessage(_In_opt_ PVOID PortCookie,
         return STATUS_INVALID_USER_BUFFER;
     }
 
+    if (version == DLP_CAPTURE_PROOF_MAGIC) {
+        DLP_CAPTURE_PROOF_REQUEST request;
+        DLP_CAPTURE_PROOF_ACK ack;
+        if ((PortCookie != DLP_CONN_SCAN && PortCookie != DLP_CONN_PUSH) || InputBufferLength != sizeof(request) ||
+            OutputBuffer == NULL || OutputBufferLength < sizeof(ack) || !DlpRemoteControllerAuthorized()) return STATUS_ACCESS_DENIED;
+        __try {
+            ProbeForRead(InputBuffer, sizeof(request), __alignof(ULONGLONG));
+            RtlCopyMemory(&request, InputBuffer, sizeof(request));
+            ProbeForWrite(OutputBuffer, sizeof(ack), __alignof(ULONGLONG));
+        } __except (DlpConfigExceptionFilter(GetExceptionCode())) { return STATUS_INVALID_USER_BUFFER; }
+        KeEnterCriticalRegion();
+        ExAcquirePushLockShared(&gDlpData.CaptureLock);
+        status = DlpCaptureProofControl(&request, &ack);
+        ExReleasePushLockShared(&gDlpData.CaptureLock);
+        KeLeaveCriticalRegion();
+        if (!NT_SUCCESS(status)) return status;
+        __try { RtlCopyMemory(OutputBuffer, &ack, sizeof(ack)); *ReturnOutputBufferLength = sizeof(ack); }
+        __except (DlpConfigExceptionFilter(GetExceptionCode())) { return STATUS_INVALID_USER_BUFFER; }
+        return STATUS_SUCCESS;
+    }
+    if (version == DLP_CAPTURE_PROCESS_MAGIC) {
+        DLP_CAPTURE_PROCESS_REQUEST request;
+        DLP_CAPTURE_PROCESS_ACK ack;
+        if (InputBufferLength == sizeof(DLP_CAPTURE_PROCESS_REQUEST_V2)) {
+            DLP_CAPTURE_PROCESS_REQUEST_V2 requestV2;
+            DLP_CAPTURE_PROCESS_REPLY_V2 *reply;
+            ULONG outputBytes;
+            if ((PortCookie != DLP_CONN_SCAN && PortCookie != DLP_CONN_PUSH) || OutputBuffer == NULL ||
+                OutputBufferLength < sizeof(DLP_CAPTURE_PROCESS_ACK_V2) || !DlpRemoteControllerAuthorized()) return STATUS_ACCESS_DENIED;
+            __try {
+                ProbeForRead(InputBuffer, sizeof(requestV2), __alignof(ULONGLONG));
+                RtlCopyMemory(&requestV2, InputBuffer, sizeof(requestV2));
+            } __except (DlpConfigExceptionFilter(GetExceptionCode())) { return STATUS_INVALID_USER_BUFFER; }
+            outputBytes = sizeof(DLP_CAPTURE_PROCESS_ACK_V2);
+            if (requestV2.Operation == DLP_CAPTURE_V2_ENUMERATE) {
+                if (requestV2.Count > DLP_CAPTURE_PROCESS_PAGE) return STATUS_INVALID_PARAMETER;
+                outputBytes += requestV2.Count * sizeof(DLP_CAPTURE_PROCESS_MEMBER_V2);
+            } else if (requestV2.Operation == DLP_CAPTURE_V2_PERMIT_QUERY) outputBytes += sizeof(DLP_CAPTURE_PROCESS_MEMBER_V2);
+            if (OutputBufferLength < outputBytes) return STATUS_BUFFER_TOO_SMALL;
+            __try { ProbeForWrite(OutputBuffer, outputBytes, __alignof(ULONGLONG)); }
+            __except (DlpConfigExceptionFilter(GetExceptionCode())) { return STATUS_INVALID_USER_BUFFER; }
+#pragma warning(suppress: 4996) /* Windows 10 base allocation contract, matching existing port messages. */
+            reply = (DLP_CAPTURE_PROCESS_REPLY_V2 *)ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(*reply), '2PaC');
+            if (reply == NULL) return STATUS_INSUFFICIENT_RESOURCES;
+            status = DlpCaptureProcessControlV2(&requestV2, reply);
+            if (NT_SUCCESS(status)) {
+                outputBytes = sizeof(reply->Ack) + reply->Ack.Returned * sizeof(reply->Members[0]);
+                __try { RtlCopyMemory(OutputBuffer, reply, outputBytes); *ReturnOutputBufferLength = outputBytes; }
+                __except (DlpConfigExceptionFilter(GetExceptionCode())) { status = STATUS_INVALID_USER_BUFFER; }
+            }
+            ExFreePoolWithTag(reply, '2PaC');
+            return status;
+        }
+        /* The service uses a PUSH connection to avoid racing FilterGetMessage
+         * on its scanner handle. Cookie alone grants nothing: authenticate
+         * SYSTEM + service SID + the live scanner PID for every operation. */
+        if ((PortCookie != DLP_CONN_SCAN && PortCookie != DLP_CONN_PUSH) || InputBufferLength != sizeof(request) ||
+            OutputBuffer == NULL || OutputBufferLength < sizeof(ack) ||
+            !DlpRemoteControllerAuthorized()) return STATUS_ACCESS_DENIED;
+        __try {
+            ProbeForRead(InputBuffer, sizeof(request), __alignof(ULONGLONG));
+            RtlCopyMemory(&request, InputBuffer, sizeof(request));
+            /* Reject an invalid output before mutating the gate. A later
+             * caller unmapping still cannot cause an implicit rollback/Open. */
+            ProbeForWrite(OutputBuffer, sizeof(ack), __alignof(ULONGLONG));
+        } __except (DlpConfigExceptionFilter(GetExceptionCode())) {
+            return STATUS_INVALID_USER_BUFFER;
+        }
+        status = DlpCaptureProcessControl(&request, &ack);
+        if (!NT_SUCCESS(status)) return status;
+        __try {
+            RtlCopyMemory(OutputBuffer, &ack, sizeof(ack));
+            *ReturnOutputBufferLength = sizeof(ack);
+        } __except (DlpConfigExceptionFilter(GetExceptionCode())) {
+            return STATUS_INVALID_USER_BUFFER;
+        }
+        return STATUS_SUCCESS;
+    }
+    if (version == DLP_CAPTURE_CONFIG_VERSION) {
+        DLP_CAPTURE_CONFIG *config;
+        DLP_CAPTURE_ACK ack;
+        if(InputBufferLength==8 && OutputBuffer!=NULL && OutputBufferLength>=sizeof(ack)){
+            ULONG protocol;
+            __try {ProbeForRead(InputBuffer,8,__alignof(ULONG));protocol=((ULONG*)InputBuffer)[1];}
+            __except(DlpConfigExceptionFilter(GetExceptionCode())){return STATUS_INVALID_USER_BUFFER;}
+            if(protocol!=DLP_CAPTURE_PROTOCOL)return STATUS_REVISION_MISMATCH;
+            KeEnterCriticalRegion();ExAcquirePushLockShared(&gDlpData.CaptureLock);
+            /* Every field is assigned: this ack is copied to user mode, so an
+             * unset member would disclose stack contents. */
+            ack.Version=DLP_CAPTURE_CONFIG_VERSION;ack.Protocol=DLP_CAPTURE_PROTOCOL;
+            ack.Mode=gDlpData.ClientPort!=NULL?gDlpData.CaptureConfig.Mode:0xffffffffu;ack.RootCount=gDlpData.CaptureConfig.RootCount;
+            ack.Scope=gDlpData.CaptureConfig.Scope;ack.UnknownAction=gDlpData.CaptureConfig.UnknownAction;
+            ExReleasePushLockShared(&gDlpData.CaptureLock);KeLeaveCriticalRegion();
+            __try {ProbeForWrite(OutputBuffer,sizeof(ack),__alignof(ULONG));RtlCopyMemory(OutputBuffer,&ack,sizeof(ack));*ReturnOutputBufferLength=sizeof(ack);}
+            __except(DlpConfigExceptionFilter(GetExceptionCode())){return STATUS_INVALID_USER_BUFFER;}
+            return STATUS_SUCCESS;
+        }
+        if(PortCookie!=DLP_CONN_SCAN || InputBufferLength!=sizeof(DLP_CAPTURE_CONFIG) ||
+            OutputBuffer==NULL || OutputBufferLength<sizeof(ack) || !DlpRemoteControllerAuthorized()) return STATUS_ACCESS_DENIED;
+#pragma warning(suppress:4996)
+        config=ExAllocatePoolWithTag(NonPagedPoolNx,sizeof(*config),DLP_GENERAL_TAG);
+        if(config==NULL)return STATUS_INSUFFICIENT_RESOURCES;
+        __try {ProbeForRead(InputBuffer,sizeof(*config),__alignof(ULONG));RtlCopyMemory(config,InputBuffer,sizeof(*config));}
+        __except(DlpConfigExceptionFilter(GetExceptionCode())){ExFreePoolWithTag(config,DLP_GENERAL_TAG);return STATUS_INVALID_USER_BUFFER;}
+        if(!DlpCaptureConfigValid(config)){ExFreePoolWithTag(config,DLP_GENERAL_TAG);return STATUS_INVALID_PARAMETER;}
+        DlpCaptureConfigCanonicalize(config);
+        status = DlpCaptureApplyConfig(config);
+        if (!NT_SUCCESS(status)) { ExFreePoolWithTag(config, DLP_GENERAL_TAG); return status; }
+        ack.Version=config->Version;ack.Protocol=config->Protocol;ack.Mode=config->Mode;ack.RootCount=config->RootCount;ack.Scope=config->Scope;ack.UnknownAction=config->UnknownAction;
+        ExFreePoolWithTag(config,DLP_GENERAL_TAG);
+        __try {ProbeForWrite(OutputBuffer,sizeof(ack),__alignof(ULONG));RtlCopyMemory(OutputBuffer,&ack,sizeof(ack));*ReturnOutputBufferLength=sizeof(ack);}
+        __except(DlpConfigExceptionFilter(GetExceptionCode())){return STATUS_INVALID_USER_BUFFER;}
+        return STATUS_SUCCESS;
+    }
+    if (version == DLP_REMOTE_VERSION) {
+        DLP_REMOTE_UPDATE *update;
+        DLP_REMOTE_ACK ack;
+        ULONG wireProtocol, ackBytes;
+        if ((InputBufferLength != sizeof(DLP_REMOTE_UPDATE) && InputBufferLength != sizeof(DLP_REMOTE_UPDATE_V1) &&
+             InputBufferLength != sizeof(DLP_REMOTE_UPDATE_V2)) ||
+            OutputBuffer == NULL || OutputBufferLength < DLP_REMOTE_ACK_V1_BYTES) return STATUS_INVALID_PARAMETER;
+#pragma warning(suppress: 4996) /* same Win10-base allocation contract as legacy messages */
+        update = (DLP_REMOTE_UPDATE *)ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(*update), DLP_EXFIL_TAG);
+        if (update == NULL) return STATUS_INSUFFICIENT_RESOURCES;
+        __try {
+            ProbeForRead(InputBuffer, InputBufferLength, __alignof(ULONGLONG));
+            RtlZeroMemory(update, sizeof(*update));
+            RtlCopyMemory(update, InputBuffer, InputBufferLength);
+        } __except (DlpConfigExceptionFilter(GetExceptionCode())) {
+            ExFreePoolWithTag(update, DLP_EXFIL_TAG);
+            return STATUS_INVALID_USER_BUFFER;
+        }
+        wireProtocol = update->Protocol;
+        ackBytes = wireProtocol == DLP_REMOTE_PROTOCOL_V1 ? DLP_REMOTE_ACK_V1_BYTES :
+            (wireProtocol == DLP_REMOTE_PROTOCOL_V2 ? DLP_REMOTE_ACK_V2_BYTES : sizeof(ack));
+        if (OutputBufferLength < ackBytes) {
+            ExFreePoolWithTag(update, DLP_EXFIL_TAG);
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        __try {
+            ProbeForWrite(OutputBuffer, ackBytes, __alignof(ULONGLONG));
+        } __except (DlpConfigExceptionFilter(GetExceptionCode())) {
+            ExFreePoolWithTag(update, DLP_EXFIL_TAG);
+            return STATUS_INVALID_USER_BUFFER;
+        }
+        if (!DlpRemoteNormalize(update, InputBufferLength)) status = STATUS_REVISION_MISMATCH;
+        else if (update->Operation == DLP_REMOTE_QUERY) {
+            if (update->Mode != 0 || update->Generation != 0 || update->SessionCount != 0 || update->RootCount != 0 ||
+                update->Scope != 0 || update->UnknownAction != 0 || update->ProcessCount != 0 || update->Reserved != 0)
+                status = STATUS_INVALID_PARAMETER;
+        } else if (update->Operation == DLP_REMOTE_REPLACE) {
+            status = DlpRemoteControllerAuthorized() ? DlpRemoteControlReplace(update, wireProtocol) : STATUS_ACCESS_DENIED;
+        } else status = STATUS_INVALID_PARAMETER;
+        ExFreePoolWithTag(update, DLP_EXFIL_TAG);
+        if (!NT_SUCCESS(status)) return status;
+        DlpRemoteControlQuery(&ack);
+        /* A v1 client cannot describe active all-files or audit-unknown. Off
+         * truthfully means no controls for either protocol. */
+        if (wireProtocol == DLP_REMOTE_PROTOCOL_V1 && !DlpRemoteV1Representable(ack.Mode, ack.Scope, ack.UnknownAction))
+            return STATUS_REVISION_MISMATCH;
+        if (!DlpRemoteLegacyProcessesRepresentable(wireProtocol, ack.ProcessCount)) return STATUS_REVISION_MISMATCH;
+        ack.Protocol = wireProtocol;
+        __try {
+            ProbeForWrite(OutputBuffer, ackBytes, __alignof(ULONGLONG));
+            RtlCopyMemory(OutputBuffer, &ack, ackBytes);
+            *ReturnOutputBufferLength = ackBytes;
+        } __except (DlpConfigExceptionFilter(GetExceptionCode())) { return STATUS_INVALID_USER_BUFFER; }
+        return STATUS_SUCCESS;
+    }
+    if (version == DLP_INSPECTION_VERSION) {
+        DLP_INSPECTION_PROTOCOL protocol;
+        if (PortCookie != DLP_CONN_SCAN || InputBufferLength != sizeof(protocol)) return STATUS_INVALID_PARAMETER;
+        __try {
+            ProbeForRead(InputBuffer, sizeof(protocol), __alignof(ULONG));
+            RtlCopyMemory(&protocol, InputBuffer, sizeof(protocol));
+        } __except (DlpConfigExceptionFilter(GetExceptionCode())) {
+            return STATUS_INVALID_USER_BUFFER;
+        }
+        if (protocol.Version != DLP_INSPECTION_VERSION) return STATUS_INVALID_PARAMETER;
+        if (protocol.Protocol != 1 && protocol.Protocol != 2) return STATUS_REVISION_MISMATCH;
+        KeEnterCriticalRegion(); ExAcquirePushLockExclusive(&gDlpData.CaptureLock);
+        if (gDlpData.CaptureMaintenance ||
+            (DlpCaptureImmutableLeasesPresent() && DlpLastInspectionProtocol != protocol.Protocol)) status = STATUS_DEVICE_BUSY;
+        else {
+            if (!DlpCaptureImmutableLeasesPresent()) {
+                InterlockedIncrement64(&gDlpData.InspectionGeneration);
+                InterlockedIncrement(&gDlpData.Epoch);
+            }
+            DlpLastInspectionProtocol = protocol.Protocol;
+            InterlockedExchange(&gDlpData.InspectionBusy, 0);
+            InterlockedExchange(&gDlpData.InspectionPolicyBusy, 0);
+            InterlockedExchange(&gDlpData.InspectionReady, (LONG)protocol.Protocol);
+        }
+        ExReleasePushLockExclusive(&gDlpData.CaptureLock); KeLeaveCriticalRegion();
+        return status;
+    }
+    if (version == DLP_READ_CHANGE_VERSION) {
+        DLP_READ_CHANGE change;
+        if (PortCookie != DLP_CONN_SCAN || InputBufferLength != sizeof(change) ||
+            InterlockedCompareExchange(&gDlpData.InspectionReady, 0, 0) != 2) return STATUS_INVALID_PARAMETER;
+        __try {
+            ProbeForRead(InputBuffer, sizeof(change), __alignof(ULONG));
+            RtlCopyMemory(&change, InputBuffer, sizeof(change));
+        } __except (DlpConfigExceptionFilter(GetExceptionCode())) {
+            return STATUS_INVALID_USER_BUFFER;
+        }
+        if (change.Version != DLP_READ_CHANGE_VERSION ||
+            (change.Phase != 1 && change.Phase != 2) || change.Policy > 1 || change.Reserved != 0) return STATUS_INVALID_PARAMETER;
+        KeEnterCriticalRegion(); ExAcquirePushLockExclusive(&gDlpData.CaptureLock);
+        if (gDlpData.CaptureMaintenance || (change.Phase == 1 && change.Policy != 0 && DlpCaptureImmutableLeasesPresent())) {
+            status = STATUS_DEVICE_BUSY;
+        } else if (change.Phase == 1) {
+            InterlockedIncrement(&gDlpData.InspectionBusy);
+            InterlockedIncrement64(&gDlpData.InspectionGeneration);
+            if (change.Policy) {
+                InterlockedIncrement(&gDlpData.InspectionPolicyBusy);
+                InterlockedIncrement(&gDlpData.Epoch);
+            }
+        } else {
+            if (InterlockedCompareExchange(&gDlpData.InspectionBusy, 0, 0) <= 0 ||
+                (change.Policy && InterlockedCompareExchange(&gDlpData.InspectionPolicyBusy, 0, 0) <= 0)) status = STATUS_INVALID_PARAMETER;
+            else {
+                InterlockedIncrement64(&gDlpData.InspectionGeneration);
+                if (change.Policy) {
+                    InterlockedIncrement(&gDlpData.Epoch);
+                    InterlockedDecrement(&gDlpData.InspectionPolicyBusy);
+                }
+                InterlockedDecrement(&gDlpData.InspectionBusy);
+            }
+        }
+        ExReleasePushLockExclusive(&gDlpData.CaptureLock); KeLeaveCriticalRegion();
+        return status;
+    }
     /* Bluetooth policy is negotiated ONLY by the scanner. Persisted mode stays
      * effective across disconnection; an incompatible scanner cannot allow data. */
     if (version == DLP_BLUETOOTH_VERSION) {
@@ -272,11 +610,16 @@ DlpPortMessage(_In_opt_ PVOID PortCookie,
         if (policy.Protocol != DLP_BLUETOOTH_PROTOCOL || policy.Mode > 2) {
             return STATUS_REVISION_MISMATCH;
         }
-        if (InterlockedExchange(&gDlpData.BluetoothMode, (LONG)policy.Mode) != (LONG)policy.Mode) {
-            InterlockedIncrement(&gDlpData.Epoch);
+        KeEnterCriticalRegion(); ExAcquirePushLockExclusive(&gDlpData.CaptureLock);
+        if (gDlpData.CaptureMaintenance ||
+            ((ULONG)gDlpData.BluetoothMode != policy.Mode && DlpCaptureImmutableLeasesPresent())) status = STATUS_DEVICE_BUSY;
+        else {
+            if (InterlockedExchange(&gDlpData.BluetoothMode, (LONG)policy.Mode) != (LONG)policy.Mode)
+                InterlockedIncrement(&gDlpData.Epoch);
+            InterlockedExchange(&gDlpData.BluetoothReady, 1);
         }
-        InterlockedExchange(&gDlpData.BluetoothReady, 1);
-        return STATUS_SUCCESS;
+        ExReleasePushLockExclusive(&gDlpData.CaptureLock); KeLeaveCriticalRegion();
+        return status;
     }
 
     /* ---- DLP_DRAIN_VERSION (read-deny audit drain: kernel -> user reply) --- *
@@ -318,6 +661,9 @@ DlpPortMessage(_In_opt_ PVOID PortCookie,
         needed = (ULONG)FIELD_OFFSET(DLP_DENY_DRAIN_REPLY, Events) +
                  snap->Count * (ULONG)sizeof(DLP_DENY_EVENT);
         __try {
+            /* Probe validates the user address, not its previous contents;
+             * OutputBuffer is intentionally uninitialized until the copy. */
+#pragma warning(suppress: 6001)
             ProbeForWrite(OutputBuffer, needed, __alignof(ULONG));
             RtlCopyMemory(OutputBuffer, snap, needed);
             *ReturnOutputBufferLength = needed;
@@ -363,6 +709,30 @@ DlpPortMessage(_In_opt_ PVOID PortCookie,
         return STATUS_SUCCESS;
     }
 
+    /* Allowlist grant snapshots. Copy once before validation (no user TOCTOU). */
+    if (version == DLP_READER_VERSION) {
+        PDLP_READER_UPDATE snapshot;
+        if (InputBufferLength != sizeof(DLP_READER_UPDATE)) return STATUS_INVALID_PARAMETER;
+#pragma warning(suppress: 4996)
+        snapshot = (PDLP_READER_UPDATE)ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(*snapshot), DLP_EXFIL_TAG);
+        if (snapshot == NULL) return STATUS_INSUFFICIENT_RESOURCES;
+        __try {
+            ProbeForRead(InputBuffer, sizeof(*snapshot), __alignof(ULONG));
+            RtlCopyMemory(snapshot, InputBuffer, sizeof(*snapshot));
+        } __except (DlpConfigExceptionFilter(GetExceptionCode())) {
+            ExFreePoolWithTag(snapshot, DLP_EXFIL_TAG);
+            return STATUS_INVALID_USER_BUFFER;
+        }
+        if (snapshot->Version != DLP_READER_VERSION || snapshot->Allowlist > 1 ||
+            snapshot->Count > DLP_EXFIL_MSG_MAX || snapshot->Reserved != 0) {
+            ExFreePoolWithTag(snapshot, DLP_EXFIL_TAG);
+            return STATUS_INVALID_PARAMETER;
+        }
+        DlpReaderReplace(snapshot);
+        ExFreePoolWithTag(snapshot, DLP_EXFIL_TAG);
+        return STATUS_SUCCESS;
+    }
+
     /* ---- DLP_SESSION_UPDATE (remote/RDP session read-deny full-replace) ---- */
     if (version == DLP_SESSION_VERSION) {
         ULONG count = 0;
@@ -402,32 +772,36 @@ DlpPortMessage(_In_opt_ PVOID PortCookie,
         return STATUS_INVALID_PARAMETER;
     }
 
-    KeEnterCriticalRegion();
-    ExAcquireResourceExclusiveLite(&gDlpData.ConfigLock, TRUE);
-
-    __try {
-        PDLP_CONFIG in = (PDLP_CONFIG)InputBuffer;
-
-        ProbeForRead(InputBuffer, sizeof(DLP_CONFIG), __alignof(ULONG));
-
-        if (in->WatchCount > DLP_MAX_WATCH) {
-            status = STATUS_INVALID_PARAMETER;
-        } else {
-            RtlCopyMemory(&gDlpData.Config, in, sizeof(DLP_CONFIG));
-            /* Defensive clamp: never trust a count past the array bound. */
-            if (gDlpData.Config.WatchCount > DLP_MAX_WATCH) {
-                gDlpData.Config.WatchCount = DLP_MAX_WATCH;
-            }
-            InterlockedExchange(&gDlpData.ConfigValid, 1);
-            status = STATUS_SUCCESS;
+    {
+        PDLP_CONFIG snapshot;
+        BOOLEAN changed;
+#pragma warning(suppress: 4996)
+        snapshot = (PDLP_CONFIG)ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(*snapshot), DLP_GENERAL_TAG);
+        if (snapshot == NULL) return STATUS_INSUFFICIENT_RESOURCES;
+        __try {
+            ProbeForRead(InputBuffer, sizeof(*snapshot), __alignof(ULONG));
+            RtlCopyMemory(snapshot, InputBuffer, sizeof(*snapshot));
+        } __except (DlpConfigExceptionFilter(GetExceptionCode())) {
+            ExFreePoolWithTag(snapshot, DLP_GENERAL_TAG); return STATUS_INVALID_USER_BUFFER;
         }
-    } __except (DlpConfigExceptionFilter(GetExceptionCode())) {
-        status = STATUS_INVALID_USER_BUFFER;
+        if (snapshot->WatchCount > DLP_MAX_WATCH) {
+            ExFreePoolWithTag(snapshot, DLP_GENERAL_TAG); return STATUS_INVALID_PARAMETER;
+        }
+        KeEnterCriticalRegion();
+        ExAcquirePushLockExclusive(&gDlpData.CaptureLock);
+        ExAcquireResourceExclusiveLite(&gDlpData.ConfigLock, TRUE);
+        changed = !gDlpData.ConfigValid || RtlCompareMemory(&gDlpData.Config, snapshot, sizeof(*snapshot)) != sizeof(*snapshot);
+        if (gDlpData.CaptureMaintenance || (changed && DlpCaptureImmutableLeasesPresent())) status = STATUS_DEVICE_BUSY;
+        else if (changed) {
+            RtlCopyMemory(&gDlpData.Config, snapshot, sizeof(*snapshot));
+            InterlockedExchange(&gDlpData.ConfigValid, 1);
+            InterlockedIncrement(&gDlpData.Epoch);
+        }
+        ExReleaseResourceLite(&gDlpData.ConfigLock);
+        ExReleasePushLockExclusive(&gDlpData.CaptureLock);
+        KeLeaveCriticalRegion();
+        ExFreePoolWithTag(snapshot, DLP_GENERAL_TAG);
     }
-
-    ExReleaseResourceLite(&gDlpData.ConfigLock);
-    KeLeaveCriticalRegion();
-
     return status;
 }
 
@@ -595,6 +969,8 @@ DlpQueryVerdict(_In_ PUNICODE_STRING Path,
                 _In_ ULONG ContentLength,
                 _In_ BOOLEAN Truncated,
                 _In_ ULONG Reason,
+                _In_reads_(32) const UCHAR *ContentHash,
+                _In_ ULONGLONG FileSize, _In_ BOOLEAN HashComplete,
                 _Out_ PBOOLEAN Block)
 {
     NTSTATUS status;
@@ -627,12 +1003,11 @@ DlpQueryVerdict(_In_ PUNICODE_STRING Path,
         return STATUS_PORT_DISCONNECTED;   /* *Block already set from FailMode */
     }
 
-    /* Item 3 (H5): circuit breaker. After DLP_BREAKER_THRESHOLD consecutive IPC
-     * timeouts, stop up-calling and apply FailMode until a live reply (or an
-     * agent reconnect) clears the counter -- an agent stall must never add the
-     * IPC timeout to every single file close. */
-    if (InterlockedCompareExchange(&gDlpData.ConsecutiveTimeouts, 0, 0) >=
-        DLP_BREAKER_THRESHOLD) {
+    /* Throttle a stalled scanner, but periodically permit one real request.
+     * A permanent short-circuit cannot observe recovery without a reconnect.
+     * Rejected requests still follow the caller's configured failure policy. */
+    if (!DlpBreakerShouldSend(&gDlpData.ConsecutiveTimeouts,
+                              &gDlpData.BreakerRetryAt, KeQueryInterruptTime())) {
         return STATUS_PORT_DISCONNECTED;   /* *Block already FailMode */
     }
 
@@ -684,6 +1059,9 @@ DlpQueryVerdict(_In_ PUNICODE_STRING Path,
     request->Pad = 0;
     request->ContentLength = contentBytes;
     request->Truncated = Truncated ? 1 : 0;
+    RtlCopyMemory(request->ContentHash, ContentHash, 32);
+    request->FileSize = FileSize;
+    request->HashComplete = HashComplete ? 1u : 0u;
 
     if (contentBytes > 0) {
         /* Append content immediately after the fixed header. */
@@ -692,7 +1070,7 @@ DlpQueryVerdict(_In_ PUNICODE_STRING Path,
     }
 
     RtlZeroMemory(&reply, sizeof(reply));
-    DlpMakeTimeoutMs(&timeout, DLP_REPLY_TIMEOUT_MS);   /* item 6: clamped */
+    DlpMakeTimeoutMs(&timeout, Reason==DLP_REASON_CAPTURE_OBSERVE?DLP_CAPTURE_OBSERVE_TIMEOUT_MS:DLP_REPLY_TIMEOUT_MS);   /* item 6: clamped */
 
     /* Item 2 (A4): bracket the send in rundown protection so Unload can drain
      * an in-flight FltSendMessage before it closes the ports / unregisters. If
@@ -719,7 +1097,8 @@ DlpQueryVerdict(_In_ PUNICODE_STRING Path,
      * explicitly and count it toward the breaker. FailMode already governs
      * *Block, so a stalled agent fails-secure per policy. */
     if (status == STATUS_TIMEOUT) {
-        InterlockedIncrement(&gDlpData.ConsecutiveTimeouts);
+        DlpBreakerTimeout(&gDlpData.ConsecutiveTimeouts,
+                          &gDlpData.BreakerRetryAt, KeQueryInterruptTime());
         return STATUS_TIMEOUT;   /* *Block already FailMode */
     }
     if (!NT_SUCCESS(status)) {
@@ -727,7 +1106,7 @@ DlpQueryVerdict(_In_ PUNICODE_STRING Path,
     }
 
     /* A live reply proves the agent is healthy -- clear the breaker. */
-    InterlockedExchange(&gDlpData.ConsecutiveTimeouts, 0);
+    DlpBreakerReset(&gDlpData.ConsecutiveTimeouts, &gDlpData.BreakerRetryAt);
 
     /* Item 5: validate the reply BEFORE trusting the verdict. The reply carries
      * no version field (the frozen v2 protocol must not change), so validate
@@ -739,6 +1118,10 @@ DlpQueryVerdict(_In_ PUNICODE_STRING Path,
     if (reply.FileId != FileId) {
         return STATUS_INVALID_PARAMETER;   /* stale/misrouted reply */
     }
+    if (reply.Verdict == DLP_VERDICT_PENDING) {
+        *Block = TRUE;
+        return STATUS_RETRY;
+    }
     if (reply.Verdict == DLP_VERDICT_NOVERDICT) {
         /* The agent has NO verdict for this content (e.g. no verified bundle yet —
          * the startup blind window). Return a non-success status so the caller
@@ -746,6 +1129,13 @@ DlpQueryVerdict(_In_ PUNICODE_STRING Path,
          * NOTHING: an un-scored file must never be cached clean. Does NOT count
          * toward the IPC timeout breaker (a live reply already cleared it above). */
         return STATUS_NOT_FOUND;
+    }
+    if (Reason == DLP_REASON_READ || Reason == DLP_REASON_READ_CACHED ||
+        (Reason >= DLP_REASON_REMOTE_READ && Reason <= DLP_REASON_REMOTE_AUDIT_CACHED)) {
+        if (reply.Verdict == DLP_VERDICT_STABLE_UNKNOWN) {
+            return InterlockedCompareExchange(&gDlpData.InspectionReady, 0, 0) == 2 ? STATUS_NOT_SUPPORTED : STATUS_NOT_FOUND;
+        }
+        if (reply.Verdict == DLP_VERDICT_RESCAN) return STATUS_MORE_PROCESSING_REQUIRED;
     }
     if (reply.Verdict != DLP_VERDICT_ALLOW && reply.Verdict != DLP_VERDICT_BLOCK) {
         return STATUS_INVALID_PARAMETER;   /* unknown verdict -> FailMode */
@@ -756,6 +1146,128 @@ DlpQueryVerdict(_In_ PUNICODE_STRING Path,
     return STATUS_SUCCESS;
 }
 
+
+/* ------------------------------------------------------------------------- *
+ *  Durable capture policy                                                    *
+ * ------------------------------------------------------------------------- */
+static VOID
+DlpCaptureConfigCanonicalize(_Inout_ DLP_CAPTURE_CONFIG *Config)
+{
+    ULONG i, j;
+    /* Call only after validation. Ignore unused wire bytes so repeated policy
+     * pushes cannot cause writes/epoch churn solely through trailing padding. */
+    for (i = 0; i < Config->RootCount; ++i) {
+        for (j = 0; j < DLP_CAPTURE_ROOT_CHARS && Config->Roots[i][j] != 0; ++j) { }
+        if (j < DLP_CAPTURE_ROOT_CHARS) {
+            RtlZeroMemory(&Config->Roots[i][j],
+                          (DLP_CAPTURE_ROOT_CHARS - j) * sizeof(WCHAR));
+        }
+    }
+    for (i = Config->RootCount; i < DLP_CAPTURE_ROOTS; ++i) {
+        RtlZeroMemory(Config->Roots[i], sizeof(Config->Roots[i]));
+    }
+}
+
+NTSTATUS
+DlpCapturePolicyLoad(_In_ PUNICODE_STRING RegistryPath)
+{
+    NTSTATUS status;
+    OBJECT_ATTRIBUTES oa;
+    UNICODE_STRING keyPath, valueName;
+    HANDLE key = NULL;
+    PKEY_VALUE_PARTIAL_INFORMATION info = NULL;
+    DLP_CAPTURE_CONFIG *config;
+    ULONG resultLength = 0;
+    const ULONG bufferBytes = FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data) + sizeof(DLP_CAPTURE_CONFIG);
+
+    PAGED_CODE();
+
+    ExInitializePushLock(&DlpCapturePolicyUpdateLock);
+    RtlZeroMemory(gDlpData.CaptureRegistryPath, sizeof(gDlpData.CaptureRegistryPath));
+    RtlZeroMemory(&gDlpData.CaptureConfig, sizeof(gDlpData.CaptureConfig));
+    gDlpData.CaptureConfig.Version = DLP_CAPTURE_CONFIG_VERSION;
+    gDlpData.CaptureConfig.Protocol = DLP_CAPTURE_PROTOCOL;
+    InterlockedExchange(&gDlpData.CaptureScope, (LONG)DLP_CAPTURE_SCOPE_SENSITIVITY);
+    InterlockedExchange(&gDlpData.CaptureUnknownAction, (LONG)DLP_CAPTURE_UNKNOWN_BLOCK);
+    InterlockedExchange(&gDlpData.CaptureMode, 0);
+
+    if (RegistryPath == NULL || RegistryPath->Buffer == NULL ||
+        RegistryPath->Length == 0 || RegistryPath->Length % sizeof(WCHAR) != 0 ||
+        RegistryPath->Length > RegistryPath->MaximumLength ||
+        RegistryPath->Length > sizeof(gDlpData.CaptureRegistryPath) - sizeof(WCHAR)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    RtlCopyMemory(gDlpData.CaptureRegistryPath, RegistryPath->Buffer, RegistryPath->Length);
+    RtlInitUnicodeString(&keyPath, gDlpData.CaptureRegistryPath);
+    InitializeObjectAttributes(&oa, &keyPath,
+                               OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    status = ZwOpenKey(&key, KEY_QUERY_VALUE, &oa);
+    if (!NT_SUCCESS(status)) return status;
+
+#pragma warning(suppress:4996)
+    info = ExAllocatePoolWithTag(PagedPool, bufferBytes, DLP_GENERAL_TAG);
+    if (info == NULL) { ZwClose(key); return STATUS_INSUFFICIENT_RESOURCES; }
+    RtlZeroMemory(info, bufferBytes);
+    RtlInitUnicodeString(&valueName, L"CapturePolicyV2");
+    status = ZwQueryValueKey(key, &valueName, KeyValuePartialInformation,
+                             info, bufferBytes, &resultLength);
+    ZwClose(key);
+
+    if (status == STATUS_OBJECT_NAME_NOT_FOUND) {
+        /* Fresh install: no capture policy has ever been committed. Other
+         * registry errors must not silently downgrade a persisted Enforce. */
+        status = STATUS_SUCCESS;
+    } else if (NT_SUCCESS(status)) {
+        if (info->Type != REG_BINARY || info->DataLength != sizeof(DLP_CAPTURE_CONFIG) ||
+            resultLength != bufferBytes) {
+            status = STATUS_DATA_ERROR;
+        } else {
+            config = (DLP_CAPTURE_CONFIG *)info->Data;
+            /* Only the current paired protocol is accepted. A v1 payload in
+             * this value is corrupt/incompatible, never a migration to Off. */
+            if (!DlpCaptureConfigValid(config)) {
+                status = STATUS_DATA_ERROR;
+            } else {
+                DlpCaptureConfigCanonicalize(config);
+                RtlCopyMemory(&gDlpData.CaptureConfig, config, sizeof(*config));
+                InterlockedExchange(&gDlpData.CaptureScope, (LONG)config->Scope);
+                InterlockedExchange(&gDlpData.CaptureUnknownAction, (LONG)config->UnknownAction);
+                InterlockedExchange(&gDlpData.CaptureMode, (LONG)config->Mode);
+            }
+        }
+    }
+    ExFreePoolWithTag(info, DLP_GENERAL_TAG);
+    return status;
+}
+
+NTSTATUS
+DlpCapturePolicyStore(_In_ const DLP_CAPTURE_CONFIG *Config)
+{
+    NTSTATUS status;
+    OBJECT_ATTRIBUTES oa;
+    UNICODE_STRING keyPath, valueName;
+    HANDLE key = NULL;
+
+    PAGED_CODE();
+
+    if (Config == NULL || !DlpCaptureConfigValid(Config) ||
+        gDlpData.CaptureRegistryPath[0] == 0) return STATUS_INVALID_PARAMETER;
+    RtlInitUnicodeString(&keyPath, gDlpData.CaptureRegistryPath);
+    InitializeObjectAttributes(&oa, &keyPath,
+                               OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    status = ZwOpenKey(&key, KEY_SET_VALUE | KEY_QUERY_VALUE, &oa);
+    if (!NT_SUCCESS(status)) return status;
+    RtlInitUnicodeString(&valueName, L"CapturePolicyV2");
+    status = ZwSetValueKey(key, &valueName, 0, REG_BINARY, (PVOID)Config, sizeof(*Config));
+    if (NT_SUCCESS(status)) {
+        /* ZwSetValueKey can leave data in the hive cache. Policy changes are
+         * infrequent; flush before publishing/ACK so reboot preserves the gate.
+         * Periodic identical pushes never enter this function. */
+        status = ZwFlushKey(key);
+    }
+    ZwClose(key);
+    return status;
+}
 
 /* ------------------------------------------------------------------------- *
  *  FailMode from the service registry key (SPEC 2.3)                        *
@@ -827,6 +1339,7 @@ DlpReadExfilPolicy(_In_ PUNICODE_STRING RegistryPath)
     HANDLE key = NULL;
     ULONG enabled = DLP_EXFILREAD_DISABLED;
     ULONG bluetoothMode = 0;
+    ULONG allowlist = 0;
     ULONG failBlock = 1;                    /* default: deny unverifiable content */
 
     PAGED_CODE();
@@ -846,6 +1359,8 @@ DlpReadExfilPolicy(_In_ PUNICODE_STRING RegistryPath)
     gDlpData.BluetoothMode = bluetoothMode <= 2 ? (LONG)bluetoothMode : 1;
     DlpReadDword(key, L"ExfilReadBlockEnabled", &enabled);
     DlpReadDword(key, L"ExfilReadFailBlock", &failBlock);
+    DlpReadDword(key, L"ExfilAllowlist", &allowlist);
+    gDlpData.ExfilAllowlist = allowlist != 0;
 
     ZwClose(key);
 

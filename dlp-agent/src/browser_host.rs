@@ -217,6 +217,10 @@ pub fn map_verdict(
             strongest,
         );
     }
+    if !matches!(v.extraction, detect::Extraction::Ok { .. })
+        || (live && ml.fail_block && !v.inspection_complete()) {
+        return (WebVerdict::Block, strongest);
+    }
     // A lesser match (below block thresholds) → warn (audit but let through).
     if !v.idm.is_empty() || !v.edm.is_empty() {
         return (WebVerdict::Warn, strongest);
@@ -259,26 +263,25 @@ where
 {
     // Each arm yields the fingerprint verdict AND the ML result for the same
     // bytes, so the two signals are always about the same thing.
-    let verdict = match req.kind {
+    let verdict = if req.version != 1 { Err("unsupported protocol version".to_string()) } else { match req.kind {
         ScanKind::ScanText => match &req.text {
-            Some(t) => Ok((scan_text(t), detect::decide::ml_for_text(t))),
+            Some(t) if t.len() <= MAX_SCAN_BYTES && req.version == 1 => Ok((scan_text(t), detect::decide::ml_for_text(t))),
+            Some(_) => Err("text request too large or unsupported protocol".into()),
             None => Err("scan_text request without text".to_string()),
         },
         ScanKind::ScanFile => match &req.path {
-            Some(p) => scan_file(Path::new(p))
-                .map(|v| (v, detect::decide::ml_for_path(Path::new(p))))
+            Some(p) if Path::new(p).is_absolute() && req.version == 1 => scan_file(Path::new(p))
+                .map(|v| { let result = v.ml.clone(); (v, result) })
                 .map_err(|e| format!("file scan failed: {e}")),
             None => Err("scan_file request without path".to_string()),
+            Some(_) => Err("scan_file needs an absolute path and supported protocol".into()),
         },
         ScanKind::ScanBytes => match &req.content_b64 {
-            Some(b64) => {
+            Some(b64) if b64.len() <= MAX_SCAN_BYTES.div_ceil(3) * 4 => {
                 use base64::Engine;
                 match base64::engine::general_purpose::STANDARD.decode(b64) {
-                    Ok(mut bytes) => {
+                    Ok(bytes) if bytes.len() <= MAX_SCAN_BYTES => {
                         // Bound what we score, matching the extension/kernel cap.
-                        if bytes.len() > MAX_SCAN_BYTES {
-                            bytes.truncate(MAX_SCAN_BYTES);
-                        }
                         // Filename (from `path`) only drives extractor format
                         // selection; content comes from the decoded bytes.
                         let name = req
@@ -289,12 +292,14 @@ where
                         let ml_result = detect::decide::ml_for_bytes(&bytes, &name);
                         Ok((scan_bytes(&bytes, &name), ml_result))
                     }
+                    Ok(_) => Err("scan_bytes exceeds complete-inspection limit".into()),
                     Err(e) => Err(format!("scan_bytes base64 decode failed: {e}")),
                 }
             }
             None => Err("scan_bytes request without content_b64".to_string()),
+            Some(_) => Err("scan_bytes exceeds complete-inspection limit".into()),
         },
-    };
+    }};
 
     match verdict {
         Ok((mut v, ml_result)) => {
@@ -340,8 +345,8 @@ where
             }
         }
         Err(reason) => Handled {
-            // Malformed request → allow (do not brick the browser) but say why.
-            reply: Reply::new(req.id, WebVerdict::Allow, Some(reason), None),
+            // No data is released when a request could not be inspected.
+            reply: Reply::new(req.id, WebVerdict::Block, Some(reason), None),
             incident: None,
         },
     }
@@ -617,7 +622,7 @@ mod tests {
     }
 
     #[test]
-    fn handle_missing_text_allows_with_reason() {
+    fn handle_missing_text_blocks_with_reason() {
         let req = Request {
             version: 1,
             kind: ScanKind::ScanText,
@@ -629,7 +634,7 @@ mod tests {
             id: 7,
         };
         let handled = handle_request(&req, 0.30, 0.60, &ml_off(), |_| clean(), |_| Ok(clean()), |_, _| clean());
-        assert_eq!(handled.reply.verdict, WebVerdict::Allow);
+        assert_eq!(handled.reply.verdict, WebVerdict::Block);
         assert!(handled.reply.reason.is_some());
         assert!(handled.incident.is_none());
     }
@@ -670,7 +675,7 @@ mod tests {
     }
 
     #[test]
-    fn handle_scan_bytes_bad_base64_allows_with_reason() {
+    fn handle_scan_bytes_bad_base64_blocks_with_reason() {
         let req = Request {
             version: 1,
             kind: ScanKind::ScanBytes,
@@ -682,8 +687,7 @@ mod tests {
             id: 3,
         };
         let handled = handle_request(&req, 0.30, 0.60, &ml_off(), |_| clean(), |_| Ok(clean()), |_, _| clean());
-        // Malformed content must not brick the browser → allow with a reason.
-        assert_eq!(handled.reply.verdict, WebVerdict::Allow);
+        assert_eq!(handled.reply.verdict, WebVerdict::Block);
         assert!(handled.reply.reason.is_some());
     }
 

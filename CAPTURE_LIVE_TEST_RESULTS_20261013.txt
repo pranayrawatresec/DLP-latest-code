@@ -1,0 +1,99 @@
+LIVE WIN+SHIFT+S TEST - 2026-10-13
+
+RESULT: FAILED. DO NOT TREAT THIS BUILD AS RELIABLE SNIPPING TOOL PROTECTION.
+
+After the user signed in, Codex tested the installed cached-WGC update on
+DESKTOP-1BT5V9D using only synthetic Notepad files. The saved image pixels were
+retrieved from the VM clipboard and inspected. These are guest Snipping Tool
+outputs, not screenshots taken by the VMware host.
+
+  Test                                      Result
+  Normal file, no protected reader           Readable capture succeeded
+  Protected file, Enforce, restricted [1]     Readable capture succeeded: FAIL
+  Repeated protected capture                 Readable capture succeeded: FAIL
+  Normal file after protected reader closed  Readable capture succeeded
+
+The two protected captures had mode=enforce, observer_ready=true, reader_count=1
+and restricted_sessions=[1] both before and after capture. Console version 6
+was applied. No ScreenClippingHost/ScreenSketch Application Error was returned
+for these four test intervals. The earlier reported crash was not reproduced
+in this acceptance sequence; this does not establish that all crash paths are
+fixed.
+
+CONFIRMED CAUSE IN A FOLLOW-UP CAPTURE
+
+A bounded Windows ETW trace recorded the Snipping Tool's own capture events and
+kernel process/image-loading events. For ScreenClippingHost PID 1096:
+
+  Relative to process start
+  +433.0416 ms  ScreenCapturer::OnFrameArrived - CaptureFinished
+  +448.6055 ms  dlp-capture.dll loaded into that same process
+  Later        GraphicsCaptureHelper::ClipCaptureToStream
+
+The frame was acquired 15.5639 ms BEFORE the capture DLL was even loaded.
+The traced capture also produced a saved image with readable protected text.
+The remaining defect is therefore a process-start instrumentation race in this
+observed execution. The native hook cannot deny a capture operation that already
+completed before its code was present. Later cropping/saving uses those pixels.
+
+Evidence is based on relative timestamps within one ETW trace. tracerpt rendered
+an inconsistent local timezone suffix, so its displayed absolute local times
+are not used for cross-clock comparisons. The kernel ProcessStart payload
+records the process creation time as 2026-10-13T11:37:00.9031555Z.
+
+The earlier cached-WGC fix is independently verified and remains installed.
+Read-only inspection of another live ScreenClippingHost (PID 8820) found:
+  hook started=2, wgcReady=1, wgcStage=10,
+  readable Enforce policy with its own session restricted.
+That proves initialization/discovery can succeed. It does not prove they occur
+before the application acquires its first frame. No live debugger was attached
+to Explorer or the shell during this test; symbols were inspected offline.
+
+REQUIRED DESIGN CHANGE
+
+The current agent discovers processes by polling and injects sequentially after
+they start. Merely lowering the poll interval cannot establish that a capture
+process is instrumented before its first call. The same loop also records a
+failed attempt as seen without retrying it for that process lifetime; this is
+an additional coverage limitation, not the demonstrated cause above.
+
+Reliable capture-side enforcement requires a supported way to establish the
+policy check before the first capture operation, with explicit handling for
+unsupported processes and failures. That is a broader startup/enforcement design
+change, not another cached-object hook correction. No speculative kernel or
+global process-launch interception was deployed during this verification.
+Universal capture protection and fingerprint/ML-only capture gating are still
+not implemented.
+
+FINAL VM STATE
+
+- The test's unchanged Notepad fixture was closed; reader_count=0 and no
+  restricted sessions remain.
+- DLPAgent, dlpflt and BFE are Running. Agent startup is Automatic.
+- Enforce console policy version 6 remains active; no policy edit was made.
+- The bounded ETW session was stopped successfully.
+- No ScreenClippingHost or CDB diagnostic process remains.
+- No temporary WER dump registry key remains.
+- Agent/native binaries and the retained kernel driver were not changed in this
+  verification turn. The installed agent is still AFFB986F...DC2B9D, as recorded
+  in CAPTURE_CACHED_WGC_FIX_RESULTS_20261013.txt.
+
+EVIDENCE
+
+D:\DLP_VM_TESTS\capture-fix-20261013\
+  live-snip-result.json
+  01-control.png
+  02-protected.png
+  03-protected-repeat.png
+  04-recovery.png
+  capture-new-hook-ready.json
+  timed-snip.json / 05-trace.png
+  snip-timing.etl / snip-timing.xml
+  snip-timing-key-events.json
+  snip-etw-stop.txt
+  finish-live-acceptance.json
+
+The test script was adjusted to click only its own verified Notepad title bar
+when Windows denied foreground activation to the hidden diagnostic process.
+Its initial attempt aborted without sending a shortcut when that foreground
+check failed; that attempt is not counted as a capture result.

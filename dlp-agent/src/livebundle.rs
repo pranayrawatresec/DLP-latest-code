@@ -63,6 +63,8 @@ pub enum Refresh {
     /// The file or the CA could not be read right now (a scanner holding it,
     /// say). Retried on the next poll rather than remembered as bad.
     Transient,
+    /// A semantic publication is currently refused by the kernel; retry later.
+    Deferred,
 }
 
 /// Identity of the file on disk — enough to notice a replacement. An atomic
@@ -240,6 +242,21 @@ impl LiveBundle {
                 return Refresh::Rejected;
             }
         };
+
+        // No classifier lock may be held across the synchronous BEGIN. A
+        // rejected change retains the old bundle AND retries these exact disk
+        // bytes next time; it must not be remembered as already published.
+        let _publication = if self.version().is_none_or(|v| candidate.version() > v) {
+            match crate::readstate::begin(true) {
+                Ok(publication) => Some(publication),
+                Err(error) => {
+                    let mut considered = inner.considered.lock().unwrap_or_else(|p| p.into_inner());
+                    if *considered == Some(now) { *considered = None; }
+                    tracing::warn!(channel, error=%error, "index update deferred; retaining active verified bundle");
+                    return Refresh::Deferred;
+                }
+            }
+        } else { None };
 
         let mut cur = inner.current.write().unwrap_or_else(|p| p.into_inner());
         let live = cur.as_ref().map(|b| b.version());

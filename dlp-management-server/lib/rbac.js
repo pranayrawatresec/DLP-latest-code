@@ -19,6 +19,8 @@ const ROLE_PERMISSIONS = {
     'trusted_readers:read', // review the sanctioned-reader allowlist (read-deny policy)
     'read_deny_policy:read', // review the endpoint read-deny policy (mode/scope/posture)
     'clipboard_policy:read', // review the endpoint clipboard policy (mode/images/fail)
+    'remote_policy:read',
+    'capture_policy:read',
     'ml_policy:read', // review the ML classifier policy (classes/thresholds/posture)
     'groups:read', // view endpoint groups (targeting) + assign machines (agents.manage)
   ],
@@ -35,6 +37,10 @@ const ROLE_PERMISSIONS = {
     'read_deny_policy:write',
     'clipboard_policy:read', // the endpoint clipboard policy is policy
     'clipboard_policy:write',
+    'remote_policy:read',
+    'remote_policy:write',
+    'capture_policy:read',
+    'capture_policy:write',
     'ml_policy:read', // which document classes are sensitive is policy
     'ml_policy:write',
     'groups:read', // endpoint groups are a policy-targeting construct
@@ -57,7 +63,9 @@ const ROLE_PERMISSIONS = {
     'trusted_readers:read', // review the sanctioned-reader allowlist (metadata only)
     'read_deny_policy:read', // review the endpoint read-deny policy (metadata only)
     'clipboard_policy:read', // review the endpoint clipboard policy (metadata only)
+    'remote_policy:read',
     'ml_policy:read', // review the ML classifier policy (metadata only)
+    'capture_policy:read',
     'groups:read', // review endpoint groups + their targeting (metadata only)
   ],
 };

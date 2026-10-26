@@ -1,0 +1,149 @@
+REMOTE ACCESS: LOCATION-INDEPENDENT FILE SCOPE
+2026-10-06
+
+IMPLEMENTED BEHAVIOR
+
+The Remote access console now offers All supported file locations and Selected
+folders only. All-files applies the additional remote file-read decision to
+supported filesystems where the minifilter is attached, without a folder-prefix
+boundary. Files outside the optional folder list are included in that decision.
+The existing session/risk detection and independent DLP policies still apply;
+this does not deny every local read merely because a policy exists.
+
+In all-files mode, the folder field is Priority scan folders (optional). Those
+folders are scanned first by ML background discovery; they are not an allowlist
+or enforcement boundary. Empty folders are valid. Selected-folder mode retains
+the prior directory boundary and still requires folders when enabled.
+
+The central policy has eight fields:
+  mode: off | audit | enforce
+  admission: deny_configured_tools
+  scope: selected_directories | all_supported_files
+  unknown_action: block | audit
+  protected_paths: up to 16 local folders, optional for all-files
+  tool_paths: up to 128 exact existing local executable paths
+  detect_known_tools: boolean
+  lease_ms: 5000..60000
+
+Confirmed sensitive reads are denied in affected sessions under Enforce.
+unknown_action=block also denies unresolved inspection results; this remains
+the default. unknown_action=audit allows and reports unresolved reads, which can
+include sensitive data. It never turns an unresolved result into cached CLEAN.
+Strict global unknown blocking can deny application resources and image loads;
+there is no blanket Windows-directory, publisher, or extension exemption.
+Audit records decisions without adding remote-policy denials. Existing DLP
+rules remain independently effective. The development policy remains Off.
+
+LOCAL VOLUMES AND ML
+
+Windows volume GUID enumeration covers local mounted volumes, including those
+with folder mounts or no drive letter. Attachments are verified as instances of
+this minifilter. Coverage failures are reported, not treated as successful
+protection. A volume/WFP readiness failure alone no longer turns a verified
+local session into a remote session in all-files mode; actual tool observations,
+retained risk evidence, and incomplete session/process inventory still matter.
+
+ML discovery refreshes policy and local volume scope approximately every 30
+seconds without restarting the service. One owner cancels and joins the previous
+walker/watchers before starting replacements. Existing startup backoff, priority,
+file/byte limits, queue limits, and one walker rate budget remain in force.
+Priority folders seed this same walker. In all-files mode notification watchers
+are capped at 32 scopes; remaining scopes retain periodic and on-demand
+classification. Off and selected-folder discovery retain their previous limits.
+
+Sweep completion/checkpoints now identify model, scopes, and volume GUIDs. A new
+disk at the same drive letter cannot inherit the old disk's coverage. Authority
+is invalidated immediately on relevant policy changes and synchronized with
+completion publication, preventing an old walker from restoring stale readiness.
+Verified persisted coverage restores before the discovery startup delay, so
+the existing denyUnclassified interlock is not unnecessarily disarmed at boot.
+State/model exclusions include their volume GUID aliases. An incomplete volume
+inventory retains previous producers but invalidates coverage. In-progress
+synchronous filesystem I/O can delay producer replacement on its background
+supervisor; policy/control threads do not wait for those joins.
+
+This enumerates local volumes, not every UNC/SMB namespace. Status explicitly
+reports network_share_coverage_verified=false. Attachment/read behavior on
+network filesystems still requires endpoint validation. Unsupported, inaccessible,
+encrypted, or not locally materialized content is not claimed classified clean.
+The change does not install missing ML artifacts or improve model accuracy.
+
+COMPATIBILITY AND MIGRATION
+
+Migration 026_remote_file_scope.sql follows 025_remote_policy.sql. Authored
+legacy policies migrate to selected_directories/block to preserve their scope.
+Only the pristine Off seed adopts all_supported_files/block. Versions advance.
+The local development database received 026 with remote mode still Off, and
+reader, read-deny, clipboard and ML policy values were verified unchanged.
+Migration 024 was subsequently revised to schema-only and applied locally on
+2026-10-07 to support application reader identities. All nine existing reader
+rules and the read-deny, remote, clipboard and ML policy values were preserved.
+Review pending migrations before updating another installation. Evidence:
+  D:\DLP_VM_TESTS\reader-schema-fix-20261007\RESULTS.txt
+
+New agents request /agent/remote-policy?contract=2. Old agents receive their
+six-field shape for compatible selected/block policies and for Off cleanup.
+Enabled policies requiring all-files or unknown audit return HTTP 426 to old
+agents rather than silently narrowing scope. An old agent can retain its last
+cached policy; 426 does not mean that it applied the new policy.
+
+New agents accept legacy local/cache documents as selected/block, and use v2
+snapshots/acknowledgements with matching drivers for the wider scope. A v1 driver
+can be used only for compatible selected/block or Off cleanup. All-files v2
+snapshots require zero directory roots. Failed negotiation does not claim the
+controls were applied. Use a matching tested agent and driver for deployment.
+
+An old agent may have cached the six-field Off projection of a newer server
+document. On upgrade, that schema-1 Off cache can promote to schema 2 at the
+same version only when all six legacy fields are identical and the response
+is also Off. This is a representation upgrade, not an enabled-policy change.
+Rollback, enabled-policy mutations, and subsequent schema-2 same-version
+mutations remain rejected.
+
+The console uses existing authorization, version conflicts, and atomic audit
+records. Saving central policy confirms its storage only, not endpoint readiness.
+The current page retains drafts on failed saves/refetches and policy conflicts.
+
+VERIFICATION AND ROLLOUT
+
+Validation evidence and candidate hashes are recorded in:
+  D:\DLP_VM_TESTS\remote-all-files-20261006\RESULTS.txt
+Browser fixture evidence (no live policy writes):
+  D:\DLP_VM_TESTS\remote-console-20261006\browser-results-all-files.json
+
+The matching all-files v2 pair was deployed to the existing VM on 2026-10-07
+with remote policy Off. Loaded protocol2, ML health, policy-cache migration,
+local volume inventory and 17 baseline DLP cases passed. See:
+  D:\DLP_VM_TESTS\remote-all-files-deploy-20261007\RESULTS.txt
+The earlier v1 deployment report is historical. New remote Audit/Enforce
+workflows and reboot/login performance still require the following validation
+before production rollout:
+
+1. Off: reboot/desktop timing, normal app startup, existing DLP behavior.
+2. Audit: configured remote tool observations and would-deny decisions; files
+   outside optional folders on multiple local volumes; unchanged normal reads.
+3. Enforce: newly opened synthetic sensitive and clean files in Acrobat and
+   other approved viewers; both fingerprint and selected ML-only examples.
+4. Unknown: pending/failed/unsupported classification under both explicit
+   unknown actions, including Windows/app resource loads in affected sessions.
+5. Storage changes: new/removable/letterless/folder-mounted volumes, same-letter
+   disk replacement, attachment failure and inventory failure; truthful status.
+6. Policy changes: all/selected/Off and ML scope refresh without duplicated
+   producers; old-agent and old-driver incompatibility; explicit Off cleanup.
+7. Remote tools: exact configured paths, service-hosted tools, new connection
+   attempts, existing sessions, and network/driver/service failure recovery.
+
+Read-only endpoint commands after paired deployment:
+  dlp-agent.exe remote-plan --json
+  dlp-agent.exe remote-status --json
+  dlp-agent.exe ml-status --json
+
+UNRESOLVED BOUNDARIES
+
+No screen blanking, revocation of already-rendered or mapped content, universal
+custom-tool detection, or execution allowlisting was added. Network rules still
+target exact configured executable paths. Process presence is conservative risk
+evidence, not proof of a connected remote peer. Existing callback exclusions
+such as kernel/system and agent I/O remain. Neither a successful build nor a
+Running service proves live enforcement, startup performance, universal capture
+protection, or coverage of every filesystem/channel.

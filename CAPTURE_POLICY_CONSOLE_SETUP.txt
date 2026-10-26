@@ -1,0 +1,99 @@
+SCREEN CAPTURE POLICY CONSOLE - 2026-10-13
+
+FOLLOW-UP: Snip & Sketch AppContainer policy-map access was found to fail in the
+installed October 13 console build. Use CAPTURE_SNIP_FIX_SETUP.txt for the
+prepared publisher/agent fix and manual update; the older console-only updater
+below does not include that fix.
+
+The page is available in the existing management frontend:
+  Sidebar -> Screen capture
+  http://localhost:5173/capture-policy (on the management workstation)
+
+A policy author can save Off, Audit, Enforce, protected folders and advanced
+process discovery settings. Sysadmin/auditor roles can read the page. Refresh
+the browser after restarting the API to obtain its updated permission list.
+
+The policy is GLOBAL for supporting enrolled endpoints. Existing local capture
+settings remain active until the first explicit console save. After that save,
+the console policy overrides the local [capture] section and is cached offline.
+An explicit console Off clears denial even if the local file says Audit/Enforce.
+
+The frontend production build, API tests and browser scenarios passed. Migration
+029_capture_policy.sql has been applied to this workstation's configured local
+database, with the initial unmanaged Off document. No central mode was enabled.
+
+SERVER STARTUP / RELOAD (on the management workstation)
+
+Use the existing server terminals. Restart the management API AND the agent
+HTTPS listener to load their new routes. Do not start a duplicate listener.
+If they are running in foreground terminals, Ctrl+C there, then run:
+
+  cd D:\DLP_GUIDE\dlp-management-server
+  npm run migrate
+  npm start
+
+In the separate agent HTTPS listener terminal:
+
+  cd D:\DLP_GUIDE\dlp-management-server
+  npm run agent-server
+
+In the frontend terminal, if it is not already running:
+
+  cd D:\DLP_GUIDE\dlp-management-frontend
+  npm run dev
+
+The migration command is also required when deploying to a DIFFERENT server DB.
+The updated listener must be reachable at the VM's existing configured hostname
+and HTTPS port. Do not change enrollment, the server URL, keys or the trusted CA.
+
+MANUAL VM AGENT UPDATE
+
+The October 12 VM agent does not support console capture policies. The October
+12 capture DRIVER and five pinned native payloads remain compatible: only the
+agent executable needs replacement for this update.
+
+Prepared update folder on this workstation:
+  D:\DLP_GUIDE\dlp-agent\packaging\capture-console-update-20261013
+
+No VM installation, policy edit, service stop, driver reload or process kill was
+performed by Codex. Run the update yourself in the VM. Before maintenance, save
+work, close test applications, shut down the VM and take a powered-off snapshot.
+Start the VM again, then copy the WHOLE prepared folder into:
+  C:\Users\Public\capture-console-update-20261013
+
+Inside the VM, open Administrator Windows PowerShell (64-bit) and run:
+
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Users\Public\capture-console-update-20261013\upgrade-capture-console-vm.ps1"
+
+The updater is restricted to DESKTOP-1BT5V9D and the already verified October 12
+pair. It checks buffered hashes, backs up enrollment/state securely, unloads the
+filter for process maintenance, replaces only the executable, then reloads the
+SAME installed driver. It accepts existing Off/Audit configuration; it refuses
+active Enforce or an unexpected installed pair. Local configuration is retained.
+If an update step fails, stop and share its error. Do not run a fresh-PC installer
+or downgrade against partially changed state. The VM snapshot is full recovery.
+
+USING THE PAGE AFTER THE UPDATE
+
+1. Sign in as a policy author, open Screen capture, choose Audit and enter:
+     C:\DLP-Capture-Test
+   Click Save policy. That folder must already exist on every receiving endpoint.
+2. The agent polls approximately every 10 seconds. Network/payload/folder errors
+   retain the last valid controls. The table shows the endpoint's reported mode,
+   received version, file observation, readers, instrumentation failures and
+   errors. Pending/no report/stale is NOT successful enforcement.
+3. Confirm the VM reports the saved version, Audit, fresh observation and readers
+   after reopening the public Notepad fixture. Screenshots should still work.
+4. Review failures before switching to Enforce for the manual screenshot matrix.
+   Reopen test documents after protection activation. New capture tools and
+   pre-existing graphics objects still have coverage gaps.
+5. To stop policy denial, save Off and wait for the VM to report that version.
+   Do not stop the agent as a release mechanism. Hooks stay resident until their
+   processes exit; restart applications/reboot to remove resident instrumentation.
+
+This change adds administration, delivery and live configuration updates. It
+does not add fingerprint/ML-only screenshot selection or universal screenshot
+coverage. Every file in the selected folders is still treated as protected, and
+Enforce affects the reader's whole interactive session until the reader exits.
+Actual screenshot enforcement with the console-enabled agent remains a manual
+VM acceptance test; browser/API/unit tests do not establish that capture result.

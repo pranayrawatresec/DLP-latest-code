@@ -24,7 +24,7 @@ const { requirePermission } = require('../lib/rbac');
 const router = express.Router();
 router.use(requireAuth);
 
-const MATCH_TYPES = new Set(['publisher', 'path', 'name']);
+const MATCH_TYPES = new Set(['publisher', 'path', 'name', 'application']);
 // A rule is either an 'allow' (trusted reader) or a 'deny' override (blocked even
 // if an allow rule — e.g. a publisher — would otherwise trust it). Deny wins on
 // the endpoint. 'allow' is the default so an omitted kind is back-compatible.
@@ -45,7 +45,7 @@ function normalizePath(raw) {
 function validateReader(body) {
   const matchType = typeof body.matchType === 'string' ? body.matchType.trim() : '';
   if (!MATCH_TYPES.has(matchType)) {
-    return { ok: false, error: 'matchType must be publisher|path|name' };
+    return { ok: false, error: 'matchType must be publisher|path|name|application' };
   }
   const raw = typeof body.value === 'string' ? body.value.trim() : '';
   if (!raw) return { ok: false, error: 'value must be a non-empty string' };
@@ -55,6 +55,25 @@ function validateReader(body) {
   // eslint-disable-next-line no-control-regex
   if (/[\x00-\x1f\x7f]/.test(raw)) {
     return { ok: false, error: 'value must not contain control characters' };
+  }
+
+  if (matchType === 'application') {
+    let identity;
+    try { identity = JSON.parse(raw); } catch (_) { return { ok: false, error: 'invalid application identity' }; }
+    if (!identity || Array.isArray(identity) || typeof identity !== 'object'
+        || Object.keys(identity).some(k => !['publisher', 'path', 'name'].includes(k))
+        || !identity.publisher || !identity.path
+        || (!identity.name && !/\.exe$/i.test(String(identity.path)))) {
+      return { ok: false, error: 'application requires publisher and an executable path, or install folder with executable name' };
+    }
+    const normalized = {};
+    for (const key of ['publisher', 'path', 'name']) {
+      if (identity[key] == null) continue;
+      const part = validateReader({ matchType: key, value: identity[key] });
+      if (!part.ok) return part;
+      normalized[key] = part.value;
+    }
+    return { ok: true, matchType, value: JSON.stringify(normalized) };
   }
 
   if (matchType === 'path') {
@@ -146,7 +165,7 @@ router.get('/', requirePermission('trusted_readers:read'), async (req, res, next
 });
 
 // POST /api/trusted-readers - add a sanctioned application.
-// Body: { matchType:'publisher'|'path'|'name', value, note? }.
+// Body: { matchType:'publisher'|'path'|'name'|'application', value, note? }.
 router.post('/', requirePermission('trusted_readers:write'), async (req, res, next) => {
   const body = req.body || {};
   const v = validateReader(body);
@@ -215,6 +234,18 @@ router.post('/', requirePermission('trusted_readers:write'), async (req, res, ne
       if (err && err.code === '23505') {
         await client.query('rollback');
         return res.status(409).json({ error: `that ${kind === 'deny' ? 'blocked application' : 'reader'} is already on the list` });
+      }
+      // A server upgraded before its database cannot persist application
+      // identities under the legacy three-type CHECK. Diagnose only this INSERT
+      // failure; unrelated constraints and audit failures must remain errors.
+      if (v.matchType === 'application' && err && err.code === '23514'
+          && err.constraint === 'trusted_readers_match_type_check'
+          && (err.table == null || err.table === 'trusted_readers')) {
+        await client.query('rollback');
+        return res.status(503).json({
+          error: 'Application identities require a database schema upgrade. Run the management server database migrations, then retry.',
+          code: 'trusted_readers_migration_required',
+        });
       }
       throw err;
     }

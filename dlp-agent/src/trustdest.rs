@@ -25,7 +25,7 @@
 
 use serde::Deserialize;
 
-use crate::detect::{Extraction, Verdict};
+use crate::detect::Verdict;
 
 /// How much gets sealed on a trusted destination (spec §1).
 ///
@@ -124,8 +124,10 @@ pub fn decide_seal(
             };
             // Unreadable content (encrypted zip, unknown format) ⇒ treat as
             // sensitive: seal (fail secure; closes the pre-encrypted blind spot).
-            if matches!(v.extraction, Extraction::Unreadable { .. }) {
-                return SealDecision::Seal;
+            if v.ml.as_ref().is_some_and(|ml| ml.is_ok() && ml.sensitive) {
+                return if crate::detect::decide::ml_blocks_egress(v.ml.as_ref()) && on_block_band == BlockBandPolicy::Block {
+                    SealDecision::Block
+                } else { SealDecision::Seal };
             }
             // Block band FIRST. Default: block — whitelisting never silently
             // weakens the block threshold (spec §10). `on_block_band = "seal"`
@@ -148,7 +150,7 @@ pub fn decide_seal(
             if v.idm.iter().any(|m| m.containment >= bands.encrypt_at) {
                 return SealDecision::Seal;
             }
-            SealDecision::Plain
+            if v.inspection_complete() { SealDecision::Plain } else { SealDecision::Seal }
         }
     }
 }
@@ -157,7 +159,7 @@ pub fn decide_seal(
 mod tests {
     use super::*;
     use crate::detect::edm::{EdmRowHit, EdmSourceHit};
-    use crate::detect::{IdmMatch, Verdict};
+    use crate::detect::{Extraction, IdmMatch, Verdict};
 
     /// A verdict with one IDM match at the given containment/coverage.
     fn verdict_idm(containment: f64, coverage: f64) -> Verdict {

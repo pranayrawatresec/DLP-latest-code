@@ -212,7 +212,8 @@ pub fn decide(verdict: &Verdict, bands: &Bands) -> Decision {
 /// `None` means "the classifier is inert here" — not "clean". Callers must treat
 /// it as the model having contributed nothing at all.
 pub fn ml_for_text(text: &str) -> Option<MlResult> {
-    ml_for_text_inner(text, None)
+    if mlpolicy::active().is_inert() { return None; }
+    ml_for_bytes(text.as_bytes(), "clipboard.txt")
 }
 
 /// [`ml_for_text`], optionally DEPOSITING a successful classification into the
@@ -238,8 +239,9 @@ fn ml_for_text_inner(
 
     match ml::classify(text) {
         Ok(p) => {
+            let complete = ml::engine::active().is_some_and(|engine| engine.covers_text(text));
             if let Some((key, truncated)) = deposit {
-                ml::queue::deposit(key, &p, truncated);
+                ml::queue::deposit(key, &p, truncated || !complete);
             }
             let sensitive = policy.label_is_sensitive(p.label_id, p.confidence);
             // Metadata only: label, score, counts. NEVER the text.
@@ -262,7 +264,7 @@ fn ml_for_text_inner(
                     p.tokens,
                 )
                 // No-op unless `[ml] max_chunks` capped the document.
-                .truncated_from(p.chunks_total),
+                .truncated_from(p.chunks_total).coverage(complete),
             )
         }
         Err(e) => {
@@ -296,7 +298,7 @@ pub fn ml_for_bytes(content: &[u8], filename: &str) -> Option<MlResult> {
         return None;
     }
     match super::extract::extract_text(content, filename) {
-        Ok(extracted) => ml_for_text(&extracted.text),
+        Ok(extracted) => ml_for_text_inner(&extracted.text, None).map(|m| m.coverage(extracted.complete)),
         Err(_) => Some(MlResult::empty(&policy.model_version)),
     }
 }
@@ -304,17 +306,8 @@ pub fn ml_for_bytes(content: &[u8], filename: &str) -> Option<MlResult> {
 /// [`ml_for_bytes`] that also DEPOSITS its answer in the verdict cache
 /// (contract P4).
 ///
-/// `content` MUST be exactly the bytes the kernel read path will be handed for
-/// the same file — the driver's `min(file_size, DLP_MAX_CONTENT)` prefix — or the
-/// key minted here can never be produced by a lookup and the deposit is dead
-/// weight. `truncated` is the driver's own flag (the file was longer than the
-/// prefix) and is stored for reporting only; it does not enter the key, because
-/// the key IS the prefix.
-///
-/// Callers that hold something else (a whole file read in user mode, a clipboard
-/// buffer, a browser upload) must keep using [`ml_for_bytes`]: a wrong key is
-/// worse than no key, since it silently fills the cache with entries that never
-/// hit.
+/// Keys identify the exact supplied bytes. Byte, extraction and model limits
+/// mark the result partial, and a partial negative cannot clear unseen data.
 pub fn ml_for_bytes_caching(content: &[u8], filename: &str, truncated: bool) -> Option<MlResult> {
     let policy = mlpolicy::active();
     if policy.is_inert() {
@@ -350,8 +343,8 @@ pub fn ml_for_bytes_caching(content: &[u8], filename: &str, truncated: bool) -> 
     match super::extract::extract_text(content, filename) {
         Ok(extracted) => ml_for_text_inner(
             &extracted.text,
-            Some((ml::VerdictCache::key_for(content), truncated)),
-        ),
+            Some((ml::VerdictCache::key_for(content), truncated || !extracted.complete)),
+        ).map(|m| m.coverage(!truncated && extracted.complete)),
         Err(_) => Some(MlResult::empty(&policy.model_version)),
     }
 }
@@ -368,14 +361,23 @@ pub fn ml_for_path(path: &std::path::Path) -> Option<MlResult> {
     if policy.is_inert() {
         return None;
     }
-    let filename = path
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    match std::fs::read(path) {
-        Ok(bytes) => ml_for_bytes(&bytes, &filename),
-        Err(_) => Some(MlResult::empty(&policy.model_version)),
+    let paths = match super::streams::paths(path) {
+        Ok(p) => p, Err(_) => return Some(MlResult::skipped(&policy.model_version, "stream-enumeration-failed")),
+    };
+    let mut best: Option<MlResult> = None;
+    for stream in paths {
+        let name = stream.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let result = match super::streams::read(&stream, super::extract::MAX_BUFFER_BYTES) {
+            Ok((bytes, true)) => ml_for_bytes(&bytes, &name),
+            Ok((_, false)) => Some(MlResult::skipped(&policy.model_version, "content-truncated")),
+            Err(_) => Some(MlResult::skipped(&policy.model_version, "file-unreadable")),
+        };
+        if let Some(result) = result {
+            if best.as_ref().is_none_or(|old| (result.sensitive && !old.sensitive)
+                || (!old.sensitive && result.confidence > old.confidence)) { best = Some(result); }
+        }
     }
+    best
 }
 
 /// The kernel READ up-call's ML result: the model is deliberately not run.
@@ -444,11 +446,8 @@ pub enum CacheOutcome {
 
 /// Consult the verdict cache for content the driver already handed us.
 ///
-/// `content` is the driver's `min(file_size, DLP_MAX_CONTENT)` prefix — the same
-/// bytes every off-path producer hashes via `ml::read_prefix_for_hashing`, which
-/// is what makes the keys meet at all (C1). `filename` is used only for the
-/// debug trace's extension; it is never a full path and never logged above
-/// debug.
+/// Byte callers hash their exact snapshot; the kernel uses the wire-provided
+/// whole-stream digest through ml_from_cache_key. No prefix aliases.
 ///
 /// A HIT's `sensitive` is evaluated HERE, against the policy loaded right now —
 /// never read back from the entry, which does not store one. That is the whole
@@ -460,6 +459,10 @@ pub enum CacheOutcome {
 /// what a miss costs, because only the caller knows whether it is on the kernel
 /// hot loop.
 pub fn ml_from_cache(content: &[u8], filename: &str) -> CacheOutcome {
+    ml_from_cache_key(ml::VerdictCache::key_for(content), filename)
+}
+
+pub fn ml_from_cache_key(key: ml::CacheKey, filename: &str) -> CacheOutcome {
     let policy = mlpolicy::active();
     if policy.is_inert() {
         return CacheOutcome::Inert;
@@ -471,11 +474,14 @@ pub fn ml_from_cache(content: &[u8], filename: &str) -> CacheOutcome {
         None => return CacheOutcome::Miss,
     };
 
-    let key = ml::VerdictCache::key_for(content);
     let version = ml::queue::model_version_for_cache();
     match cache.get(&key, &version) {
         Some(v) => {
             let sensitive = policy.label_is_sensitive(&v.label_id, v.confidence);
+            // Partial negatives do not classify a whole file. Keep them as
+            // misses so the queue can heal coverage; partial positives still
+            // protect the actual bytes that were classified.
+            if v.truncated && !sensitive { return CacheOutcome::Miss; }
             let label_name = ml::labels::LABELS
                 .iter()
                 .find(|l| l.id == v.label_id)
@@ -501,7 +507,7 @@ pub fn ml_from_cache(content: &[u8], filename: &str) -> CacheOutcome {
                 sensitive,
                 v.chunks,
                 v.tokens,
-            ))
+            ).coverage(!v.truncated))
         }
         None => CacheOutcome::Miss,
     }
@@ -612,11 +618,15 @@ pub fn deny_unclassified() -> bool {
 /// Cross-platform and free of kernel types on purpose, so the read-path rules are
 /// table-tested without a driver (`tests/ml_readpath.rs`).
 pub fn read_path_ml(content: &[u8], filename: &str) -> (Option<MlResult>, bool) {
+    read_path_ml_bounded(content, filename, false)
+}
+
+pub fn read_path_ml_bounded(content: &[u8], filename: &str, truncated: bool) -> (Option<MlResult>, bool) {
     match ml_from_cache(content, filename) {
         CacheOutcome::Inert => (None, false),
         CacheOutcome::Hit(r) => (Some(r), false),
         CacheOutcome::Miss => {
-            ml::queue::enqueue(content.to_vec(), filename.to_string());
+            ml::queue::enqueue_read_bytes(ml::VerdictCache::key_for(content), content.to_vec(), filename.to_string(), truncated);
             (ml_unclassified_result(), true)
         }
     }

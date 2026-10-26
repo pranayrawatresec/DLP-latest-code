@@ -89,7 +89,8 @@ impl TextRecipe {
 }
 
 fn classifier_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../Document_classification")
+    std::env::var_os("DLP_ML_TEST_ROOT").map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../Document_classification"))
 }
 
 fn load_fixture() -> Fixture {
@@ -192,6 +193,9 @@ fn the_loaded_model_declares_the_frozen_version_and_geometry() {
     assert_eq!(engine.geometry().min_tokens, 32);
     assert_eq!(fx.labels.len(), dlp_agent::ml::LABEL_COUNT);
     assert_eq!(fx.max_chars, 200_000);
+    assert!(engine.covers_text(&"a".repeat(200_000)));
+    assert!(!engine.covers_text(&"a".repeat(200_001)));
+    assert!(engine.covers_text(&"é".repeat(200_000)), "coverage uses characters, as training does");
 }
 
 // =====================================================================
@@ -434,6 +438,51 @@ fn policy_without_engine_is_unavailable_and_with_engine_is_ok() {
     assert_eq!(whole.label_id.as_deref(), Some(predicted.label_id));
     assert!(whole.sensitive, "the predicted label was the one the policy marked sensitive");
 
+    // The new extraction pipeline must also protect ML-only documents after
+    // encodings and renaming. These bytes have no registered fingerprints.
+    use base64::Engine;
+    use std::io::{Cursor, Write};
+    let encoded = base64::engine::general_purpose::STANDARD.encode(text);
+    let pem = format!("-----BEGIN CERTIFICATE-----\n{encoded}\n-----END CERTIFICATE-----");
+    let hex: String = text.bytes().map(|b| format!("{b:02x}")).collect();
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    zip.start_file("report.data", zip::write::SimpleFileOptions::default()).unwrap();
+    zip.write_all(text.as_bytes()).unwrap();
+    let zip = zip.finish().unwrap().into_inner();
+    let mut cabinet = cab::CabinetBuilder::new();
+    cabinet.add_folder(cab::CompressionType::None).add_file("report.data");
+    let mut writer = cabinet.build(Cursor::new(Vec::new())).unwrap();
+    while let Some(mut entry) = writer.next_file().unwrap() { entry.write_all(text.as_bytes()).unwrap(); }
+    let cab = writer.finish().unwrap().into_inner();
+    for (name, bytes) in [("base64.txt", encoded.as_bytes()), ("certutil.txt", pem.as_bytes()),
+        ("hex.txt", hex.as_bytes()), ("zip.txt", zip.as_slice()), ("cab.txt", cab.as_slice())] {
+        let ml = dlp_agent::detect::decide::ml_for_bytes(bytes, name).unwrap();
+        assert_eq!(ml.status, "ok", "{name}");
+        assert_eq!(ml.label_id, whole.label_id, "{name}");
+        assert!(ml.sensitive, "{name}");
+        assert_ne!(ml.content_complete, Some(false), "{name}");
+        assert!((ml.confidence - whole.confidence).abs() < 1e-4, "{name}");
+    }
+    #[cfg(windows)] {
+        let root = std::env::temp_dir().join(format!("dlp-ml-ads-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("carrier.txt");
+        std::fs::write(&path, b"").unwrap();
+        std::fs::write(format!("{}:hidden:$DATA", path.display()), text).unwrap();
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../dlp-management-server/test/fixtures/bundle-sample");
+        let bundle = dlp_agent::detect::bundle::Bundle::load(
+            &std::fs::read(fixtures.join("sample.bundle")).unwrap(),
+            &std::fs::read(fixtures.join("ca-cert.pem")).unwrap()).unwrap();
+        let v = dlp_agent::detect::verdict_with_ml(&path, &bundle).unwrap();
+        assert!(v.idm.is_empty() && v.edm.is_empty(), "this regression must exercise ML alone");
+        assert!(v.inspection_complete());
+        assert_eq!(v.ml.as_ref().unwrap().label_id, whole.label_id);
+        assert!(v.ml.unwrap().sensitive, "an empty default stream cannot hide ML-sensitive ADS");
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
     // Leave the process as we found it for any test that runs after this one.
     dlp_agent::ml::unload();
     mlpolicy::set_active(MlPolicy::default());
@@ -467,7 +516,6 @@ fn policy_without_engine_is_unavailable_and_with_engine_is_ok() {
 #[test]
 fn the_split_graphs_are_used_when_they_are_staged() {
     let root = classifier_root();
-    let config = MlConfig::under(&root);
     let split_dir = root.join("model").join("onnx_split");
     if !split_dir.join("encoder.onnx").is_file() || !split_dir.join("head.onnx").is_file() {
         require_runtime_or_skip("the split graphs are not staged");
@@ -508,7 +556,7 @@ fn split_and_monolithic_agree_on_the_same_document() {
     // Build a monolithic-only view of the SAME weights by hard-linking model.onnx
     // into a directory with no onnx_split/ beside it. A hard link is instantaneous
     // and costs no disk, where copying 268 MB per test run would not be acceptable.
-    let tmp = std::env::temp_dir().join("dlp-ml-monolithic-view");
+    let tmp = std::env::temp_dir().join(format!("dlp-ml-monolithic-view-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     if std::fs::create_dir_all(&tmp).is_err() {
         eprintln!("SKIPPING equivalence test: cannot create {}", tmp.display());

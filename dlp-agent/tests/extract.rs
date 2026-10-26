@@ -221,18 +221,19 @@ fn password_protected_office_file_cfb_magic_refuses() {
 
 // X18
 #[test]
-fn non_zip_bytes_under_docx_name_is_corrupt_container() {
-    expect_unreadable(extract_fixture("corrupt.docx"), "corrupt-container");
+fn readable_text_uses_its_bytes_even_with_a_docx_name() {
+    let text = extract_fixture("corrupt.docx").unwrap();
+    assert_eq!(text.format, "text");
 }
 
 // X19
 #[test]
-fn unsupported_extension_refuses() {
+fn readable_content_is_inspected_independent_of_extension() {
     expect_unreadable(
-        extract_text(b"MZ fake executable", "tool.exe"),
+        extract_text(b"MZ\x00\xff binary executable", "tool.exe"),
         "unsupported-format",
     );
-    expect_unreadable(extract_text(b"no extension", "README"), "unsupported-format");
+    assert_eq!(extract_text(b"no extension", "README").unwrap().text, "no extension");
 }
 
 // X20

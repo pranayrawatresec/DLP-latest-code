@@ -21,6 +21,9 @@ use std::path::PathBuf;
 /// long enough to fingerprint them; callers must not log or store the content.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClipboardPayload {
+    /// Independently inspect every supported alternative, rather than trusting
+    /// the first format in an attacker-controlled multi-format publication.
+    Formats(Vec<ClipboardPayload>),
     /// Unicode text (from CF_UNICODETEXT, or stripped CF_HTML/CF_RTF).
     Text(String),
     /// A file drop (CF_HDROP) — a list of paths copied to the clipboard.

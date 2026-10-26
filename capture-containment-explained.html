@@ -1,0 +1,636 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Capture Containment Explained</title>
+<style>
+:root{
+  --bg:#f6f7f9;--card:#ffffff;--fg:#1b2430;--mute:#5b6675;--line:#cfd6df;--accent:#2457c5;
+  --ok:#1b7f4b;--okbg:#e3f4ea;--bad:#b3261e;--badbg:#fbe7e5;--warn:#9a6700;--warnbg:#fff3d1;--info:#2457c5;--infobg:#e6eefc;
+  --code:#eef1f5;
+}
+@media (prefers-color-scheme:dark){
+  :root:not([data-theme="light"]){
+    --bg:#10151c;--card:#171e28;--fg:#e6ebf2;--mute:#9aa7b8;--line:#2f3a49;--accent:#7aa2ff;
+    --ok:#58c98a;--okbg:#12301f;--bad:#ff7b72;--badbg:#3a1714;--warn:#e3b341;--warnbg:#33290c;--info:#7aa2ff;--infobg:#17264a;
+    --code:#1d2632;
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#10151c;--card:#171e28;--fg:#e6ebf2;--mute:#9aa7b8;--line:#2f3a49;--accent:#7aa2ff;
+  --ok:#58c98a;--okbg:#12301f;--bad:#ff7b72;--badbg:#3a1714;--warn:#e3b341;--warnbg:#33290c;--info:#7aa2ff;--infobg:#17264a;
+  --code:#1d2632;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+.wrap{max-width:1040px;margin:0 auto;padding:24px 16px 80px}
+h1{font-size:28px;margin:8px 0 4px}
+h2{font-size:22px;margin:44px 0 10px;padding-top:8px;border-top:1px solid var(--line)}
+h3{font-size:17px;margin:24px 0 6px}
+p{margin:8px 0}
+.sub{color:var(--mute);margin:0 0 16px}
+nav{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 16px;margin:16px 0}
+nav a{display:inline-block;margin:2px 12px 2px 0;color:var(--accent);text-decoration:none;font-size:14px}
+nav a:hover{text-decoration:underline}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin:12px 0}
+.note,.good,.bad,.warn{border-radius:8px;padding:10px 14px;margin:12px 0;border:1px solid}
+.note{background:var(--infobg);border-color:var(--info)}
+.good{background:var(--okbg);border-color:var(--ok)}
+.bad{background:var(--badbg);border-color:var(--bad)}
+.warn{background:var(--warnbg);border-color:var(--warn)}
+table{border-collapse:collapse;width:100%;margin:10px 0;font-size:14.5px;background:var(--card)}
+th,td{border:1px solid var(--line);padding:7px 9px;text-align:left;vertical-align:top}
+th{background:var(--code)}
+code,.mono{font-family:Consolas,"Courier New",monospace;font-size:13.5px;background:var(--code);padding:1px 5px;border-radius:4px}
+pre{background:var(--code);padding:10px 12px;border-radius:8px;overflow:auto;font:13px/1.45 Consolas,"Courier New",monospace}
+.tag{display:inline-block;font-size:12px;font-weight:600;padding:1px 8px;border-radius:99px;border:1px solid var(--line);margin-right:4px}
+.t-ok{color:var(--ok);border-color:var(--ok)} .t-bad{color:var(--bad);border-color:var(--bad)}
+.t-warn{color:var(--warn);border-color:var(--warn)} .t-info{color:var(--info);border-color:var(--info)}
+svg{width:100%;height:auto;display:block;margin:10px 0;background:var(--card);border:1px solid var(--line);border-radius:10px}
+svg text{fill:var(--fg);font:13px system-ui,"Segoe UI",sans-serif}
+svg .m{fill:var(--mute)} svg .b{font-weight:700} svg .s{font-size:11.5px}
+svg .bx{fill:var(--card);stroke:var(--line);stroke-width:1.5}
+svg .gd{fill:var(--okbg);stroke:var(--ok);stroke-width:1.5}
+svg .bd{fill:var(--badbg);stroke:var(--bad);stroke-width:1.5}
+svg .wn{fill:var(--warnbg);stroke:var(--warn);stroke-width:1.5}
+svg .in{fill:var(--infobg);stroke:var(--info);stroke-width:1.5}
+svg .ln{stroke:var(--mute);stroke-width:1.6;fill:none}
+svg .lg{stroke:var(--ok);stroke-width:2;fill:none} svg .lr{stroke:var(--bad);stroke-width:2;fill:none}
+svg .ar{fill:var(--mute)}
+details.test{background:var(--card);border:1px solid var(--line);border-radius:10px;margin:10px 0;padding:0}
+details.test>summary{cursor:pointer;padding:10px 14px;font-weight:600;list-style:none}
+details.test>summary::-webkit-details-marker{display:none}
+details.test>summary::before{content:"▸ ";color:var(--accent)}
+details.test[open]>summary::before{content:"▾ "}
+details.test .body{padding:2px 16px 14px;border-top:1px solid var(--line)}
+.body h4{margin:12px 0 3px;font-size:13px;text-transform:uppercase;letter-spacing:.04em;color:var(--mute)}
+.body ol,.body ul{margin:4px 0 4px 20px;padding:0}
+.btnrow{margin:10px 0}
+button{font:inherit;background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:5px 12px;cursor:pointer}
+button:hover{border-color:var(--accent)}
+.legend span{margin-right:14px;font-size:14px}
+@media (max-width:640px){body{font-size:15px}h1{font-size:24px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<h1>Capture Containment Explained</h1>
+<p class="sub">What was fixed, how screen-capture protection and screen sharing (Meet / Teams / Zoom) should behave, and every test case with the result to expect. Written 2026-10-22/23 for the on-premise DLP agent test on the VMware Windows 10 VM.</p>
+
+<nav>
+  <a href="#glance">1 At a glance</a>
+  <a href="#how">2 How protection works</a>
+  <a href="#problem">3 The problem and the fix</a>
+  <a href="#fix2">4 Audit/Off fix</a>
+  <a href="#background">4b Background reader</a>
+  <a href="#modes">5 Mode and option matrix</a>
+  <a href="#flow">6 Decision flow</a>
+  <a href="#scen">7 Capture and meeting scenarios</a>
+  <a href="#tests">8 Test cases</a>
+  <a href="#limits">9 Limits and status</a>
+</nav>
+
+<!-- =============================================================== -->
+<h2 id="glance">1. At a glance</h2>
+<div class="card">
+<p><b>What the feature does.</b> When an application opens a sensitive file, the agent must stop that file reaching a screenshot, a recording or a screen share. Before this work there was one way to do it: refuse <em>all</em> screen capture in the user's session. That worked, but it meant no Meet or Teams entire-screen share while a sensitive file was open.</p>
+<p><b>What was added.</b> One policy setting called <b>containment</b>. It has two values:</p>
+<ul>
+<li><code>session_deny</code> (default): block all capture while a sensitive file is open. Strongest. Meet share is blocked.</li>
+<li><code>window_exclusion</code>: hide only the sensitive application's windows from capture. Meet share works, the sensitive window is a gap in what the other side sees.</li>
+</ul>
+<p><b>What was found and fixed during the VM test.</b> In Audit mode the agent was also hiding the window and reporting "denied" sessions, which contradicts what the console says Audit does. That is fixed in the code (section 4) but is <b>not deployed to the VM yet</b>.</p>
+</div>
+<div class="legend"><span><span class="tag t-ok">verified</span>seen working in a test or in the code tests</span><span><span class="tag t-warn">not yet run</span>expected from the design, not observed</span><span><span class="tag t-info">needs new package</span>depends on the not-yet-deployed fix</span></div>
+
+<!-- =============================================================== -->
+<h2 id="how">2. How capture protection works (three layers)</h2>
+<p>Three things work together. The driver sits in the file path, the agent service decides, and a small hook library inside other applications (Meet, Teams, Notepad, Snipping Tool) enforces.</p>
+
+<svg viewBox="0 0 1000 400" role="img" aria-label="Architecture: driver, agent service, shared snapshot, hooks in applications">
+  <defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" class="ar"/></marker></defs>
+  <rect class="bx" x="20" y="30" width="200" height="90" rx="10"/>
+  <text class="b" x="120" y="58" text-anchor="middle">Notepad (the "reader")</text>
+  <text class="s m" x="120" y="78" text-anchor="middle">opens a sensitive file</text>
+  <text class="s m" x="120" y="96" text-anchor="middle">its windows = Layer A target</text>
+  <rect class="in" x="20" y="160" width="200" height="90" rx="10"/>
+  <text class="b" x="120" y="188" text-anchor="middle">dlpflt.sys driver</text>
+  <text class="s m" x="120" y="208" text-anchor="middle">holds the file read</text>
+  <text class="s m" x="120" y="226" text-anchor="middle">asks the agent: safe to release?</text>
+  <rect class="gd" x="330" y="160" width="250" height="150" rx="10"/>
+  <text class="b" x="455" y="188" text-anchor="middle">DLPAgent service</text>
+  <text class="s m" x="455" y="210" text-anchor="middle">classifies the file (fingerprint / ML)</text>
+  <text class="s m" x="455" y="228" text-anchor="middle">holds the reader (excludes its windows)</text>
+  <text class="s m" x="455" y="246" text-anchor="middle">keeps a ledger of readers + HELD set</text>
+  <text class="s m" x="455" y="264" text-anchor="middle">applies the policy from the console</text>
+  <text class="s m" x="455" y="282" text-anchor="middle">publishes a snapshot every ~1 s</text>
+  <rect class="wn" x="330" y="30" width="250" height="90" rx="10"/>
+  <text class="b" x="455" y="58" text-anchor="middle">Shared snapshot (296 bytes)</text>
+  <text class="s m" x="455" y="78" text-anchor="middle">mode, heartbeat, ready, list of</text>
+  <text class="s m" x="455" y="96" text-anchor="middle">sessions whose capture is refused</text>
+  <rect class="bx" x="690" y="30" width="290" height="130" rx="10"/>
+  <text class="b" x="835" y="58" text-anchor="middle">Meet / Teams / Zoom / Snipping Tool</text>
+  <text class="s m" x="835" y="78" text-anchor="middle">hooks inside these apps read the snapshot</text>
+  <text class="s m" x="835" y="96" text-anchor="middle">before every screen-capture call</text>
+  <text class="s m" x="835" y="114" text-anchor="middle">session in the list (Enforce)? refuse.</text>
+  <text class="s m" x="835" y="132" text-anchor="middle">snapshot stale or not ready? refuse.</text>
+  <rect class="bx" x="690" y="210" width="290" height="100" rx="10"/>
+  <text class="b" x="835" y="238" text-anchor="middle">Management server + console</text>
+  <text class="s m" x="835" y="258" text-anchor="middle">policy (mode, scope, containment)</text>
+  <text class="s m" x="835" y="276" text-anchor="middle">endpoint reports, audit log</text>
+  <path class="ln" d="M120 120V160" marker-end="url(#a)"/>
+  <path class="ln" d="M220 205H330" marker-end="url(#a)"/>
+  <path class="ln" d="M455 160V120" marker-end="url(#a)"/>
+  <path class="ln" d="M580 75H690" marker-end="url(#a)"/>
+  <path class="ln" d="M690 260H580" marker-end="url(#a)"/>
+  <text class="s m" x="635" y="252" text-anchor="middle">policy</text>
+  <text class="s m" x="635" y="276" text-anchor="middle">+ report</text>
+  <rect class="bx" x="20" y="340" width="960" height="46" rx="8"/>
+  <text class="s" x="34" y="360"><tspan class="b">Layer A</tspan> hide the reader's own windows from capture.  <tspan class="b">Layer B</tspan> hooks refuse capture calls for sessions in the snapshot list.</text>
+  <text class="s" x="34" y="377"><tspan class="b">Layer C</tspan> fail closed: if the agent cannot be trusted (stale heartbeat, not ready, unknown reader) the hooks refuse everything.</text>
+</svg>
+
+<table>
+<tr><th>Layer</th><th>What it does</th><th>Who uses it</th></tr>
+<tr><td><b>A</b> Window exclusion</td><td>Windows is told (SetWindowDisplayAffinity) to leave the reader's windows out of any capture. A thread injected into the reader keeps re-applying this, so windows it opens later are excluded too.</td><td>Both containment values</td></tr>
+<tr><td><b>B</b> Session deny</td><td>The agent publishes a list of sessions. Hooks inside capturing apps refuse capture calls from those sessions.</td><td>Both: the <em>list</em> differs by containment (below)</td></tr>
+<tr><td><b>C</b> Fail closed</td><td>The sensitive file is released to the application only after the hold is confirmed. If anything is uncertain, capture is refused instead of allowed.</td><td>Both</td></tr>
+</table>
+
+<h3>The only thing containment changes</h3>
+<p>Containment does not touch the driver or the hooks. It changes <b>which sessions the agent puts in the snapshot list</b>:</p>
+<table>
+<tr><th>Containment</th><th>Sessions listed (so refused by hooks)</th></tr>
+<tr><td><code>session_deny</code></td><td>every session that has any sensitive reader</td></tr>
+<tr><td><code>window_exclusion</code></td><td>only sessions that have a reader <em>not confirmed hidden</em></td></tr>
+</table>
+
+<!-- =============================================================== -->
+<h2 id="problem">3. The problem and the fix, in a Meet scenario</h2>
+<p>User opens a sensitive file in Notepad, then shares the entire screen in Google Meet. Compare what happens before and after.</p>
+
+<svg viewBox="0 0 1000 360" role="img" aria-label="Before and after screen share comparison">
+  <defs><marker id="b1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" class="ar"/></marker></defs>
+  <text class="b" x="250" y="26" text-anchor="middle">session_deny (default, before)</text>
+  <text class="b" x="750" y="26" text-anchor="middle">window_exclusion (new option)</text>
+  <line class="ln" x1="500" y1="10" x2="500" y2="350"/>
+
+  <rect class="bx" x="40" y="46" width="420" height="120" rx="8"/>
+  <text class="s b" x="52" y="66">Your PC screen</text>
+  <rect class="bd" x="60" y="78" width="160" height="70" rx="4"/>
+  <text class="s" x="140" y="108" text-anchor="middle">Notepad</text>
+  <text class="s m" x="140" y="126" text-anchor="middle">sensitive file</text>
+  <rect class="bx" x="240" y="78" width="200" height="70" rx="4"/>
+  <text class="s" x="340" y="108" text-anchor="middle">Meet tab, mail, other apps</text>
+  <path class="lr" d="M250 166V200" marker-end="url(#b1)"/>
+  <rect class="bd" x="40" y="204" width="420" height="120" rx="8"/>
+  <text class="b" x="250" y="236" text-anchor="middle">Share refused</text>
+  <text class="s m" x="250" y="258" text-anchor="middle">All capture in the session is denied while</text>
+  <text class="s m" x="250" y="276" text-anchor="middle">any sensitive reader runs. Meet cannot share</text>
+  <text class="s m" x="250" y="294" text-anchor="middle">the screen at all. Other side sees nothing.</text>
+  <text class="s b" x="250" y="316" text-anchor="middle" style="fill:var(--bad)">Safe, but the meeting is unusable</text>
+
+  <rect class="bx" x="540" y="46" width="420" height="120" rx="8"/>
+  <text class="s b" x="552" y="66">Your PC screen (you see everything)</text>
+  <rect class="wn" x="560" y="78" width="160" height="70" rx="4"/>
+  <text class="s" x="640" y="108" text-anchor="middle">Notepad</text>
+  <text class="s m" x="640" y="126" text-anchor="middle">hidden from capture (A)</text>
+  <rect class="bx" x="740" y="78" width="200" height="70" rx="4"/>
+  <text class="s" x="840" y="108" text-anchor="middle">Meet tab, mail, other apps</text>
+  <path class="lg" d="M750 166V200" marker-end="url(#b1)"/>
+  <rect class="gd" x="540" y="204" width="420" height="120" rx="8"/>
+  <text class="b" x="750" y="236" text-anchor="middle">Share works</text>
+  <text class="s m" x="750" y="258" text-anchor="middle">Other participant sees the desktop and your</text>
+  <text class="s m" x="750" y="276" text-anchor="middle">other apps. The Notepad window is a gap</text>
+  <text class="s m" x="750" y="294" text-anchor="middle">(blank or the background behind it).</text>
+  <text class="s b" x="750" y="316" text-anchor="middle" style="fill:var(--ok)">Usable, with the stated gaps</text>
+</svg>
+
+<div class="note"><b>Why it was blocked originally (read in the code).</b> The hooks inside Meet refused every capture call for the whole session while a sensitive reader was running. Hiding the reader's windows (layer A) was already there, so that blanket refusal was a second, blunter net on top of it. The fix lets an administrator choose to rely on layer A alone, while still refusing capture whenever layer A is not confirmed.</div>
+
+<h3>Timeline: what the system does when a sensitive file opens (window_exclusion)</h3>
+<svg viewBox="0 0 1000 250" role="img" aria-label="Timeline of opening a sensitive file during a share">
+  <defs><marker id="c" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" class="ar"/></marker></defs>
+  <line class="ln" x1="30" y1="60" x2="970" y2="60" marker-end="url(#c)"/>
+  <g>
+    <circle cx="90" cy="60" r="7" class="in"/><text class="s b" x="90" y="40" text-anchor="middle">t0</text>
+    <text class="s" x="90" y="88" text-anchor="middle">User shares</text><text class="s m" x="90" y="104" text-anchor="middle">entire screen</text>
+    <circle cx="260" cy="60" r="7" class="in"/><text class="s b" x="260" y="40" text-anchor="middle">t1</text>
+    <text class="s" x="260" y="88" text-anchor="middle">Opens sensitive</text><text class="s m" x="260" y="104" text-anchor="middle">file in Notepad</text>
+    <circle cx="430" cy="60" r="7" class="wn"/><text class="s b" x="430" y="40" text-anchor="middle">t2</text>
+    <text class="s" x="430" y="88" text-anchor="middle">Driver holds</text><text class="s m" x="430" y="104" text-anchor="middle">the read, asks agent</text>
+    <circle cx="600" cy="60" r="7" class="wn"/><text class="s b" x="600" y="40" text-anchor="middle">t3</text>
+    <text class="s" x="600" y="88" text-anchor="middle">Agent hides</text><text class="s m" x="600" y="104" text-anchor="middle">Notepad windows, confirms</text>
+    <circle cx="770" cy="60" r="7" class="gd"/><text class="s b" x="770" y="40" text-anchor="middle">t4</text>
+    <text class="s" x="770" y="88" text-anchor="middle">Read released:</text><text class="s m" x="770" y="104" text-anchor="middle">content appears for user</text>
+    <circle cx="920" cy="60" r="7" class="gd"/><text class="s b" x="920" y="40" text-anchor="middle">t5</text>
+    <text class="s" x="920" y="88" text-anchor="middle">Notepad closed:</text><text class="s m" x="920" y="104" text-anchor="middle">reader forgotten</text>
+  </g>
+  <rect class="gd" x="30" y="140" width="340" height="40" rx="6"/>
+  <text class="s" x="200" y="164" text-anchor="middle">Meet keeps sharing. Other side sees no Notepad.</text>
+  <rect class="wn" x="380" y="140" width="250" height="40" rx="6"/>
+  <text class="s" x="505" y="164" text-anchor="middle">Content is withheld until hold is confirmed</text>
+  <rect class="gd" x="640" y="140" width="330" height="40" rx="6"/>
+  <text class="s" x="805" y="164" text-anchor="middle">Share continues; the window stays hidden</text>
+  <text class="s m" x="30" y="214">If the hold cannot be confirmed at t3, the read is refused (the file does not open) and capture in the session is refused. Nothing is released unprotected.</text>
+</svg>
+
+<h3>What changed, by component</h3>
+<table>
+<tr><th>Component</th><th>Change</th></tr>
+<tr><td>Agent <code>capture/mod.rs</code>, <code>central.rs</code></td><td>New policy field <code>containment</code>. <code>snapshot()</code> picks the listed sessions by containment. Report contract 3 carries containment and counters.</td></tr>
+<tr><td>Agent <code>capture/windows.rs</code></td><td><code>held_readers()</code>; re-verification of readers the ledger remembers but the hold set does not (after an agent restart); extra status fields.</td></tr>
+<tr><td>Server migration 031</td><td>Allows the optional key <code>containment</code>. Expand only. Older stored rows read as <code>session_deny</code>.</td></tr>
+<tr><td>Server <code>capturePolicy.js</code>, <code>agentApp.js</code></td><td>Validation, report contract 3, and old agents are sent the policy <em>without</em> the key so they keep the strict behaviour. Containment changes are written to the hash-chained audit log in the same transaction as the report.</td></tr>
+<tr><td>Console <code>CapturePolicy.jsx</code></td><td>Radio choice (Enforce + "Every sensitive file"), plain-language limits, new <b>Screen share</b> column in the endpoint table.</td></tr>
+<tr><td>Not changed</td><td>Driver <code>dlpflt.sys</code>, native hook DLL, injector, host, pinned files. Same 296-byte snapshot.</td></tr>
+</table>
+
+<!-- =============================================================== -->
+<h2 id="fix2">4. The second fix: Audit / Off mode (found in the VM test)</h2>
+<p>During test 2 (Audit) the Notepad window was missing from a screenshot and the status showed <code>denied_session_count: 1</code>. The console says Audit "excludes nothing from screenshots", so this was wrong.</p>
+
+<svg viewBox="0 0 1000 300" role="img" aria-label="Audit mode before and after the fix">
+  <defs><marker id="d" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" class="ar"/></marker></defs>
+  <text class="b" x="250" y="24" text-anchor="middle">Before the fix</text>
+  <text class="b" x="750" y="24" text-anchor="middle">After the fix (in code, not yet deployed)</text>
+  <line class="ln" x1="500" y1="8" x2="500" y2="290"/>
+  <rect class="bx" x="40" y="44" width="420" height="44" rx="6"/><text class="s" x="250" y="71" text-anchor="middle">Audit: reader recorded, no hold requested</text>
+  <path class="ln" d="M250 88V110" marker-end="url(#d)"/>
+  <rect class="bd" x="40" y="114" width="420" height="58" rx="6"/>
+  <text class="s" x="250" y="138" text-anchor="middle">Every 5 s the re-verification pass ("re-adopt")</text>
+  <text class="s" x="250" y="156" text-anchor="middle">ran in ANY mode, so it could hold the reader</text>
+  <path class="ln" d="M250 172V194" marker-end="url(#d)"/>
+  <rect class="bd" x="40" y="198" width="420" height="76" rx="6"/>
+  <text class="s" x="250" y="222" text-anchor="middle">Window hidden from capture in Audit (wrong)</text>
+  <text class="s" x="250" y="240" text-anchor="middle">Status shows denied_session_count 1 even</text>
+  <text class="s" x="250" y="258" text-anchor="middle">though the hooks do not block in Audit</text>
+
+  <rect class="bx" x="540" y="44" width="420" height="44" rx="6"/><text class="s" x="750" y="71" text-anchor="middle">Audit: reader recorded, no hold requested</text>
+  <path class="ln" d="M750 88V110" marker-end="url(#d)"/>
+  <rect class="gd" x="540" y="114" width="420" height="58" rx="6"/>
+  <text class="s" x="750" y="138" text-anchor="middle">Re-adopt runs only in Enforce</text>
+  <text class="s" x="750" y="156" text-anchor="middle">(Audit "must never establish containment")</text>
+  <path class="ln" d="M750 172V194" marker-end="url(#d)"/>
+  <rect class="gd" x="540" y="198" width="420" height="76" rx="6"/>
+  <text class="s" x="750" y="222" text-anchor="middle">Window stays visible to capture in Audit</text>
+  <text class="s" x="750" y="240" text-anchor="middle">Off and Audit report denied sessions = none;</text>
+  <text class="s" x="750" y="258" text-anchor="middle">the list is only meaningful in Enforce</text>
+</svg>
+
+<div class="warn"><b>Honest status.</b> The change compiles (<code>cargo check --lib</code> passes) but is not in the VM package and was not run there. I did not prove it was the only cause. A Notepad that was already held from an earlier Enforce test also stays hidden until it restarts (a documented limit), and a clean run decides it. Tests 1 and 2 below are marked <span class="tag t-info">needs new package</span> for that reason.</div>
+
+<!-- =============================================================== -->
+<h2 id="background">4b. The third change: a background program no longer blocks sharing (session_deny)</h2>
+<p>Found in the VM: the status showed <code>reader_count 1</code> although only PowerShell and Explorer looked open. The reader was Edge's main process (<code>msedge.exe</code>, started 13:26:55). Closing the Edge windows does not end Edge, because it keeps running in the background, and the agent counts a reader until its <em>process</em> exits. Under <code>session_deny</code> that invisible process blocked the whole session, so Meet could not share the screen with nothing sensitive on screen.</p>
+
+<svg viewBox="0 0 1000 330" role="img" aria-label="session_deny before and after the background reader change">
+  <defs><marker id="g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" class="ar"/></marker></defs>
+  <text class="b" x="250" y="24" text-anchor="middle">Before</text>
+  <text class="b" x="750" y="24" text-anchor="middle">After (in code, not yet deployed)</text>
+  <line class="ln" x1="500" y1="8" x2="500" y2="320"/>
+  <rect class="bx" x="40" y="44" width="420" height="44" rx="6"/><text class="s" x="250" y="71" text-anchor="middle">Edge read a sensitive file; you close every window</text>
+  <path class="ln" d="M250 88V110" marker-end="url(#g)"/>
+  <rect class="bx" x="40" y="114" width="420" height="44" rx="6"/><text class="s" x="250" y="141" text-anchor="middle">Edge process keeps running (no window)</text>
+  <path class="ln" d="M250 158V180" marker-end="url(#g)"/>
+  <rect class="bd" x="40" y="184" width="420" height="58" rx="6"/>
+  <text class="s" x="250" y="208" text-anchor="middle">Agent: reader still alive, so the session</text>
+  <text class="s" x="250" y="226" text-anchor="middle">is denied: Meet cannot share the screen</text>
+  <text class="s m" x="250" y="270" text-anchor="middle">Only killing the process cleared it</text>
+
+  <rect class="bx" x="540" y="44" width="420" height="44" rx="6"/><text class="s" x="750" y="71" text-anchor="middle">Edge read a sensitive file; you close every window</text>
+  <path class="ln" d="M750 88V110" marker-end="url(#g)"/>
+  <rect class="bx" x="540" y="114" width="420" height="44" rx="6"/><text class="s" x="750" y="141" text-anchor="middle">Edge is held and its last check saw 0 windows</text>
+  <path class="ln" d="M750 158V180" marker-end="url(#g)"/>
+  <rect class="gd" x="540" y="184" width="420" height="58" rx="6"/>
+  <text class="s" x="750" y="208" text-anchor="middle">Session NOT denied: sharing works.</text>
+  <text class="s" x="750" y="226" text-anchor="middle">reader_count stays 1, windowless_readers 1</text>
+  <text class="s m" x="750" y="270" text-anchor="middle">Edge opens a window: the hold hides it at once;</text>
+  <text class="s m" x="750" y="288" text-anchor="middle">the session is denied again at the next check (about 5 s)</text>
+</svg>
+
+<h3>The rule</h3>
+<ul>
+<li><b>Relaxed is the default and the only behaviour</b> for <code>session_deny</code>. There is no console switch for it yet.</li>
+<li>A reader stops closing its session only when <b>both</b> are true: the agent has confirmed its window exclusion is running (it is "held"), and its last check saw no visible window.</li>
+<li>A reader that is <b>not held</b> still closes its session, with or without windows. Fail closed is unchanged.</li>
+<li><code>window_exclusion</code> is not affected: it never looked at windows.</li>
+<li>Files are still refused until the hold is confirmed. This changes only when screen capture is refused, not when a sensitive file opens.</li>
+</ul>
+
+<h3>The security cost, in plain words</h3>
+<div class="warn"><b>What you give up.</b> Strict <code>session_deny</code> said "no capture while any program that read a secret is running". The relaxed rule says "no capture while such a program has a window open". A background program can open a window with content it already holds. That window is hidden from capture immediately by its standing hold (the same protection as <code>window_exclusion</code>), but the session-wide refusal comes back only at the next check, <b>up to about 5 seconds later</b> (the agent re-verifies held readers every 5 s). During that time only the window hiding protects you, not the refusal of all capture, so content outside that window (pasted text elsewhere, for example) is not covered. Customers who cannot accept this need a strict option, which does not exist yet.</div>
+
+<h3>New in the status file</h3>
+<ul>
+<li><code>windowless_readers</code>: held readers whose last check saw no window.</li>
+<li><code>readers</code>: one entry per reader with <code>pid</code>, <code>session</code>, <code>image</code> (process name only), <code>held</code> and <code>windowless</code>. A count above 0 can now be traced to a program without reading the registry.</li>
+</ul>
+
+<!-- =============================================================== -->
+<h2 id="modes">5. Mode and option matrix: what each combination should do</h2>
+<p>Three modes, then (in Enforce only) a scope, an "unclassified file" action, and containment.</p>
+
+<table>
+<tr><th>Setting</th><th>Value</th><th>Meaning</th></tr>
+<tr><td rowspan="3">Mode</td><td><code>off</code></td><td>No capture controls. Nothing excluded, nothing blocked, nothing recorded for capture.</td></tr>
+<tr><td><code>audit</code></td><td>Classifies files and records which applications read sensitive ones. <b>No window hiding, no blocking, no file access change.</b></td></tr>
+<tr><td><code>enforce</code></td><td>A sensitive file is released only after the reader's windows are hidden. Fail closed if that cannot be done.</td></tr>
+<tr><td rowspan="2">Scope</td><td>Every sensitive file, any location</td><td>Fingerprint or ML classification decides. The supported scope.</td></tr>
+<tr><td>Only these folders</td><td>Older narrow scope. The console says its containment is currently unavailable, so agents report it and keep capture <b>off</b>.</td></tr>
+<tr><td rowspan="2">File with no classification yet</td><td>Allow the read (recommended)</td><td>Confirmed-sensitive files are held; a file not yet classified is released without protection.</td></tr>
+<tr><td>Deny the read</td><td>Strictest. A file with no verdict never opens, anywhere on the endpoint. Can make documents unavailable and, in tests, freeze the guest.</td></tr>
+<tr><td rowspan="2">Containment (Enforce only)</td><td><code>session_deny</code></td><td>All capture in the session refused while a sensitive reader <b>with a window</b> exists. A held reader with no window (for example Edge left running in the background) does not block it (section 4b).</td></tr>
+<tr><td><code>window_exclusion</code></td><td>Only reader windows hidden; capture allowed unless a reader is not confirmed hidden.</td></tr>
+</table>
+
+<h3>Expected status output per mode (<code>6-capture-check.ps1</code>, fresh Notepad with a sensitive file open)</h3>
+<table>
+<tr><th>Mode / containment</th><th>mode</th><th>reader_count</th><th>held_readers</th><th>denied_session_count</th><th>Screenshot of Notepad</th><th>Meet share</th></tr>
+<tr><td>Off</td><td>off</td><td>0 (not observed)</td><td>0</td><td>0</td><td>Visible</td><td>Works</td></tr>
+<tr><td>Audit</td><td>audit</td><td>1 (recorded)</td><td>0</td><td>0 <span class="tag t-info">after fix</span></td><td>Visible</td><td>Works</td></tr>
+<tr><td>Enforce + session_deny</td><td>enforce</td><td>1</td><td>1</td><td>1</td><td>Refused / hidden</td><td>Blocked</td></tr>
+<tr><td>Enforce + session_deny, reader has no window (Edge in background) <span class="tag t-info">after fix</span></td><td>enforce</td><td>1</td><td>1</td><td>0 (<code>windowless_readers</code> 1)</td><td>n/a (no window)</td><td>Works</td></tr>
+<tr><td>Enforce + window_exclusion</td><td>enforce</td><td>1</td><td>1</td><td>0</td><td>Notepad hidden, rest visible</td><td>Works, gap where Notepad is</td></tr>
+<tr><td>Enforce + window_exclusion, hold not confirmed</td><td>enforce</td><td>1</td><td>0</td><td>1</td><td>Refused</td><td>Blocked</td></tr>
+</table>
+<p class="m" style="color:var(--mute)">The Off and Audit <code>reader_count</code> values are my expectation from the code, not an observed result. Report what you see.</p>
+
+<!-- =============================================================== -->
+<h2 id="flow">6. Decision flow in Enforce</h2>
+<svg viewBox="0 0 1000 560" role="img" aria-label="Enforce decision flow">
+  <defs><marker id="e" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" class="ar"/></marker></defs>
+  <rect class="in" x="360" y="10" width="280" height="40" rx="8"/><text class="b" x="500" y="35" text-anchor="middle">App opens a file</text>
+  <path class="ln" d="M500 50V72" marker-end="url(#e)"/>
+  <rect class="bx" x="340" y="74" width="320" height="46" rx="8"/><text x="500" y="94" text-anchor="middle">Driver pauses the read; asks the agent</text><text class="s m" x="500" y="110" text-anchor="middle">agent classifies it (fingerprint / ML)</text>
+  <path class="ln" d="M500 120V142" marker-end="url(#e)"/>
+  <rect class="wn" x="380" y="144" width="240" height="40" rx="20"/><text x="500" y="169" text-anchor="middle">Is it sensitive?</text>
+  <path class="ln" d="M380 164H240V200" marker-end="url(#e)"/><text class="s m" x="300" y="158">no / unknown</text>
+  <rect class="bx" x="100" y="202" width="280" height="64" rx="8"/><text x="240" y="224" text-anchor="middle">Unclassified action</text><text class="s m" x="240" y="242" text-anchor="middle">Allow: read released, no protection</text><text class="s m" x="240" y="258" text-anchor="middle">Deny: read refused (strictest)</text>
+  <path class="ln" d="M620 164H760V200" marker-end="url(#e)"/><text class="s m" x="672" y="158">yes</text>
+  <rect class="wn" x="620" y="202" width="280" height="50" rx="8"/><text x="760" y="224" text-anchor="middle">Agent holds the reader</text><text class="s m" x="760" y="242" text-anchor="middle">exclude its windows from capture</text>
+  <path class="ln" d="M760 252V276" marker-end="url(#e)"/>
+  <rect class="wn" x="640" y="278" width="240" height="40" rx="20"/><text x="760" y="303" text-anchor="middle">Hold confirmed?</text>
+  <path class="lr" d="M640 298H560V340" marker-end="url(#e)"/><text class="s m" x="582" y="292">no</text>
+  <rect class="bd" x="420" y="342" width="280" height="62" rx="8"/><text x="560" y="364" text-anchor="middle">Read REFUSED (file does not open)</text><text class="s m" x="560" y="382" text-anchor="middle">reader stays in the ledger, not held</text><text class="s m" x="560" y="396" text-anchor="middle">its session is refused for capture</text>
+  <path class="lg" d="M880 298H930V340" marker-end="url(#e)"/><text class="s m" x="906" y="292">yes</text>
+  <rect class="gd" x="780" y="342" width="200" height="62" rx="8"/><text x="880" y="364" text-anchor="middle">Read RELEASED</text><text class="s m" x="880" y="382" text-anchor="middle">reader is in HELD set</text>
+  <path class="ln" d="M880 404V436" marker-end="url(#e)"/>
+  <rect class="wn" x="720" y="438" width="260" height="40" rx="20"/><text x="850" y="463" text-anchor="middle">Containment setting?</text>
+  <path class="ln" d="M720 458H520V490" marker-end="url(#e)"/><text class="s m" x="600" y="452">session_deny</text>
+  <rect class="bd" x="300" y="492" width="320" height="56" rx="8"/><text x="460" y="514" text-anchor="middle">Session listed: ALL capture refused</text><text class="s m" x="460" y="532" text-anchor="middle">Meet / Snipping Tool / recorders blocked</text>
+  <path class="ln" d="M980 458H990V490" /><path class="ln" d="M850 478V490" marker-end="url(#e)"/><text class="s m" x="858" y="486">window_exclusion</text>
+  <rect class="gd" x="680" y="492" width="300" height="56" rx="8"/><text x="830" y="514" text-anchor="middle">Session NOT listed (reader is held)</text><text class="s m" x="830" y="532" text-anchor="middle">other apps may capture; reader windows hidden</text>
+</svg>
+
+<h3>Conditions that always refuse capture, in either containment (fail closed)</h3>
+<ul>
+<li>Agent heartbeat older than 5 seconds (agent stopped, wedged or restarting).</li>
+<li>Observer not ready, or the policy revision not acknowledged.</li>
+<li>A reader whose identity could not be resolved (unresolved ledger).</li>
+<li>More than 64 sessions would need listing.</li>
+<li>Under <code>window_exclusion</code>: any reader in the ledger that is not in the HELD set (for example after an agent restart, until re-verified within ~5 s, or after a hold broke).</li>
+</ul>
+
+<!-- =============================================================== -->
+<h2 id="scen">7. Scenarios: capture and meeting</h2>
+<p>Two families of things try to capture the screen. The tool differs, so the result can differ and should be tested separately.</p>
+
+<table>
+<tr><th>Group</th><th>Tools</th><th>Capture method used</th><th>What Layer A (window hidden) does</th><th>What Layer B (session list) does</th></tr>
+<tr><td><b>Capture tools</b></td><td>Snipping Tool (Win+Shift+S), Print Screen / Win+Print Screen, Xbox Game Bar, PowerShell CopyFromScreen</td><td>GDI / DXGI / Windows Graphics Capture (mixed)</td><td>Notepad area is omitted (verified only for GDI on the build PC)</td><td>Refuses the call when the session is listed</td></tr>
+<tr><td><b>Meeting apps</b></td><td>Google Meet (Chrome/Edge), Teams, Zoom</td><td>Mostly Windows Graphics Capture or DXGI from a browser/app process</td><td>Notepad area omitted from the shared frame <span class="tag t-warn">not yet verified</span></td><td>Hooks are inside the meeting app's process; they refuse its capture call when the session is listed</td></tr>
+</table>
+
+<h3>Meeting scenarios to cover</h3>
+<table>
+<tr><th>Scenario</th><th>session_deny</th><th>window_exclusion</th></tr>
+<tr><td><b>M1</b> Sensitive file already open, then start entire-screen share</td><td>Share cannot start</td><td>Share starts; Notepad is a gap</td></tr>
+<tr><td><b>M2</b> Share already running, then open a sensitive file</td><td>Capture calls start failing; share freezes or stops</td><td>Share continues; the read is held until Notepad is hidden, so the participant never sees it</td></tr>
+<tr><td><b>M3</b> Close the sensitive app during the share</td><td>Share can resume after the reader exits</td><td>Nothing to resume; share stays on</td></tr>
+<tr><td><b>M4</b> Agent restarts (or is stopped) mid-meeting</td><td>Refused while heartbeat is stale</td><td>Refused while heartbeat is stale; then reopens after ~5 s re-verification</td></tr>
+<tr><td><b>M5</b> Reader is the browser that hosts Meet</td><td>Blocked</td><td>All browser windows hidden, including the Meet tab and your face; documented limit</td></tr>
+<tr><td><b>M6</b> User copies text from the sensitive file and pastes it into another app that is shared</td><td>Blocked (nothing can be shared)</td><td>The pasted text <b>is visible</b> to the share. The clipboard policy may or may not stop the paste (not verified)</td></tr>
+<tr><td><b>M7</b> Only a single window share (not entire screen)</td><td>Blocked</td><td>Works; the sensitive window is simply not offered or shows blank</td></tr>
+</table>
+
+<!-- =============================================================== -->
+<h2 id="tests">8. Test cases in detail</h2>
+<p>Numbers match the plan from the chat. Open a test, do the steps, compare. After each test send me the <b>Report</b> line.</p>
+<div class="btnrow"><button onclick="document.querySelectorAll('details.test').forEach(d=>d.open=true)">Expand all</button> <button onclick="document.querySelectorAll('details.test').forEach(d=>d.open=false)">Collapse all</button></div>
+
+<div class="card">
+<b>Before you start (once)</b>
+<ul>
+<li>Elevated PowerShell in the VM: <code>Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force</code> then <code>cd C:\Users\Public\dlp-vm</code>.</li>
+<li>Have a sensitive test file (your normal fingerprinted/ML-sensitive test document) and an empty <code>plain.txt</code>.</li>
+<li>Power the VM off and take a snapshot first (tests 18 can freeze the guest).</li>
+<li><b>Always open a FRESH Notepad for each test.</b> A reader that is already held stays hidden until its process exits, whatever the mode.</li>
+<li>After saving a policy wait about 15 seconds before reading <code>.\6-capture-check.ps1</code>.</li>
+<li>"Capture" means a Meet or Teams entire-screen share with a second participant. Stand-ins when nobody is available: Snipping Tool full screen, Win+Print Screen, Xbox Game Bar.</li>
+</ul>
+</div>
+
+<h3>A. Policy plumbing</h3>
+
+<details class="test"><summary>T1 &nbsp;Mode Off <span class="tag t-info">needs new package</span></summary><div class="body">
+<h4>Purpose</h4><p>Prove nothing is excluded, blocked or recorded when capture controls are off.</p>
+<h4>Setup</h4><ol><li>Console, Screen capture: mode <b>Off</b>, Save. Wait 15 s.</li><li>Close every Notepad window. <code>.\6-capture-check.ps1</code> until <code>reader_count: 0</code>.</li></ol>
+<h4>Steps</h4><ol><li>Open the sensitive file in a <b>new</b> Notepad.</li><li>Run <code>.\6-capture-check.ps1</code>.</li><li>Take a full-screen snip. Optionally start a Meet share.</li><li>Look at the endpoint's Screen share column in the console.</li></ol>
+<h4>Expected</h4><ul><li><code>mode: off</code>, <code>protection_ready: False</code>, <code>held_readers: 0</code>, <code>denied_session_count: 0</code> (after the fix).</li><li>Snip shows Notepad. Meet share works and Notepad is visible to the participant.</li><li>Console column shows that capture is not restricted.</li></ul>
+<h4>Why</h4><p>Off arms no hooks and no driver gate. The earlier test showed <code>reader_count 1 / denied 1</code> only because an old held Notepad process was still around and the status counted the published list.</p>
+<h4>If it differs</h4><p>Notepad missing from the snip with a fresh process: Off is hiding windows; tell me the full status output.</p>
+<h4>Report</h4><p><code>held_readers</code>, <code>denied_session_count</code>, and whether Notepad is in the snip.</p>
+</div></details>
+
+<details class="test"><summary>T2 &nbsp;Mode Audit <span class="tag t-info">needs new package</span></summary><div class="body">
+<h4>Purpose</h4><p>Audit must observe only: no hiding, no blocking, no file change.</p>
+<h4>Setup</h4><ol><li>Mode <b>Audit</b>, scope Every sensitive file, Save. Wait 15 s.</li><li>Close all Notepad windows; confirm <code>reader_count: 0</code>.</li></ol>
+<h4>Steps</h4><ol><li>Open the sensitive file in a new Notepad.</li><li><code>.\6-capture-check.ps1</code>.</li><li>Full-screen snip; Meet share if possible.</li></ol>
+<h4>Expected</h4><ul><li><code>mode: audit</code>, <code>reader_count: 1</code> (recorded), <code>held_readers: 0</code>, <code>denied_session_count: 0</code>.</li><li>Snip shows Notepad; Meet share works, Notepad visible.</li><li>Console text for Audit: "Nothing is excluded from screenshots and no file access is changed."</li></ul>
+<h4>Why</h4><p>In code, Audit records the reader and returns "observes sensitivity but does not establish containment". The fix stops the 5-second re-verification pass from holding it anyway.</p>
+<h4>If it differs</h4><ul><li>Notepad still missing and <code>held_readers 1</code> with a brand-new process: Audit still holds. Fix not working or not deployed.</li><li>Snip refused: Audit is blocking; that would be a different bug.</li></ul>
+<h4>Report</h4><p>The three counters and whether Notepad is in the snip. Note which agent build is installed.</p>
+</div></details>
+
+<details class="test"><summary>T3 &nbsp;Invalid saves are rejected <span class="tag t-warn">not yet run</span></summary><div class="body">
+<h4>Purpose</h4><p>The server must validate input, not the page alone.</p>
+<h4>Steps</h4><ol><li>Choose scope "Only these folders" with no folder, mode Enforce. Save.</li><li>Set process limit 0, then 600. Save.</li><li>Add 17 folders. Save.</li></ol>
+<h4>Expected</h4><p>Each save is refused with a plain message (for example "requires at least one protected folder", "max_processes must be a whole number from 1 to 512", "at most 16 protected data folders"). No new version appears; <code>policy_version</code> on the endpoint is unchanged.</p>
+<h4>Report</h4><p>Pass/fail and the message text for each.</p>
+</div></details>
+
+<details class="test"><summary>T4 &nbsp;Policy reaches the endpoint <span class="tag t-ok">partly seen</span></summary><div class="body">
+<h4>Purpose</h4><p>The version the console saved is the version the agent runs.</p>
+<h4>Steps</h4><ol><li>Note "Version N" in the console header after a save.</li><li>Wait 15 s, then <code>.\6-capture-check.ps1</code>.</li><li>Compare to the endpoint row in "Endpoint reports".</li></ol>
+<h4>Expected</h4><p><code>policy_version</code> equals the console version. The row shows the same version and a recent "reported" time. Seen so far: versions 11, 12, 13, 14 reached the agent in turn.</p>
+<h4>Report</h4><p>Console version vs agent <code>policy_version</code>.</p>
+</div></details>
+
+<h3>B. Core containment (Enforce, scope Every sensitive file)</h3>
+
+<details class="test"><summary>T5 &nbsp;Enforce + session_deny (the strict default) <span class="tag t-ok">seen once</span></summary><div class="body">
+<h4>Purpose</h4><p>Confirm the old behaviour still works and is what the console calls "strictest".</p>
+<h4>Setup</h4><p>Enforce, scope Every sensitive file, containment <b>Block all screen capture</b>, Save. Fresh Notepad.</p>
+<h4>Steps</h4><ol><li>Open the sensitive file.</li><li><code>.\6-capture-check.ps1</code>.</li><li>Try a full-screen snip, then Meet entire-screen share.</li></ol>
+<h4>Expected</h4><ul><li><code>reader_count 1</code>, <code>held_readers 1</code>, <code>denied_session_count 1</code>, <code>restricted_sessions {1}</code> (the session number).</li><li>Snip refused. Meet cannot share the screen.</li></ul>
+<h4>Seen</h4><p>After the reboot the status showed exactly these numbers. The Meet or snip behaviour in this state is the original problem.</p>
+<h4>Report</h4><p>Whether the snip and the Meet share were refused.</p>
+</div></details>
+
+<details class="test"><summary>T6 &nbsp;session_deny releases when the reader exits <span class="tag t-warn">not yet run</span></summary><div class="body">
+<h4>Steps</h4><ol><li>From T5, close Notepad completely (all windows).</li><li>Wait 10 s. <code>.\6-capture-check.ps1</code>.</li><li>Snip again.</li></ol>
+<h4>Expected</h4><p><code>reader_count 0</code>, <code>denied_session_count 0</code>, snip works. The reader is forgotten when its process exits.</p>
+<h4>Note</h4><p>Closing the Notepad <em>window</em> ends the process. A browser or other multi-window app may keep its process running after a tab closes: see T6b.</p>
+</div></details>
+
+<details class="test"><summary>T6b &nbsp;session_deny: a reader left running with no window <span class="tag t-info">needs new package</span></summary><div class="body">
+<h4>Setup</h4><p>Console: Enforce, <b>Block all screen capture in the session</b> (<code>session_deny</code>), Save, wait 15 s. Use an app that stays alive after its window closes (Edge with background apps on). Open a sensitive file in it, then close every window of that app.</p>
+<h4>Steps</h4><ol><li>Wait 10 s. <code>.\6-capture-check.ps1</code>; the script now also lists each reader (pid, program, held, windowless).</li><li>Try the Meet entire-screen share, or a snip.</li><li>Open a window of that app again and run the check within a few seconds.</li></ol>
+<h4>Expected</h4><p>Step 1: <code>reader_count 1</code>, <code>windowless_readers 1</code>, <code>denied_session_count 0</code>, the reader's <code>image</code> is the app and <code>held</code> true. Step 2: the share and the snip work. Step 3: its window is hidden from capture at once, and within about 5 s <code>denied_session_count</code> returns to 1 and capture is refused again.</p>
+<h4>If it differs</h4><p><code>held</code> false for the reader: its hold is not confirmed, so the session stays denied by design. <code>windowless</code> false with no window on screen: send me the <code>readers</code> entry.</p>
+<h4>Report</h4><p>The <code>readers</code> entry, and whether the share worked before and after step 3.</p>
+</div></details>
+
+<details class="test"><summary>T7 &nbsp;window_exclusion: the status <span class="tag t-warn">not yet run</span></summary><div class="body">
+<h4>Setup</h4><p>Console: select <b>Hide the sensitive application's windows from capture</b>, Save. Wait 15 s. Close Notepad, then open the sensitive file in a fresh Notepad.</p>
+<h4>Steps</h4><p><code>.\6-capture-check.ps1</code>.</p>
+<h4>Expected</h4><ul><li><code>mode enforce</code>, <code>containment window_exclusion</code>, <code>policy_version</code> above 14.</li><li><code>reader_count 1</code>, <code>held_readers 1</code>, <code>hold_failures 0</code>.</li><li><code>denied_session_count 0</code> and <code>restricted_sessions {}</code>.</li><li>Console Screen share column: "Allowed; sensitive windows hidden".</li></ul>
+<h4>If it differs</h4><p><code>containment</code> still <code>session_deny</code>: the save did not reach the agent (is migration 031 applied? did the agent report contract 3?). <code>denied 1</code> with <code>held 1</code>: tell me; that means the hold is not counted as confirmed.</p>
+</div></details>
+
+<details class="test"><summary>T8 &nbsp;Meet entire-screen share, window_exclusion <span class="tag t-warn">not yet run</span> <span class="tag t-info">main test</span></summary><div class="body">
+<h4>Purpose</h4><p>The whole point of the feature: a meeting can share the screen while a sensitive file is open.</p>
+<h4>T8a: file open first</h4>
+<ol><li>T7 state (Notepad open, status as expected).</li><li>Join a Meet call with a second person. Share the <b>entire screen</b>.</li><li>Ask them what they see. Move the Notepad window around and over other apps.</li></ol>
+<h4>T8b: share first, then open the file</h4>
+<ol><li>Close Notepad. Start the entire-screen share.</li><li>Open the sensitive file in a fresh Notepad while sharing.</li><li>Ask them what they see at the moment it opens.</li></ol>
+<h4>Expected</h4><ul><li>The share starts and keeps running in both cases.</li><li>The participant sees your desktop and other apps but not the Notepad window (blank or the background behind it).</li><li>In T8b the file's content is withheld until the hold is confirmed, so they never see it appear. A brief flash is possible (scheduling gap of about 100 ms is a stated limit): report it if it happens.</li><li>You see Notepad normally on your own screen.</li></ul>
+<h4>If it differs</h4><ul><li>Meet shows the Notepad content: layer A is not effective on that capture path (WGC or DXGI). Record the browser and Windows build.</li><li>Share refused: the session is listed. Re-run T7 and send the status.</li></ul>
+<h4>Report</h4><p>What the second person saw, in 8a and 8b.</p>
+</div></details>
+
+<details class="test"><summary>T9 &nbsp;Other capture tools, window_exclusion <span class="tag t-warn">not yet run</span></summary><div class="body">
+<h4>Steps</h4><p>With the T7 state, test each separately: Snipping Tool (Win+Shift+S) full screen; Win+Print Screen; Xbox Game Bar screenshot (Win+G); optionally <code>.\affinity-test.ps1 -Auto</code> with capture mode Off.</p>
+<h4>Expected</h4><p>Each image shows the desktop without the Notepad window. <code>affinity-test.ps1 -Auto</code> prints <code>RESULT: PASS</code> (it passed on the build PC for GDI).</p>
+<h4>Why separate</h4><p>Different tools use different capture APIs; a result for one does not prove the others.</p>
+<h4>Report</h4><p>A line per tool: hidden / visible / refused.</p>
+</div></details>
+
+<details class="test"><summary>T10 &nbsp;Another window of the same app <span class="tag t-warn">not yet run</span></summary><div class="body">
+<h4>Steps</h4><p>During a share with Notepad holding the sensitive file, open a second Notepad window with <code>plain.txt</code>.</p>
+<h4>Expected</h4><p>Both windows are hidden, because the reader is the Notepad <em>process</em>, not the file. This is documented behaviour, not a bug. It matters for browsers (T14).</p>
+</div></details>
+
+<details class="test"><summary>T11 &nbsp;Close the file during a share <span class="tag t-warn">not yet run</span></summary><div class="body">
+<h4>Steps</h4><p>While sharing, close Notepad. <code>.\6-capture-check.ps1</code> after 10 s.</p>
+<h4>Expected</h4><p>Share is not interrupted. <code>reader_count 0</code>, <code>held_readers 0</code>. A new Notepad you open with <code>plain.txt</code> only is visible to the share again.</p>
+</div></details>
+
+<h3>C. Failure and edge behaviour</h3>
+
+<details class="test"><summary>T12 &nbsp;Agent restart with the file open <span class="tag t-warn">not yet run</span></summary><div class="body">
+<h4>Purpose</h4><p>After a restart the agent remembers readers but not that they were held; the session must reopen only after re-verification.</p>
+<h4>Steps</h4><ol><li>T7 state, Notepad open.</li><li><code>Restart-Service DLPAgent</code>.</li><li>Immediately <code>.\6-capture-check.ps1</code>, then again after 10 s.</li></ol>
+<h4>Expected</h4><ul><li>Right away: <code>held_readers 0</code>, <code>denied_session_count 1</code> (session refused).</li><li>After about 5 to 10 s: <code>held_readers 1</code>, <code>denied_session_count 0</code>.</li></ul>
+<h4>Why</h4><p>The 5-second re-verification re-confirms remembered readers, 8 per pass. A reader that cannot be re-verified keeps its session closed until it exits.</p>
+<h4>Audit trail</h4><p>Expect <code>capture.session_restricted</code> then <code>capture.session_released</code> in the audit log (inferred from the 10-second reports, so a very short dip can be missed).</p>
+</div></details>
+
+<details class="test"><summary>T13 &nbsp;Agent stopped (fail closed) <span class="tag t-warn">not yet run</span></summary><div class="body">
+<h4>Steps</h4><ol><li>T7 state, Notepad open.</li><li><code>Stop-Service DLPAgent</code>. Wait 10 s.</li><li>Try a snip. Then <code>Start-Service DLPAgent</code>.</li></ol>
+<h4>Expected</h4><p>Design: capture refused once the heartbeat is older than 5 s, so stopping the agent does not open capture. After start, behaviour returns as in T12. <b>I have not seen this on the VM.</b> A snip that succeeds with the agent stopped and a sensitive reader open is a finding to report.</p>
+<h4>Caution</h4><p>If the service will not stop, use <code>taskkill /f</code> and start it again; do not leave the endpoint without the agent.</p>
+</div></details>
+
+<details class="test"><summary>T14 &nbsp;Chrome as the reader <span class="tag t-warn">not yet run</span></summary><div class="body">
+<h4>Steps</h4><p>Open the sensitive file in Chrome (for example a PDF or text file path). Join Meet in the same Chrome. Share the entire screen.</p>
+<h4>Expected</h4><p>Every Chrome window, including the Meet tab, is hidden from the share. This is the documented limit: the reader is the browser process. Recommendation to users: open sensitive files in a different application from the one used for meetings.</p>
+</div></details>
+
+<details class="test"><summary>T15 &nbsp;Paste into another app <span class="tag t-warn">not yet run</span></summary><div class="body">
+<h4>Steps</h4><p>Select text in the sensitive Notepad, copy, paste into WordPad (or any other app) while sharing.</p>
+<h4>Expected</h4><p>Not verified in my work. The clipboard policy may block the paste or allow it. If allowed, that text <b>is visible</b> to the share, which is why <code>session_deny</code> remains the strict choice.</p>
+<h4>Report</h4><p>Whether the paste worked and whether the participant saw it.</p>
+</div></details>
+
+<h3>D. Scope and unclassified-file options</h3>
+
+<details class="test"><summary>T16 &nbsp;Scope "Only these folders" <span class="tag t-warn">not yet run</span></summary><div class="body">
+<h4>Expected</h4><p>The console text says this older scope's containment is currently unavailable, so agents report it and keep capture <b>off</b>. Expect <code>protection_ready: False</code> and nothing held or denied, even for a file inside the folder. This test confirms that the endpoint does not claim protection it does not give. Use "Every sensitive file" for real protection.</p>
+</div></details>
+
+<details class="test"><summary>T17 &nbsp;Unclassified file: Allow the read <span class="tag t-warn">not yet run</span></summary><div class="body">
+<h4>Steps</h4><p>Enforce + window_exclusion, "Allow the read (recommended)". Open a file the classifier has no verdict for, then a confirmed-sensitive one.</p>
+<h4>Expected</h4><p>The unclassified file opens and is not protected (it appears in screenshots). The confirmed-sensitive file is held and hidden as in T7. This is the stated behaviour: unclassified content is released without protection.</p>
+</div></details>
+
+<details class="test"><summary>T18 &nbsp;Unclassified file: Deny the read <span class="tag t-bad">risky, do last</span></summary><div class="body">
+<h4>Warning</h4><p>With capture applied machine-wide and unknown reads set to block, the guest can freeze. Only do this with a snapshot taken and an elevated shell already open.</p>
+<h4>Expected</h4><p>A file with no verdict is refused at open; programs and libraries are exempt. Recovery if the VM locks up: from the open elevated PowerShell run <code>Stop-Service DLPAgent -Force</code>; otherwise restore the snapshot. Switch back to "Allow the read" afterwards.</p>
+</div></details>
+
+<h3>E. Console, audit and roles</h3>
+
+<details class="test"><summary>T19 &nbsp;Policy saves are audited <span class="tag t-warn">not yet run</span></summary><div class="body">
+<h4>Steps</h4><p>Toggle containment between the two values, Save each time. Open the Audit log.</p>
+<h4>Expected</h4><p>A <code>capture_policy.update</code> entry per save, with the signed-in user as actor and the new version. No file names or content.</p>
+</div></details>
+
+<details class="test"><summary>T20 &nbsp;Endpoint capture events are audited <span class="tag t-warn">not yet run</span></summary><div class="body">
+<h4>Steps</h4><p>Repeat T7 and T12, then look in the Audit log.</p>
+<h4>Expected</h4><p><code>capture.containment_applied</code> when the endpoint begins window_exclusion; <code>capture.session_restricted</code> then <code>capture.session_released</code> around a restart; <code>capture.hold_failed</code> if a hold breaks. Actor <code>agent-capture</code>, target the agent id, counters only. If the audit write fails, the report is not stored either.</p>
+</div></details>
+
+<details class="test"><summary>T21 &nbsp;Roles: 401 and 403 <span class="tag t-warn">not yet run</span></summary><div class="body">
+<h4>Steps</h4><ol><li>Sign in as <code>auditor</code>, open Screen capture; try to Save.</li><li>Sign in as <code>incident_reviewer</code>; open the page.</li><li>Call the policy API without a session.</li></ol>
+<h4>Expected</h4><p>Auditor sees the page read-only; a save returns <b>403</b>. A request with no session returns <b>401</b>. Only <code>policy_author</code> can save.</p>
+</div></details>
+
+<details class="test"><summary>T22 &nbsp;Audit hash chain still verifies <span class="tag t-warn">not yet run</span></summary><div class="body">
+<h4>Expected</h4><p>After all the entries above, the console's audit-chain verification (if present on your build) reports the chain intact. New entries are appended only; there is no edit or delete path.</p>
+</div></details>
+
+<h3>F. Real hardware</h3>
+
+<details class="test"><summary>T23 &nbsp;Physical PC with a real GPU <span class="tag t-warn">not yet run</span></summary><div class="body">
+<h4>Why</h4><p>The VM uses a virtual GPU. Window exclusion in Meet depends on the capture path the GPU and browser use, and the VM can differ from real hardware.</p>
+<h4>Steps</h4><p>Repeat T7, T8a, T8b and T9 on a physical test PC, and on each GPU model you deploy.</p>
+<h4>Expected</h4><p>Same results as the VM. If the participant sees the Notepad window on real hardware, window exclusion is not acceptable for that configuration and <code>session_deny</code> should be used.</p>
+</div></details>
+
+<!-- =============================================================== -->
+<h2 id="limits">9. Limits and what is verified</h2>
+<table>
+<tr><th>Item</th><th>Status</th></tr>
+<tr><td>Agent library tests (507), all-target compile, server capture tests (8), PostgreSQL migration test, console lint and build</td><td><span class="tag t-ok">verified</span></td></tr>
+<tr><td>Window exclusion via GDI on the build PC (<code>affinity-test.ps1 -Auto</code>)</td><td><span class="tag t-ok">verified</span></td></tr>
+<tr><td>Install, enrollment, policy delivery (v11 to v14) and status counters on the VM</td><td><span class="tag t-ok">seen</span></td></tr>
+<tr><td>Real Meet / Teams entire-screen share with window_exclusion (WGC and DXGI paths)</td><td><span class="tag t-warn">not yet run</span></td></tr>
+<tr><td>Audit / Off fix (re-adopt only in Enforce; status empty outside Enforce)</td><td><span class="tag t-info">in code, compiles, not deployed or run</span></td></tr>
+<tr><td>Background reader change (held reader with no window no longer denies <code>session_deny</code>; <code>readers</code> and <code>windowless_readers</code> in the status): compiles, capture unit tests pass (86), including a new one</td><td><span class="tag t-info">in code, not deployed or run</span></td></tr>
+<tr><td>Playwright console test, clipboard paste path, physical GPU</td><td><span class="tag t-warn">not run</span></td></tr>
+</table>
+
+<h3>Known limitations (also in PDF Appendix C.5)</h3>
+<ul>
+<li>Window exclusion is a privacy aid in Windows, not a security guarantee. It does not stop a phone camera or a hypervisor host capturing the guest.</li>
+<li>Only the reader's own windows are hidden. Content shown by another process, a console host, Explorer's preview pane, or text pasted elsewhere is visible to a share.</li>
+<li>A browser as reader hides every window of that browser, including the meeting tab.</li>
+<li>A window opened by the reader is hidden by a thread inside it; there is a short scheduling gap (re-applied every ~100 ms).</li>
+<li>A reader is held for the life of its process; turning capture off does not release it until the process exits.</li>
+<li>Under <code>session_deny</code> a held reader with no visible window does not close the session. A window it opens is hidden at once by its hold, but the session-wide refusal returns only at the next re-verification (about 5 s). There is no strict option for this yet.</li>
+<li>Detection is polled: a broken hold is noticed within the 5-second re-verification.</li>
+<li>Agent restart: remembered readers start as unheld, so their session is refused until re-verified (about 5 s per pass, 8 readers per pass).</li>
+<li>Audit events are inferred from 10-second reports, so two changes in one interval can merge, and hold-failure counters reset when the service restarts.</li>
+<li>Per-attempt logging of each denied capture call does not exist (it needs a native hook-to-agent channel).</li>
+<li>Older agents ignore containment and stay on <code>session_deny</code>; the console column shows them as blocked until upgraded.</li>
+<li>Test signing only for now. Do not mix agent and driver versions across packages.</li>
+</ul>
+
+<p class="sub" style="margin-top:32px">Source of truth for behaviour: <code>dlp-agent/src/capture/*.rs</code>, <code>dlp-agent/native/capture/capture_hook.cpp</code>, <code>dlp-management-server/lib/capturePolicy.js</code>, console page <code>CapturePolicy.jsx</code>. Guide PDF: Appendix C.</p>
+</div>
+</body>
+</html>

@@ -58,34 +58,37 @@ pub fn read_snapshot() -> ClipboardPayload {
 
     let available = |fmt: u32| -> bool { unsafe { IsClipboardFormatAvailable(fmt) }.is_ok() };
 
-    let payload = if available(formats::CF_HDROP) {
-        match read_global(formats::CF_HDROP) {
+    let mut payloads = Vec::new();
+    if available(formats::CF_HDROP) {
+        payloads.push(match read_global(formats::CF_HDROP) {
             Some(bytes) => ClipboardPayload::Files(formats::parse_hdrop(&bytes)),
-            None => ClipboardPayload::Uninspected("hdrop-null".into()),
-        }
-    } else if available(formats::CF_UNICODETEXT) {
-        match read_global(formats::CF_UNICODETEXT) {
+            None => ClipboardPayload::Uninspected("hdrop-unavailable".into()),
+        });
+    }
+    if available(formats::CF_UNICODETEXT) {
+        payloads.push(match read_global(formats::CF_UNICODETEXT) {
             Some(bytes) => ClipboardPayload::Text(formats::parse_unicode_text(&bytes)),
-            None => ClipboardPayload::Uninspected("text-null".into()),
+            None => ClipboardPayload::Uninspected("text-unavailable".into()),
+        });
+    }
+    for (fmt, html) in [(html_fmt, true), (rtf_fmt, false)] {
+        if fmt != 0 && available(fmt) {
+            match read_global(fmt) {
+                Some(bytes) => {
+                    let raw = String::from_utf8_lossy(&bytes);
+                    let visible = if html { formats::strip_html(&raw) } else { formats::strip_rtf(&raw) };
+                    payloads.push(ClipboardPayload::Text(visible));
+                    // Inspect attributes/encoded payloads as well as visible text.
+                    payloads.push(ClipboardPayload::Text(raw.trim_end_matches('\0').into()));
+                }
+                None => payloads.push(ClipboardPayload::Uninspected("rich-format-unavailable".into())),
+            }
         }
-    } else if html_fmt != 0 && available(html_fmt) {
-        match read_global(html_fmt) {
-            Some(bytes) => ClipboardPayload::Text(formats::strip_html(&String::from_utf8_lossy(&bytes))),
-            None => ClipboardPayload::Uninspected("html-null".into()),
-        }
-    } else if rtf_fmt != 0 && available(rtf_fmt) {
-        match read_global(rtf_fmt) {
-            Some(bytes) => ClipboardPayload::Text(formats::strip_rtf(&String::from_utf8_lossy(&bytes))),
-            None => ClipboardPayload::Uninspected("rtf-null".into()),
-        }
-    } else if available(formats::CF_DIB)
-        || available(formats::CF_BITMAP)
-        || available(formats::CF_DIBV5)
-    {
-        ClipboardPayload::Image
-    } else {
-        ClipboardPayload::Uninspected("unhandled-format".into())
-    };
+    }
+    if available(formats::CF_DIB) || available(formats::CF_BITMAP) || available(formats::CF_DIBV5) {
+        payloads.push(ClipboardPayload::Image);
+    }
+    let payload = ClipboardPayload::Formats(payloads);
 
     unsafe {
         let _ = CloseClipboard();
@@ -122,7 +125,7 @@ fn read_global(fmt: u32) -> Option<Vec<u8>> {
     }
     let hglobal = HGLOBAL(handle.0);
     let size = unsafe { GlobalSize(hglobal) };
-    if size == 0 {
+    if size == 0 || size > 32 * 1024 * 1024 {
         return None;
     }
     let ptr = unsafe { GlobalLock(hglobal) } as *const u8;

@@ -41,6 +41,7 @@ use super::shingle::{fnv1a64, shingles_of, winnow};
 #[serde(tag = "status", rename_all = "lowercase")]
 pub enum Extraction {
     Ok { format: String },
+    Incomplete { format: String, reason: String },
     Unreadable { reason: String },
 }
 
@@ -126,6 +127,9 @@ pub struct MlResult {
     /// verdict changes shape.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chunks_total: Option<usize>,
+    /// False when input, extraction or character limits left content unseen.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_complete: Option<bool>,
     pub tokens: usize,
     /// `None` when `status == "ok"`; otherwise one of the `ML_REASON_*` values.
     pub reason: Option<String>,
@@ -152,6 +156,7 @@ impl MlResult {
             sensitive,
             chunks,
             chunks_total: None,
+            content_complete: None,
             tokens,
             // `reason` is the "why not" field: an answered classification has none.
             reason: None,
@@ -163,6 +168,11 @@ impl MlResult {
     /// A builder rather than an eighth positional argument: truncation is the rare
     /// case (`[ml] max_chunks` defaults to unlimited), and every call site that
     /// does not cap keeps reading as it did.
+    pub fn coverage(mut self, complete: bool) -> Self {
+        if !complete { self.content_complete = Some(false); }
+        self
+    }
+
     pub fn truncated_from(mut self, chunks_total: usize) -> Self {
         if chunks_total > self.chunks {
             self.chunks_total = Some(chunks_total);
@@ -182,6 +192,7 @@ impl MlResult {
             sensitive: false,
             chunks: 0,
             chunks_total: None,
+            content_complete: None,
             tokens: 0,
             reason: Some(reason.to_string()),
         }
@@ -234,6 +245,19 @@ pub struct Verdict {
     pub ml: Option<MlResult>,
 }
 
+impl Verdict {
+    /// Classification is separate from authorization. Positive signals remain
+    /// useful on incomplete input; a negative result cannot clear that input.
+    pub fn inspection_complete(&self) -> bool {
+        matches!(self.extraction, Extraction::Ok { .. })
+            && self.ml.as_ref().is_none_or(|m| {
+                m.content_complete != Some(false)
+                    && ((m.status == ML_STATUS_OK && m.chunks_total.is_none())
+                        || m.status == ML_STATUS_EMPTY)
+            })
+    }
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(64);
@@ -247,13 +271,52 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// content is a verdict, not an error). This is now a thin wrapper: read the
 /// file bytes, then hand them to `verdict_bytes` (the content-in-hand core).
 pub fn verdict(path: &Path, bundle: &Bundle) -> Result<Verdict> {
-    let bytes =
-        std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    let file_name = path
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.display().to_string());
-    Ok(verdict_bytes(&bytes, &file_name, bundle))
+    verdict_path(path, bundle, false)
+}
+
+/// Path channels inspect all data streams and attach ML from the SAME snapshot
+/// used for fingerprints. Never reopen a file separately for the two signals.
+pub fn verdict_with_ml(path: &Path, bundle: &Bundle) -> Result<Verdict> {
+    verdict_path(path, bundle, true)
+}
+
+fn verdict_path(path: &Path, bundle: &Bundle, with_ml: bool) -> Result<Verdict> {
+    let streams = super::streams::paths(path)?;
+    let mut result: Option<Verdict> = None;
+    let mut remaining = super::extract::MAX_BUFFER_BYTES;
+    let mut complete = true;
+    let mut ml_complete = true;
+    for stream in streams {
+        let (bytes, full) = super::streams::read(&stream, remaining)
+            .with_context(|| format!("reading {}", stream.display()))?;
+        remaining = remaining.saturating_sub(bytes.len());
+        let name = stream.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut v = verdict_bytes(&bytes, &name, bundle);
+        if with_ml { v.ml = super::decide::ml_for_bytes(&bytes, &name); }
+        complete &= full && matches!(v.extraction, Extraction::Ok { .. });
+        ml_complete &= v.inspection_complete();
+        if let Some(base) = result.as_mut() {
+            // A sensitive stream must not disappear behind a benign carrier.
+            for hit in v.idm {
+                if let Some(old) = base.idm.iter_mut().find(|h| h.version_id == hit.version_id) {
+                    if hit.containment > old.containment || hit.coverage > old.coverage { *old = hit; }
+                } else { base.idm.push(hit); }
+            }
+            base.edm.extend(v.edm);
+            if let Some(ml) = v.ml {
+                if base.ml.as_ref().is_none_or(|old| (ml.sensitive && !old.sensitive)
+                    || (!old.sensitive && ml.confidence > old.confidence)) { base.ml = Some(ml); }
+            }
+        } else { result = Some(v); }
+    }
+    let mut result = result.expect("default stream always included");
+    if let Some(ml) = result.ml.as_mut() {
+        if !ml_complete { ml.content_complete = Some(false); }
+    }
+    if !complete && matches!(result.extraction, Extraction::Ok { .. }) {
+        result.extraction = Extraction::Incomplete { format: "streams".into(), reason: "inspection-incomplete".into() };
+    }
+    Ok(result)
 }
 
 /// Score already-in-memory file content against a verified bundle. This is the
@@ -286,7 +349,8 @@ pub fn verdict_bytes(content: &[u8], filename: &str, bundle: &Bundle) -> Verdict
     Verdict {
         file_name,
         file_sha256,
-        extraction: Extraction::Ok { format: extracted.format },
+        extraction: if extracted.complete { Extraction::Ok { format: extracted.format } }
+            else { Extraction::Incomplete { format: extracted.format, reason: "inspection-incomplete".into() } },
         idm,
         edm,
         ml: None,
@@ -375,14 +439,7 @@ fn match_text(text: &str, bundle: &Bundle) -> (Vec<IdmMatch>, Vec<EdmSourceHit>)
 /// a `Verdict` directly. `file_name` is left empty; the channel supplies a
 /// label. NEVER pass or store the text anywhere but the fingerprint math.
 pub fn verdict_text(text: &str, bundle: &Bundle) -> Verdict {
-    let file_sha256 = sha256_hex(text.as_bytes());
-    let (idm, edm) = match_text(text, bundle);
-    Verdict {
-        file_name: String::new(),
-        file_sha256,
-        extraction: Extraction::Ok { format: "text".into() },
-        idm,
-        edm,
-        ml: None,
-    }
+    let mut verdict = verdict_bytes(text.as_bytes(), "clipboard.txt", bundle);
+    verdict.file_name.clear();
+    verdict
 }
