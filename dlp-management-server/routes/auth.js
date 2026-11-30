@@ -1,20 +1,13 @@
 const express = require('express');
 const crypto = require('crypto');
-const bcrypt = require('bcryptjs');
 const pool = require('../db/pool');
 const { audit } = require('../lib/audit');
+const { verifyCredentials } = require('../lib/credentials');
 const { requireAuth, hashToken, SESSION_COOKIE } = require('../middleware/auth');
 
 const router = express.Router();
 
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12h absolute lifetime
-const MAX_FAILED_ATTEMPTS = 5;
-const LOCKOUT_MINUTES = 15;
-
-// Compared against when the email is unknown, so response timing does not
-// reveal whether an account exists.
-const DUMMY_HASH = bcrypt.hashSync(crypto.randomBytes(16).toString('hex'), 12);
-
 // POST /api/auth/login  { email, password }
 router.post('/login', async (req, res, next) => {
   try {
@@ -24,58 +17,11 @@ router.post('/login', async (req, res, next) => {
       return res.status(400).json({ error: 'email and password required' });
     }
 
-    const { rows } = await pool.query(
-      `select id, email, pw_hash, disabled, failed_attempts, locked_until
-         from admin_users where email = $1`,
-      [email]
-    );
-    const user = rows[0];
+    const result = await verifyCredentials(email, password, { ip: req.ip });
+    if (!result.user) return res.status(401).json({ error: 'invalid credentials' });
+    const user = result.user;
 
-    // One generic failure message for every rejection reason — do not leak
-    // whether the account exists, is disabled, or is locked.
-    const reject = async (reason) => {
-      await audit(email, 'auth.login_failed', null, { reason, ip: req.ip });
-      return res.status(401).json({ error: 'invalid credentials' });
-    };
-
-    if (!user) {
-      await bcrypt.compare(password, DUMMY_HASH); // equalize timing
-      return reject('unknown_email');
-    }
-    if (user.disabled) return reject('account_disabled');
-    if (user.locked_until && new Date(user.locked_until) > new Date()) {
-      return reject('account_locked');
-    }
-
-    const ok = await bcrypt.compare(password, user.pw_hash);
-    if (!ok) {
-      const attempts = user.failed_attempts + 1;
-      if (attempts >= MAX_FAILED_ATTEMPTS) {
-        await pool.query(
-          `update admin_users set failed_attempts = 0,
-                  locked_until = now() + make_interval(mins => $2)
-            where id = $1`,
-          [user.id, LOCKOUT_MINUTES]
-        );
-        await audit(email, 'auth.lockout', null, {
-          after_attempts: attempts,
-          minutes: LOCKOUT_MINUTES,
-          ip: req.ip,
-        });
-      } else {
-        await pool.query(
-          'update admin_users set failed_attempts = $2 where id = $1',
-          [user.id, attempts]
-        );
-      }
-      return reject('wrong_password');
-    }
-
-    // Success: reset counters, mint session.
-    await pool.query(
-      'update admin_users set failed_attempts = 0, locked_until = null where id = $1',
-      [user.id]
-    );
+    // Success: mint session.
     const token = crypto.randomBytes(32).toString('base64url');
     const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
     await pool.query(

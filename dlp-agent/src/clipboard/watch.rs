@@ -28,6 +28,40 @@ pub fn sequence_number() -> u32 {
     0
 }
 
+/// Pauses between re-reads of a snapshot that could not be read (~0.8 s in all).
+const SETTLE_DELAYS_MS: [u64; 6] = [10, 25, 50, 100, 200, 400];
+
+/// Read the snapshot for clipboard sequence `seq`, re-reading while it could
+/// not be read. At WM_CLIPBOARDUPDATE time the source app (Explorer's OLE
+/// clipboard, Notepad's WinRT one) may still be finishing its publication, and
+/// `GetClipboardData` then returns NULL for data that is readable moments later;
+/// another listener may also hold the clipboard open. Treating that first NULL
+/// as "uninspectable" made `fail_block` clear every such copy, harmless or not.
+///
+/// The clipboard is closed between attempts so the source can finish. Stops as
+/// soon as the read succeeds, or when the sequence moves on (a newer update is
+/// queued and will be inspected on its own). A snapshot still unreadable after
+/// the last attempt is returned as is, and `fail_block` applies to it.
+pub fn read_settled(
+    seq: u32,
+    mut read: impl FnMut() -> ClipboardPayload,
+    mut current_seq: impl FnMut() -> u32,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> ClipboardPayload {
+    let mut payload = read();
+    for ms in SETTLE_DELAYS_MS {
+        if !payload.has_read_failure() || current_seq() != seq {
+            break;
+        }
+        sleep(std::time::Duration::from_millis(ms));
+        if current_seq() != seq {
+            break;
+        }
+        payload = read();
+    }
+    payload
+}
+
 /// Read + classify the current clipboard into a `ClipboardPayload`, preferring
 /// the most inspectable format present (files > text > html/rtf > image). A
 /// clipboard locked by another process is retried a few times, then reported as
@@ -75,11 +109,10 @@ pub fn read_snapshot() -> ClipboardPayload {
         if fmt != 0 && available(fmt) {
             match read_global(fmt) {
                 Some(bytes) => {
-                    let raw = String::from_utf8_lossy(&bytes);
-                    let visible = if html { formats::strip_html(&raw) } else { formats::strip_rtf(&raw) };
+                    let (visible, raw) = formats::rich_text_views(&bytes, html);
                     payloads.push(ClipboardPayload::Text(visible));
                     // Inspect attributes/encoded payloads as well as visible text.
-                    payloads.push(ClipboardPayload::Text(raw.trim_end_matches('\0').into()));
+                    payloads.push(ClipboardPayload::Text(raw));
                 }
                 None => payloads.push(ClipboardPayload::Uninspected("rich-format-unavailable".into())),
             }
@@ -218,4 +251,63 @@ where
     F: FnMut(),
 {
     anyhow::bail!("clipboard listener is only available on Windows")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::time::Duration;
+
+    fn failed() -> ClipboardPayload {
+        ClipboardPayload::Formats(vec![ClipboardPayload::Uninspected("text-unavailable".into())])
+    }
+    fn text() -> ClipboardPayload {
+        ClipboardPayload::Formats(vec![ClipboardPayload::Text("hello".into())])
+    }
+
+    /// Feed `reads` in order; returns the settled payload, read count, total sleep.
+    fn settle(reads: Vec<ClipboardPayload>, seqs: Vec<u32>) -> (ClipboardPayload, usize, Duration) {
+        let reads = RefCell::new(reads.into_iter());
+        let count = Cell::new(0);
+        let seqs = RefCell::new(seqs.into_iter());
+        let slept = Cell::new(Duration::ZERO);
+        let out = read_settled(
+            7,
+            || { count.set(count.get() + 1); reads.borrow_mut().next().unwrap_or_else(failed) },
+            || seqs.borrow_mut().next().unwrap_or(7),
+            |d| slept.set(slept.get() + d),
+        );
+        (out, count.get(), slept.get())
+    }
+
+    #[test]
+    fn readable_snapshot_is_read_once() {
+        let (out, reads, slept) = settle(vec![text()], vec![]);
+        assert_eq!(out, text());
+        assert_eq!((reads, slept), (1, Duration::ZERO));
+    }
+
+    #[test]
+    fn transient_null_is_re_read_until_it_succeeds() {
+        let (out, reads, _) = settle(vec![failed(), failed(), text()], vec![]);
+        assert_eq!(out, text(), "the copy is judged on its content, not on the first NULL");
+        assert_eq!(reads, 3);
+    }
+
+    #[test]
+    fn persistent_failure_is_returned_after_the_bounded_budget() {
+        let (out, reads, slept) = settle(vec![], vec![]);
+        assert!(out.has_read_failure(), "still unreadable → fail_block decides, fail secure");
+        assert_eq!(reads, 1 + SETTLE_DELAYS_MS.len());
+        assert_eq!(slept, Duration::from_millis(SETTLE_DELAYS_MS.iter().sum()));
+    }
+
+    #[test]
+    fn a_newer_copy_stops_the_retry() {
+        // Sequence moves on while we wait: the queued update inspects the new copy.
+        let (out, reads, _) = settle(vec![failed(), text()], vec![7, 8]);
+        assert!(out.has_read_failure());
+        assert_eq!(reads, 1, "never reads the newer copy under the old sequence");
+    }
 }

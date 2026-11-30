@@ -257,6 +257,12 @@ async function requireKnownAgent(req, res, actor) {
   return agent;
 }
 
+// --- "Mark as sensitive" from an endpoint (see agent/endpointMark.js) -------
+require('./endpointMark').register(app, {
+  requireKnownAgent,
+  rawBody: require('../lib/rawBody'),
+});
+
 // --- GET /agent/index ---------------------------------------------------
 // Streams the latest signed index bundle. The bundle is signed by the CA
 // (the agent verifies with its pinned ca.pem before loading), so transport

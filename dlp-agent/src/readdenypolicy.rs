@@ -117,6 +117,8 @@ impl Config {
         // process in an RDP session into the untrusted set (strict / token model),
         // so their sensitive reads are denied and any copy-out fails at the source.
         merged.kguard.deny_remote_sessions = p.deny_remote_sessions;
+        // The driver mode itself, pushed live on the scanner connection (no reboot).
+        merged.kguard.read_deny_mode = Some(p.driver_mode());
         merged.kguard.bluetooth_mode = p.bluetooth_mode;
         merged
     }
@@ -145,8 +147,9 @@ pub fn apply_to_driver(p: &ReadDenyPolicy) {
 #[cfg(not(windows))]
 pub fn apply_to_driver(_p: &ReadDenyPolicy) {}
 
-/// Write the driver's read-deny registry DWORDs (read at driver load; the running
-/// mode is also set live via the config message). Replaces the manual `reg add`.
+/// Write the driver's read-deny registry DWORDs. The driver reads them at load, so
+/// the first reads of a boot are protected before the agent runs; while the agent
+/// is connected the guard sets the running mode live (`kguard::send_read_policy`).
 #[cfg(windows)]
 fn write_driver_knobs(mode: u32, fail_block: bool, bluetooth_mode: u32, allowlist: bool) {
     use windows::core::w;

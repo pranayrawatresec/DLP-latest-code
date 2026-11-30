@@ -273,19 +273,25 @@ pub fn compute_reader_snapshot(
     // Keep the legacy restricted-PID representation for blocklist compatibility;
     // a missing PID never authorizes a read in the driver's allowlist mode.
     if allow.is_empty() {
+        static LAST_EMPTY_WARN: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        let warn_now = log_due(&LAST_EMPTY_WARN, std::time::Duration::from_secs(60));
         if central {
-            tracing::warn!(
-                "read-deny CENTRAL authority with an EMPTY sanctioned-reader list — every \
-                 non-agent process is treated as untrusted (fail-secure lockdown); add the apps \
-                 that must read sensitive files to the console allowlist to relax this"
-            );
+            if warn_now {
+                tracing::warn!(
+                    "read-deny CENTRAL authority with an EMPTY sanctioned-reader list — every \
+                     non-agent process is treated as untrusted (fail-secure lockdown); add the apps \
+                     that must read sensitive files to the console allowlist to relax this"
+                );
+            }
             // fall through: with no rule to sanction anything, the loop below marks
             // every identifiable process untrusted.
         } else {
-            tracing::warn!(
-                "read-deny allowlist posture with an EMPTY sanctioned-reader list — no \
-                 application receives a read grant; configure the required application identities"
-            );
+            if warn_now {
+                tracing::warn!(
+                    "read-deny allowlist posture with an EMPTY sanctioned-reader list — no \
+                     application receives a read grant; configure the required application identities"
+                );
+            }
             return Some(ReaderSnapshot { restricted: Vec::new(), grants: Vec::new() });
         }
     }
@@ -338,10 +344,14 @@ pub fn compute_reader_snapshot(
     };
 
     let mut unidentifiable: u32 = 0;
+    let mut live: HashSet<(u32, u64)> = HashSet::new();
     // Every process that is NOT sanctioned → untrusted (deny-by-default).
     for (pid, image, created) in processes {
         if skip(pid) {
             continue;
+        }
+        if created != 0 {
+            live.insert((pid, created));
         }
         // Could not resolve the image path. Under an ALLOWLIST posture an
         // unidentifiable process is, by definition, not sanctioned. When the guard
@@ -381,7 +391,7 @@ pub fn compute_reader_snapshot(
         let need_signer = deny.iter().any(|r| r.needs_publisher() && r.could_match_image(&image))
             || (!cheap_allowed && allow.iter().any(|r| r.needs_publisher() && r.could_match_image(&image)));
         let publisher = if need_signer {
-            signers_this_scan.entry(image.clone()).or_insert_with(|| cached_publisher(&image)).clone()
+            publisher_for_incarnation(pid, created, &image, &mut signers_this_scan)
         } else { None };
 
         // Publisher deny-override.
@@ -422,13 +432,22 @@ pub fn compute_reader_snapshot(
     // is already restricted before any scan approves it. (If a site allowlists a remote tool
     // or VM host, that is an explicit trust decision — don't.)
 
+    if let Ok(mut memo) = publisher_memo().lock() {
+        memo.retain_live(&live);
+    }
+
     if unidentifiable > 0 {
-        tracing::warn!(
-            count = unidentifiable,
-            elevated,
-            "processes the guard could not identify this cycle (treated as untrusted when \
-             elevated; not enforced when non-elevated — run as the LocalSystem service)"
-        );
+        static LAST_WARN: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        // The grant cycle runs every few hundred milliseconds; repeat this at most
+        // once a minute (the condition itself is unchanged and still enforced).
+        if log_due(&LAST_WARN, std::time::Duration::from_secs(60)) {
+            tracing::warn!(
+                count = unidentifiable,
+                elevated,
+                "processes the guard could not identify this cycle (treated as untrusted when \
+                 elevated; not enforced when non-elevated — run as the LocalSystem service)"
+            );
+        }
     }
 
     Some(ReaderSnapshot { restricted: set.into_iter().collect(), grants })
@@ -669,6 +688,118 @@ fn cached_publisher(image_path: &str) -> Option<String> {
         publisher
     } else {
         None
+    }
+}
+
+/// How long a *failed* publisher lookup (`None`: unsigned, unverifiable, or a
+/// transient read error) is remembered for one process before the image is
+/// examined again. A successful lookup is remembered for the process's life.
+#[cfg(any(windows, test))]
+const PUBLISHER_NEGATIVE_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Memo of Authenticode publisher results, keyed by process **incarnation**
+/// `(pid, creation time)`.
+///
+/// Why per incarnation: the grant refresh used to read and SHA-256 the complete
+/// image of every running process on every cycle (about 2.4 s in total on a
+/// busy desktop), which stretched the interval before a newly started trusted
+/// program was granted. A running image is mapped by the OS and cannot be
+/// rewritten in place, and a *new* process always gets a new creation time, so
+/// the digest-bound check in [`cached_publisher`] only needs to run when an
+/// incarnation is first seen. This stores the publisher only — never a
+/// trust verdict — so allow/deny rule changes still apply on the very next
+/// cycle. Entries for exited processes are dropped by [`Self::retain_live`].
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct PublisherMemo {
+    entries: std::collections::HashMap<(u32, u64), MemoEntry>,
+}
+
+#[cfg(any(windows, test))]
+struct MemoEntry {
+    image: String,
+    publisher: Option<String>,
+    at: std::time::Instant,
+}
+
+#[cfg(any(windows, test))]
+impl PublisherMemo {
+    /// `Some(result)` when a still-valid result exists for this incarnation and
+    /// image; `None` when the image must be examined.
+    fn lookup(&self, pid: u32, created: u64, image: &str, now: std::time::Instant) -> Option<Option<String>> {
+        let entry = self.entries.get(&(pid, created))?;
+        if !entry.image.eq_ignore_ascii_case(image) {
+            return None;
+        }
+        if entry.publisher.is_none() && now.saturating_duration_since(entry.at) >= PUBLISHER_NEGATIVE_TTL {
+            return None;
+        }
+        Some(entry.publisher.clone())
+    }
+
+    fn insert(&mut self, pid: u32, created: u64, image: &str, publisher: Option<String>, now: std::time::Instant) {
+        self.entries.insert((pid, created), MemoEntry { image: image.to_string(), publisher, at: now });
+    }
+
+    /// Forget every incarnation that is no longer running. Bounds the memo by
+    /// the number of live processes.
+    fn retain_live(&mut self, live: &std::collections::HashSet<(u32, u64)>) {
+        self.entries.retain(|key, _| live.contains(key));
+    }
+}
+
+#[cfg(windows)]
+fn publisher_memo() -> &'static std::sync::Mutex<PublisherMemo> {
+    static MEMO: std::sync::OnceLock<std::sync::Mutex<PublisherMemo>> = std::sync::OnceLock::new();
+    MEMO.get_or_init(Default::default)
+}
+
+/// Publisher of `image` for the process incarnation `(pid, created)`. Consults
+/// the per-incarnation memo first, then the per-scan map, then the digest-bound
+/// [`cached_publisher`]. `created == 0` (creation time unreadable) is never
+/// memoised, so such a process is examined afresh every cycle as before.
+#[cfg(windows)]
+fn publisher_for_incarnation(
+    pid: u32,
+    created: u64,
+    image: &str,
+    this_scan: &mut std::collections::HashMap<String, Option<String>>,
+) -> Option<String> {
+    let now = std::time::Instant::now();
+    if created != 0 {
+        if let Ok(memo) = publisher_memo().lock() {
+            if let Some(hit) = memo.lookup(pid, created, image, now) {
+                return hit;
+            }
+        }
+    }
+    let publisher = this_scan
+        .entry(image.to_string())
+        .or_insert_with(|| cached_publisher(image))
+        .clone();
+    if created != 0 {
+        if let Ok(mut memo) = publisher_memo().lock() {
+            memo.insert(pid, created, image, publisher.clone(), now);
+        }
+    }
+    publisher
+}
+
+/// True at most once per `every` for a given `slot`. Used to keep warnings that
+/// repeat on every grant cycle from flooding the log.
+#[cfg(windows)]
+pub(crate) fn log_due(slot: &'static std::sync::Mutex<Option<std::time::Instant>>, every: std::time::Duration) -> bool {
+    let now = std::time::Instant::now();
+    match slot.lock() {
+        Ok(mut last) => {
+            if last.map_or(true, |t| now.saturating_duration_since(t) >= every) {
+                *last = Some(now);
+                true
+            } else {
+                false
+            }
+        }
+        Err(_) => true,
     }
 }
 
@@ -1135,6 +1266,68 @@ fn pids_with_public_connection() -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod publisher_memo {
+        use super::super::{PublisherMemo, PUBLISHER_NEGATIVE_TTL};
+        use std::collections::HashSet;
+        use std::time::{Duration, Instant};
+
+        const IMG: &str = r"C:\Program Files\App\app.exe";
+
+        #[test]
+        fn a_publisher_is_remembered_for_the_life_of_the_process() {
+            let t0 = Instant::now();
+            let mut memo = PublisherMemo::default();
+            memo.insert(10, 111, IMG, Some("Microsoft Corporation".into()), t0);
+            let much_later = t0 + Duration::from_secs(86_400);
+            assert_eq!(memo.lookup(10, 111, IMG, much_later), Some(Some("Microsoft Corporation".to_string())));
+        }
+
+        #[test]
+        fn a_reused_pid_with_a_new_creation_time_is_never_trusted_from_the_memo() {
+            let t0 = Instant::now();
+            let mut memo = PublisherMemo::default();
+            memo.insert(10, 111, IMG, Some("Microsoft Corporation".into()), t0);
+            assert_eq!(memo.lookup(10, 222, IMG, t0), None);
+        }
+
+        #[test]
+        fn a_different_image_path_for_the_same_incarnation_is_re_examined() {
+            let t0 = Instant::now();
+            let mut memo = PublisherMemo::default();
+            memo.insert(10, 111, IMG, Some("Microsoft Corporation".into()), t0);
+            assert_eq!(memo.lookup(10, 111, r"C:\Users\x\evil.exe", t0), None);
+        }
+
+        #[test]
+        fn image_paths_compare_case_insensitively() {
+            let t0 = Instant::now();
+            let mut memo = PublisherMemo::default();
+            memo.insert(10, 111, IMG, Some("P".into()), t0);
+            assert_eq!(memo.lookup(10, 111, &IMG.to_ascii_uppercase(), t0), Some(Some("P".to_string())));
+        }
+
+        #[test]
+        fn a_failed_lookup_is_retried_after_the_negative_ttl() {
+            let t0 = Instant::now();
+            let mut memo = PublisherMemo::default();
+            memo.insert(10, 111, IMG, None, t0);
+            assert_eq!(memo.lookup(10, 111, IMG, t0 + PUBLISHER_NEGATIVE_TTL - Duration::from_millis(1)), Some(None));
+            assert_eq!(memo.lookup(10, 111, IMG, t0 + PUBLISHER_NEGATIVE_TTL), None);
+        }
+
+        #[test]
+        fn exited_processes_are_dropped_and_live_ones_kept() {
+            let t0 = Instant::now();
+            let mut memo = PublisherMemo::default();
+            memo.insert(10, 111, IMG, Some("A".into()), t0);
+            memo.insert(11, 222, IMG, Some("B".into()), t0);
+            let live: HashSet<(u32, u64)> = [(11, 222)].into_iter().collect();
+            memo.retain_live(&live);
+            assert_eq!(memo.lookup(10, 111, IMG, t0), None);
+            assert_eq!(memo.lookup(11, 222, IMG, t0), Some(Some("B".to_string())));
+        }
+    }
 
     #[test]
     fn v4_locality() {

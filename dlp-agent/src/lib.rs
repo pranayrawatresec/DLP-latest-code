@@ -21,6 +21,7 @@ pub mod detect;
 pub mod exfil;
 pub mod bluetooth;
 pub mod livebundle;
+pub mod markfile;
 pub mod netfilter;
 pub mod notify;
 pub mod storage;

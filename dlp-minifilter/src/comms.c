@@ -622,6 +622,37 @@ DlpPortMessage(_In_opt_ PVOID PortCookie,
         return status;
     }
 
+    /* Read-deny mode + fail behaviour, sent by the scanner on every connect and
+     * reconnect. Replaces the registry values read at DriverEntry, so a console
+     * change needs no reboot. A change bumps the content epoch: verdicts cached
+     * under the old fail behaviour (UNKNOWN -> deny/allow) are re-decided. */
+    if (version == DLP_READ_POLICY_VERSION) {
+        DLP_READ_POLICY policy;
+        if (PortCookie != DLP_CONN_SCAN || InputBufferLength != sizeof(policy)) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        __try {
+            ProbeForRead(InputBuffer, sizeof(policy), __alignof(ULONG));
+            RtlCopyMemory(&policy, InputBuffer, sizeof(policy));
+        } __except (DlpConfigExceptionFilter(GetExceptionCode())) {
+            return STATUS_INVALID_USER_BUFFER;
+        }
+        if (!DlpReadPolicyValid(&policy)) {
+            return STATUS_REVISION_MISMATCH;
+        }
+        /* Serialise with the other policy publishers (Epoch, CaptureLock rule). */
+        KeEnterCriticalRegion(); ExAcquirePushLockExclusive(&gDlpData.CaptureLock);
+        {
+            LONG oldMode = InterlockedExchange((volatile LONG *)&gDlpData.ExfilReadBlockEnabled, (LONG)policy.Mode);
+            LONG oldFail = InterlockedExchange((volatile LONG *)&gDlpData.ExfilReadFailBlock, (LONG)policy.FailBlock);
+            if (oldMode != (LONG)policy.Mode || oldFail != (LONG)policy.FailBlock) {
+                InterlockedIncrement(&gDlpData.Epoch);
+            }
+        }
+        ExReleasePushLockExclusive(&gDlpData.CaptureLock); KeLeaveCriticalRegion();
+        return STATUS_SUCCESS;
+    }
+
     /* ---- DLP_DRAIN_VERSION (read-deny audit drain: kernel -> user reply) --- *
      * The guard pulls buffered cache-hit deny events. Snapshot + clear the ring
      * under its spinlock into a NonPaged copy (no user memory touched at raised

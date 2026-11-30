@@ -92,7 +92,9 @@ pub fn request(key: CacheKey, path: std::path::PathBuf, filename: String) {
         std::thread::Builder::new().name("dlp-full-fingerprints".into()).spawn(move || {
             crate::background::lower_priority();
             for (key, path, name) in rx {
-                if let Ok((bytes, true)) = super::streams::read(&path, 64 * 1024 * 1024) {
+                // Shared read: files held open for write (SQLite, logs) must still
+                // reach the cache; the digest check below rejects torn bytes.
+                if let Ok((bytes, true)) = super::streams::read_shared(&path, 64 * 1024 * 1024) {
                     if crate::ml::VerdictCache::key_for(&bytes) == key { classify(&bytes, &name, true); }
                 }
                 pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&key_for(key, &name));

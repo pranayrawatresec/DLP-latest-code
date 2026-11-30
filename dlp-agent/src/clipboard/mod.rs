@@ -116,6 +116,44 @@ fn verdict_incident(label: &str, verdict: Verdict, block: bool, channel: &str) -
     None
 }
 
+/// The incident as reported once enforcement ran. A decided block that did not
+/// clear the clipboard (monitor mode, a newer copy arrived, the clear failed) is
+/// reported — and toasted — as audited, never as a block that did not happen.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn as_applied(mut inc: UsbIncident, cleared: bool) -> UsbIncident {
+    if inc.action_taken == ActionTaken::Blocked && !cleared {
+        inc.action_taken = ActionTaken::Audited;
+    }
+    inc
+}
+
+/// Incident for a copy blocked because the clipboard could not be read at all
+/// (`note` says why, e.g. "text-unavailable"). It carries an Unreadable verdict
+/// so it is posted to the console like any other unreadable item; without it a
+/// fail-block clear would leave the user with a cleared clipboard and the
+/// reviewer with nothing.
+fn read_failure_incident(note: &str, channel: &str) -> UsbIncident {
+    UsbIncident {
+        kind: IncidentKind::UnreadableOnRemovable,
+        channel: channel.to_string(),
+        file_name: "(clipboard)".into(),
+        file_sha256: String::new(),
+        verdict: Some(Verdict {
+            file_name: "(clipboard)".into(),
+            file_sha256: String::new(),
+            extraction: detect::Extraction::Unreadable { reason: note.to_string() },
+            idm: Vec::new(),
+            edm: Vec::new(),
+            ml: None,
+        }),
+        device: clipboard_device(),
+        action_taken: ActionTaken::Blocked,
+        note: Some("clipboard-read-failed".into()),
+        key_id: None,
+        sealed_sha256: None,
+    }
+}
+
 /// Metadata-only incident for an uninspectable image copy (spec §1.4 edge 6).
 fn image_incident(block: bool, channel: &str) -> UsbIncident {
     UsbIncident {
@@ -265,8 +303,16 @@ pub fn inspect(
             ClipboardDecision { block, incidents: vec![image_incident(block, channel)] }
         }
         ClipboardPayload::Uninspected(note) => {
+            // Only a fail-block clear is reported; an audit-mode read failure
+            // changed nothing and stays a debug note.
+            if cfg.fail_block {
+                return ClipboardDecision {
+                    block: true,
+                    incidents: vec![read_failure_incident(note, channel)],
+                };
+            }
             tracing::debug!(note = %note, "clipboard payload uninspected — no incident");
-            ClipboardDecision { block: cfg.fail_block, incidents: Vec::new() }
+            ClipboardDecision { block: false, incidents: Vec::new() }
         }
     }
 }
@@ -324,22 +370,32 @@ where
             return; // our own clear re-fired the listener (spec §1.4 edge 4)
         }
 
-        let payload = watch::read_snapshot();
+        let payload = watch::read_settled(seq, watch::read_snapshot, watch::sequence_number, std::thread::sleep);
+        if payload.has_read_failure() {
+            if watch::sequence_number() != seq {
+                return; // superseded mid-read: the queued update for the newer copy decides
+            }
+            tracing::warn!(fail_block = cfg.clipboard.fail_block, "clipboard could not be read after retries");
+        }
         let bundle = live.current();
         let decision = inspect(&payload, bundle.as_deref(), &cfg.clipboard);
+        let mut cleared = false;
         if enforce && cfg.clipboard.enabled && decision.block && watch::sequence_number() == seq {
             let plan = enforce::plan(true, Some("Copy blocked by DLP policy".into()));
             match enforce::apply_for_sequence(&plan, mode, seq) {
                 Ok(enforce::ApplyOutcome::Executed(_)) => {
                     // Record the new sequence so we ignore our own echo.
                     guard.record_written(watch::sequence_number());
+                    cleared = true;
                 }
                 Ok(_) => {}
                 Err(e) => tracing::warn!(error = %e, "clipboard clear failed — degrading to audit"),
             }
         }
-        // Release the clipboard before a potentially slow incident sink.
-        for inc in decision.incidents { report(inc); }
+        // Release the clipboard before a potentially slow incident sink. The
+        // incident — and the toast the sink raises for a block — states what
+        // actually happened: "Blocked" only if the clipboard was cleared.
+        for inc in decision.incidents { report(as_applied(inc, cleared)); }
     };
 
     if let Err(e) = watch::run_listener(&mut on_update) {
@@ -511,9 +567,38 @@ mod tests {
     }
 
     #[test]
-    fn uninspected_payload_yields_nothing() {
+    fn unreadable_clipboard_in_audit_mode_yields_nothing() {
         let d = inspect(&ClipboardPayload::Uninspected("odd".into()), None, &cfg());
         assert!(!d.block);
         assert!(d.incidents.is_empty());
+    }
+
+    #[test]
+    fn unreadable_clipboard_fail_block_raises_a_posted_incident() {
+        let mut c = cfg();
+        c.fail_block = true;
+        let payload = ClipboardPayload::Formats(vec![
+            ClipboardPayload::Text("ok".into()),
+            ClipboardPayload::Uninspected("text-unavailable".into()),
+        ]);
+        let d = inspect(&payload, None, &c);
+        assert!(d.block);
+        let inc = d.incidents.iter().find(|i| i.note.as_deref() == Some("clipboard-read-failed"))
+            .expect("a fail-block clear must reach the console");
+        assert_eq!(inc.kind, IncidentKind::UnreadableOnRemovable);
+        assert_eq!(inc.action_taken, ActionTaken::Blocked);
+        assert_eq!(inc.channel, c.channel_label);
+        let v = inc.verdict.as_ref().expect("a verdict is what makes the incident postable");
+        assert_eq!(v.extraction, Extraction::Unreadable { reason: "text-unavailable".into() });
+    }
+
+    #[test]
+    fn a_block_that_did_not_clear_is_reported_as_audited() {
+        let blocked = read_failure_incident("clipboard-locked", "clipboard");
+        assert_eq!(as_applied(blocked.clone(), true).action_taken, ActionTaken::Blocked);
+        assert_eq!(as_applied(blocked, false).action_taken, ActionTaken::Audited,
+            "no toast or console claim for a clear that never happened");
+        let audited = verdict_incident("(clipboard text)", matching_verdict(), false, "clipboard").unwrap();
+        assert_eq!(as_applied(audited, true).action_taken, ActionTaken::Audited, "never upgraded");
     }
 }

@@ -7,7 +7,6 @@
 // Document CONTENT is never logged, never audited, never returned by these
 // routes — it goes straight into the encrypted blob store.
 const crypto = require('crypto');
-const path = require('path');
 const express = require('express');
 const pool = require('../db/pool');
 const { audit } = require('../lib/audit');
@@ -15,44 +14,14 @@ const { requireAuth } = require('../middleware/auth');
 const { requirePermission } = require('../lib/rbac');
 const { isUuid } = require('../lib/enrollmentTokens');
 const { putBlob } = require('../lib/blobStore');
+const { registerDocument } = require('../lib/protectedDocuments');
 const { FIELD_TYPES } = require('../lib/edm');
 
 const router = express.Router();
 router.use(requireAuth);
 
-// express.raw() does not exist in Express ~4.16 (added in 4.17) — collect the
-// raw document bytes ourselves, bounded. If an upstream parser (express.json)
-// already consumed the body, fall through: the handler's Buffer.isBuffer
-// check turns that into the same 400 as any other non-binary body.
 const MAX_DOCUMENT_BYTES = 100 * 1024 * 1024;
-function rawBody(req, res, next) {
-  if (req._body || req.readableEnded) return next();
-  const chunks = [];
-  let size = 0;
-  let done = false;
-  req.on('data', (chunk) => {
-    if (done) return;
-    size += chunk.length;
-    if (size > MAX_DOCUMENT_BYTES) {
-      done = true;
-      res.status(413).json({ error: 'document too large' });
-      req.destroy();
-      return;
-    }
-    chunks.push(chunk);
-  });
-  req.on('end', () => {
-    if (done) return;
-    done = true;
-    req.body = Buffer.concat(chunks);
-    next();
-  });
-  req.on('error', (err) => {
-    if (done) return;
-    done = true;
-    next(err);
-  });
-}
+const rawBody = require('../lib/rawBody')(MAX_DOCUMENT_BYTES);
 
 // POST /api/protected/collections  { name, classification, description? }
 router.post('/collections', requirePermission('protect:write'), async (req, res, next) => {
@@ -133,98 +102,20 @@ router.post(
         return res.status(400).json({ error: 'request body must be the raw document bytes' });
       }
 
-      // Keep only the basename — never trust client-supplied paths.
-      const rawFilename = req.get('x-filename') || '';
-      const originalFilename = rawFilename ? path.win32.basename(rawFilename.trim()) : null;
-      const mime = req.get('content-type') || null;
-
-      const collection = await pool.query('select id from protected_collections where id = $1', [
+      const registered = await registerDocument({
         collectionId,
-      ]);
-      if (collection.rows.length === 0) {
-        return res.status(404).json({ error: 'collection not found' });
-      }
-
-      // Encrypt-and-store first (blobStore has no transaction hook); a rollback
-      // below at worst orphans one blob file, never leaks plaintext.
-      const blob = await putBlob(req.body);
-
-      const client = await pool.connect();
-      let documentId;
-      let versionId;
-      let versionNo;
-      try {
-        await client.query('begin');
-        // Same title in the same collection = a new version of that document.
-        // Lock the document row so concurrent uploads cannot race version_no.
-        const existing = await client.query(
-          `select id from protected_documents
-            where collection_id = $1 and title = $2
-            for update`,
-          [collectionId, title]
-        );
-        if (existing.rows.length > 0) {
-          documentId = existing.rows[0].id;
-          const next = await client.query(
-            `select coalesce(max(version_no), 0) + 1 as version_no
-               from document_versions where document_id = $1`,
-            [documentId]
-          );
-          versionNo = next.rows[0].version_no;
-          await client.query(
-            `update protected_documents
-                set status = 'pending', failure_reason = null
-              where id = $1`,
-            [documentId]
-          );
-        } else {
-          const created = await client.query(
-            `insert into protected_documents (collection_id, title, status, created_by)
-             values ($1, $2, 'pending', $3)
-             returning id`,
-            [collectionId, title, req.user.id]
-          );
-          documentId = created.rows[0].id;
-          versionNo = 1;
-        }
-        const version = await client.query(
-          `insert into document_versions
-             (document_id, version_no, blob_ref, sha256, size_bytes, mime,
-              original_filename, registered_by)
-           values ($1, $2, $3, $4, $5, $6, $7, $8)
-           returning id`,
-          [
-            documentId,
-            versionNo,
-            blob.ref,
-            blob.sha256,
-            blob.sizeBytes,
-            mime,
-            originalFilename,
-            req.user.id,
-          ]
-        );
-        versionId = version.rows[0].id;
-        await client.query(
-          `insert into processing_jobs (kind, ref_id) values ('fingerprint_document', $1)`,
-          [versionId]
-        );
-        await client.query('commit');
-      } catch (err) {
-        await client.query('rollback').catch(() => {});
-        throw err;
-      } finally {
-        client.release();
-      }
-
-      // Audit records metadata only — never the document content.
-      await audit(req.user.email, 'protected_document.register', documentId, {
         title,
-        version: versionNo,
-        collectionId,
-        sizeBytes: blob.sizeBytes,
+        bytes: req.body,
+        filename: req.get('x-filename') || '',
+        mime: req.get('content-type') || null,
+        user: req.user,
       });
-      res.status(202).json({ documentId, versionId, status: 'pending' });
+      if (!registered) return res.status(404).json({ error: 'collection not found' });
+      res.status(202).json({
+        documentId: registered.documentId,
+        versionId: registered.versionId,
+        status: 'pending',
+      });
     } catch (err) {
       next(err);
     }

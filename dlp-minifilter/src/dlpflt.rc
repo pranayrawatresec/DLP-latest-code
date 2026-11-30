@@ -18,9 +18,9 @@
 
 #define DLP_VER_MAJOR       1
 #define DLP_VER_MINOR       0
-#define DLP_VER_BUILD       1
+#define DLP_VER_BUILD       2
 #define DLP_VER_REVISION    0
-#define DLP_VER_STR         "1.0.1.0"
+#define DLP_VER_STR         "1.0.2.0"
 
 VS_VERSION_INFO VERSIONINFO
  FILEVERSION    DLP_VER_MAJOR,DLP_VER_MINOR,DLP_VER_BUILD,DLP_VER_REVISION

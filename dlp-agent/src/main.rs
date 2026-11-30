@@ -24,7 +24,7 @@ mod service;
 // `crate::config` / `crate::storage`.
 use dlp_agent::{
     background, incident_dispatch, bluetooth, browser_host, capture, client, clipboard, clippolicy, config, crypto, decrypt, detect, exfil,
-    livebundle, ml, mlpolicy, netfilter, notify, readdenypolicy, remote, storage, supervise, trustdest,
+    livebundle, markfile, ml, mlpolicy, netfilter, notify, readdenypolicy, remote, storage, supervise, trustdest,
     trustedreaders, trustsync, usb, usersession,
 };
 
@@ -250,6 +250,8 @@ fn run() -> Result<()> {
         "scan" => cmd_scan(&cfg, &storage, &args)?,
         "classify" => cmd_classify(&cfg, &args)?,
         "ml-status" => cmd_ml_status(&cfg, &storage, &args)?,
+        "cleanup" => cmd_cleanup()?,
+        "mark-sensitive" => cmd_mark_sensitive(&args)?,
         "remote-status" => cmd_remote_status(&cfg, &storage, &args)?,
         "remote-plan" => cmd_remote_plan(&cfg, &args)?,
         "usb-monitor" => cmd_usb_monitor(&cfg, &storage, &args)?,
@@ -1029,6 +1031,45 @@ fn ml_cache_report(cfg: &Config) -> MlCacheReport {
 }
 
 /// Read the remote coordinator's metadata report without applying controls.
+/// Explorer right-click "Mark as sensitive": runs in the user's session.
+fn cmd_mark_sensitive(args: &[String]) -> Result<()> {
+    #[cfg(windows)]
+    {
+        anyhow::ensure!(args.len() == 1, "usage: mark-sensitive <file>");
+        markfile::win::run_helper(&args[0])
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = args;
+        anyhow::bail!("mark-sensitive requires Windows")
+    }
+}
+
+/// Uninstall support. Remote protection installs PERSISTENT network filters that
+/// outlive the agent process and the service, so removing the files alone would
+/// leave those tools blocked. Removes only that subsystem's scope; run it before
+/// deleting the install.
+fn cmd_cleanup() -> Result<()> {
+    #[cfg(windows)]
+    {
+        use netfilter::wfp::{persistent_installed_count, RuleLifetime, RuleSession};
+        let scope = remote::status::NETWORK_SCOPE;
+        let before = persistent_installed_count(scope)?;
+        if before == 0 {
+            // Opening a session would create the persistent provider and sublayer.
+            println!("no persistent network filters installed");
+            return Ok(());
+        }
+        let mut session = RuleSession::open(scope, RuleLifetime::Persistent)?;
+        session.clear()?;
+        anyhow::ensure!(session.verify(&[])?, "persistent network filters could not be confirmed removed");
+        println!("removed {before} persistent network filter(s)");
+    }
+    #[cfg(not(windows))]
+    println!("nothing to clean up on this platform");
+    Ok(())
+}
+
 fn cmd_remote_status(cfg: &Config, storage: &Storage, args: &[String]) -> Result<()> {
     anyhow::ensure!(args.iter().all(|a| a == "--json"), "usage: remote-status [--json]");
     let policy = checkin::load_remote_policy(cfg, storage)?;
@@ -2286,6 +2327,17 @@ fn run_endpoint(cfg: &Config, storage: &Storage, stop: Arc<std::sync::atomic::At
     tracing::info!(keyring_present, "run-endpoint: starting guard + sealer + check-in + resync");
 
     let mut handles = Vec::new();
+    #[cfg(windows)]
+    {
+        let mark_stop = stop.clone();
+        let mark_submit = markfile::ServiceSubmit {
+            server_url: base_cfg.server_url.clone(),
+            storage: Storage::new(base_cfg.state_dir.clone()),
+        };
+        handles.push(supervised_thread("mark-sensitive", stop.clone(), Duration::from_secs(5), move || {
+            markfile::win::run_pipe_server(&mark_submit, mark_stop.clone());
+        }));
+    }
     {
         let capture_sync_cfg=base_cfg.clone();let capture_sync_stop=stop.clone();
         handles.push(supervised_thread("capture-policy",stop.clone(),Duration::from_secs(3),move||{
@@ -3312,7 +3364,7 @@ fn extract_cert_pem(identity: &[u8]) -> Option<String> {
 }
 
 fn print_help() {
-    println!("dlp-agent <enroll|once|run|status|index-update|scan|classify|ml-status|usb-monitor|usb-guard|clipboard-monitor|net-monitor|browser-host|decrypt|run-endpoint|install-service|uninstall-service>");
+    println!("dlp-agent <enroll|once|run|status|cleanup|mark-sensitive|index-update|scan|classify|ml-status|usb-monitor|usb-guard|clipboard-monitor|net-monitor|browser-host|decrypt|run-endpoint|install-service|uninstall-service>");
     println!("  capture-status [--json]        Read service capture instrumentation and limitations");
     println!("  capture-plan [--json]          Validate protected folders without applying capture controls");
     println!("  capture-profile-create ...     Pin one fresh managed test session (LocalSystem only)");

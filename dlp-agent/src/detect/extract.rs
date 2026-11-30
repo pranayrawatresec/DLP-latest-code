@@ -743,6 +743,31 @@ mod bounds_tests {
         }
         writer.finish().unwrap().into_inner()
     }
+    /// A genuine PE header (MZ, e_lfanew=64, "PE\0\0") followed by a zip: what a
+    /// self-extracting archive or a deliberate polyglot looks like.
+    fn pe_then(archive: &[u8]) -> Vec<u8> {
+        let mut file = vec![0u8; 128];
+        file[0] = b'M'; file[1] = b'Z'; file[60] = 64;
+        file[64..68].copy_from_slice(b"PE\0\0");
+        file.extend_from_slice(archive);
+        file
+    }
+    /// Records what the extractor does with a PE-headed file under each name, so
+    /// a driver rule that spares PE files is judged against the real behaviour.
+    #[test]
+    fn pe_headed_polyglot_is_readable_only_under_a_container_name() {
+        let secret = b"CLASSIFIED PROGRAMME PLAN readable text inside the appended archive.";
+        let file = pe_then(&archive(&[("plan.txt", secret)]));
+        let mut readable = Vec::new();
+        for name in ["a.exe", "a.dll", "a.bin", "a.txt", "a.zip", "a.docx", "a.xlsx", "a.cab"] {
+            if let Ok(out) = extract_text(&file, name) {
+                if out.text.contains("CLASSIFIED PROGRAMME PLAN") { readable.push(name); }
+            }
+        }
+        eprintln!("PE-headed zip polyglot is READABLE under names: {readable:?}");
+        assert!(!readable.contains(&"a.exe") && !readable.contains(&"a.dll"),
+            "executable names must stay unreadable: {readable:?}");
+    }
     #[test]
     fn nested_archives_share_the_total_inflation_limit() {
         let body = b"This member contains readable text that must be classified within the total budget.";

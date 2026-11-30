@@ -76,6 +76,15 @@ pub const DLP_MAX_PATH_CHARS: usize = 512;
 /// `DLP_MAX_CONTENT` in `dlpflt.h` (4 MiB cap). Larger files are truncated to
 /// this by the driver, which sets `truncated = 1`.
 pub const DLP_MAX_CONTENT: usize = 4 * 1024 * 1024;
+/// How often the reader-grant table is recomputed and pushed to the driver. A
+/// trusted program that starts and reads a protected file is refused until its
+/// grant lands, so this bounds that window. It was 2 s plus a multi-second
+/// recompute; with per-process signature memoisation a cycle is cheap, so it is
+/// now 500 ms. Must be a multiple of 100 (the sleep granularity).
+const READER_PUSH_INTERVAL_MS: u64 = 500;
+/// The per-cycle "pushed untrusted-reader PID set" line is logged at INFO at most
+/// this often (DEBUG in between).
+const READER_PUSH_LOG_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 /// Verdict codes — must equal `DLP_VERDICT_*` in `dlpflt.h`.
 pub const DLP_VERDICT_ALLOW: u32 = 0;
 pub const DLP_VERDICT_BLOCK: u32 = 1;
@@ -935,9 +944,10 @@ where
     let mut port = connect()?;
 
     // Read-deny: run a background tracker that pushes the exfil-channel PID set so
-    // the driver's DlpPreRead can DENY sensitive reads by exfil processes. Only
-    // when [kguard] exfil_read_block is set; the driver still gates on its own
-    // ExfilReadBlockEnabled registry knob, so this is best-effort. Joined before
+    // the driver's DlpPreRead can DENY sensitive reads by exfil processes. Always
+    // started: the console can switch read-deny on live, and the tracker skips its
+    // enumeration while [kguard] exfil_read_block is off (the driver ignores reader
+    // sets then). It also re-applies a changed scan scope either way. Joined before
     // the port closes so the pusher never touches a closed handle. (This local
     // `pusher_stop` is distinct from the caller's `stop` shutdown signal.)
     let pusher_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -945,7 +955,7 @@ where
     // leave an overlapped receive idle on the old handle after driver reload;
     // waiting only for its event would never reconnect the scanner.
     let connection_lost = Arc::new(AtomicBool::new(false));
-    let pusher = if initial.kguard.exfil_read_block {
+    let pusher = {
         let pusher_stop = pusher_stop.clone();
         let connection_lost = connection_lost.clone();
         // The pusher reads the SHARED config each cycle so a live re-sync
@@ -954,14 +964,12 @@ where
         // The pusher opens its OWN push-only connection (below) — it never touches
         // this scanner handle, so FilterSendMessage cannot collide with the
         // scanner's FilterGetMessage.
-        Some(std::thread::spawn(move || {
+        std::thread::spawn(move || {
             exfil_push_loop(&pusher_stop, &pusher_cfg);
             if !pusher_stop.load(std::sync::atomic::Ordering::Acquire) {
                 connection_lost.store(true, std::sync::atomic::Ordering::Release);
             }
-        }))
-    } else {
-        None
+        })
     };
 
     let _ = storage; // identity/CA already consumed above; kept for symmetry
@@ -1015,9 +1023,7 @@ where
 
     // Stop + join the pusher (it uses its OWN connection, never `port`).
     pusher_stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    if let Some(h) = pusher {
-        let _ = h.join();
-    }
+    let _ = pusher.join();
     result
 }
 
@@ -1065,9 +1071,10 @@ fn exfil_push_loop(stop: &std::sync::atomic::AtomicBool, shared_cfg: &Arc<RwLock
     // running driver until the guard restarted or the box rebooted. Track the last
     // scope we pushed and re-send DLP_CONFIG on THIS connection (the driver accepts
     // config on any handle) whenever it changes, so a live re-sync applies within one
-    // ~2s cycle. `None` forces one send on the first cycle (idempotent with startup).
+    // push cycle (READER_PUSH_INTERVAL_MS). `None` forces one send on the first cycle (idempotent with startup).
     let mut last_scope: Option<(bool, Vec<String>)> = None;
     let mut last_readers = None;
+    let mut last_push_log: Option<std::time::Instant> = None;
     while !stop.load(Ordering::Relaxed) {
         // Re-snapshot each cycle so a live re-sync picks up posture / allowlist
         // changes. `blocklist` (default) is the UNCHANGED signature/behaviour set;
@@ -1091,6 +1098,20 @@ fn exfil_push_loop(stop: &std::sync::atomic::AtomicBool, shared_cfg: &Arc<RwLock
                 "re-applied read-deny scan scope to driver (runtime policy change)"
             );
             last_scope = Some(scope);
+        }
+
+        if !snap.kguard.exfil_read_block {
+            // Read-deny off: the driver ignores reader sets, so skip the costly
+            // enumeration. Forget the last reader policy, so switching read-deny
+            // on again revokes stale grants before the first fresh push.
+            last_readers = None;
+            for _ in 0..READER_PUSH_INTERVAL_MS / 100 {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            continue;
         }
 
         let allowlist = matches!(snap.kguard.exfil_posture, ExfilPosture::Allowlist);
@@ -1167,10 +1188,17 @@ fn exfil_push_loop(stop: &std::sync::atomic::AtomicBool, shared_cfg: &Arc<RwLock
             tracing::warn!(error = %e, "remote-session push failed — RDP read-deny may lag this cycle");
         }
 
-        tracing::info!(count = pids.len(), posture, remote_sessions = sessions.len(), "pushed untrusted-reader PID set to driver");
+        // The push runs several times a second; log it at INFO once per
+        // `READER_PUSH_LOG_EVERY` and at DEBUG otherwise.
+        if last_push_log.map_or(true, |t| t.elapsed() >= READER_PUSH_LOG_EVERY) {
+            last_push_log = Some(std::time::Instant::now());
+            tracing::info!(count = pids.len(), posture, remote_sessions = sessions.len(), "pushed untrusted-reader PID set to driver");
+        } else {
+            tracing::debug!(count = pids.len(), posture, remote_sessions = sessions.len(), "pushed untrusted-reader PID set to driver");
+        }
         tracing::debug!(posture, pids = ?pids, sessions = ?sessions, "untrusted-reader PID set (full list)");
-        // ~2s cadence, checking stop every 100ms so shutdown is prompt.
-        for _ in 0..20 {
+        // Checking stop every 100ms so shutdown is prompt.
+        for _ in 0..READER_PUSH_INTERVAL_MS / 100 {
             if stop.load(Ordering::Relaxed) {
                 break;
             }
@@ -1465,6 +1493,149 @@ fn message_loop<R>(
 where
     R: FnMut(UsbIncident),
 {
+    use std::sync::atomic::Ordering;
+
+    // Snapshot the EXACT mode sent, before issuing any overlapped receive. A
+    // subsequent live policy change then safely cancels/drains and reconnects.
+    let connected_bluetooth = snapshot_config(shared_cfg).kguard.bluetooth_mode;
+    send_bluetooth_policy(port, connected_bluetooth)?;
+    let connected_read_policy = snapshot_config(shared_cfg).kguard.read_policy();
+    let live_read_mode = send_read_policy(port, connected_read_policy);
+    let connected_capture = send_capture_config(port);
+    let stable_reads = negotiate_inspection_cache(port);
+    let _publication_binding = stable_reads.then(|| bind_read_publication(port));
+
+    // Read-deny mode the driver is running with: the one just sent, or (old
+    // driver / no console policy) the registry value it read at load. In MONITOR
+    // the driver classifies + reports but ALLOWS, so a read incident is a
+    // WOULD-block, not a real block — relabel below so the console distinguishes
+    // the two. A console mode change reconnects (see `connected_read_policy`).
+    let monitor = live_read_mode.unwrap_or_else(driver_read_deny_mode) == DLP_EXFILREAD_MONITOR;
+    if monitor {
+        tracing::info!(
+            "read-deny MONITOR mode — reporting would-block incidents without enforcing"
+        );
+    }
+    let connected_generation = content_generation(live);
+    detect::fullcache::set_bundle(live.reloads(), live.current());
+
+    // SCAN WORKERS. One serial receive loop meant a single slow scan (a 4 MiB
+    // extraction, a capture OBSERVE hold of up to 20 s) stalled every later
+    // request behind it until the driver's 500 ms reply timeout fired. Each worker
+    // owns its own receive buffer, event and OVERLAPPED and issues its own
+    // FilterGetMessage on the SAME connection; FltMgr hands each queued request
+    // to one waiting receiver. Decisions are unchanged — only the head-of-line
+    // blocking goes. Incidents are handed back over a channel so `report` (not
+    // `Send`) stays on this thread.
+    let ctl = ScanShared {
+        port: SendPort(port),
+        shared_cfg,
+        live,
+        health,
+        stop,
+        connection_lost,
+        connected_generation,
+        connected_bluetooth,
+        connected_read_policy,
+        connected_capture,
+        stable_reads,
+        monitor,
+        done: AtomicBool::new(false),
+        end: std::sync::Mutex::new(None),
+    };
+    let (tx, rx) = std::sync::mpsc::channel::<UsbIncident>();
+    let outcomes: Vec<Result<()>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..SCAN_WORKERS)
+            .map(|_| {
+                let tx = tx.clone();
+                let ctl = &ctl;
+                scope.spawn(move || {
+                    // Whatever ends this worker (return, error, panic) tells the
+                    // others to leave too, so none keeps a receive pending on a
+                    // connection the supervisor is about to close.
+                    struct Leave<'a, 'b>(&'a ScanShared<'b>);
+                    impl Drop for Leave<'_, '_> {
+                        fn drop(&mut self) { self.0.done.store(true, Ordering::Release); }
+                    }
+                    let _leave = Leave(ctl);
+                    scan_worker(ctl, tx)
+                })
+            })
+            .collect();
+        drop(tx);
+        while let Ok(incident) = rx.recv() {
+            report(incident);
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("kguard scan worker panicked"))))
+            .collect()
+    });
+    for outcome in outcomes {
+        outcome?;
+    }
+    let end = ctl.end.lock().map(|g| *g).unwrap_or(None).unwrap_or(LoopEnd::PortClosed);
+    if end == LoopEnd::Stopped {
+        tracing::info!("kguard stop signalled — ending message loop");
+    }
+    Ok(end)
+}
+
+/// Number of concurrent receivers on the scanner connection. Small on purpose:
+/// the goal is to stop one slow scan blocking quick ones, not raw throughput,
+/// and each worker holds a 4 MiB receive buffer.
+#[cfg(windows)]
+const SCAN_WORKERS: usize = 3;
+
+/// The port handle crosses threads; the kernel object it names is thread-safe
+/// and outlives every worker (the scope joins them before the caller closes it).
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+struct SendPort(windows::Win32::Foundation::HANDLE);
+#[cfg(windows)]
+unsafe impl Send for SendPort {}
+#[cfg(windows)]
+unsafe impl Sync for SendPort {}
+#[cfg(windows)]
+impl SendPort {
+    fn get(&self) -> windows::Win32::Foundation::HANDLE { self.0 }
+}
+
+/// State every scan worker shares for one connection.
+#[cfg(windows)]
+struct ScanShared<'a> {
+    port: SendPort,
+    shared_cfg: &'a Arc<RwLock<Config>>,
+    live: &'a crate::livebundle::LiveBundle,
+    health: Option<&'a Arc<SealerHealth>>,
+    stop: Option<&'a Arc<AtomicBool>>,
+    connection_lost: &'a AtomicBool,
+    connected_generation: (u64, String),
+    connected_bluetooth: crate::bluetooth::Mode,
+    connected_read_policy: Option<(u32, bool)>,
+    connected_capture: u64,
+    stable_reads: bool,
+    monitor: bool,
+    /// Set when any worker is leaving; the rest follow.
+    done: AtomicBool,
+    /// Why the connection ended (first reason wins).
+    end: std::sync::Mutex<Option<LoopEnd>>,
+}
+
+#[cfg(windows)]
+impl ScanShared<'_> {
+    /// Record the first reason the connection ends and tell every worker.
+    fn finish(&self, end: LoopEnd) -> LoopEnd {
+        let mut slot = self.end.lock().unwrap_or_else(|p| p.into_inner());
+        let first = *slot.get_or_insert(end);
+        self.done.store(true, std::sync::atomic::Ordering::Release);
+        first
+    }
+}
+
+/// One receive/score/reply loop. See the note at its call site in `message_loop`.
+#[cfg(windows)]
+fn scan_worker(ctl: &ScanShared<'_>, incidents: std::sync::mpsc::Sender<UsbIncident>) -> Result<()> {
     use std::mem::size_of;
     use std::sync::atomic::Ordering;
     use windows::core::PCWSTR;
@@ -1481,14 +1652,18 @@ where
         header: FILTER_REPLY_HEADER,
         reply: DlpScanReply,
     }
-
-    // Snapshot the EXACT mode sent, before issuing any overlapped receive. A
-    // subsequent live policy change then safely cancels/drains and reconnects.
-    let connected_bluetooth = snapshot_config(shared_cfg).kguard.bluetooth_mode;
-    send_bluetooth_policy(port, connected_bluetooth)?;
-    let connected_capture = send_capture_config(port);
-    let stable_reads = negotiate_inspection_cache(port);
-    let _publication_binding = stable_reads.then(|| bind_read_publication(port));
+    let port = ctl.port.get();
+    let shared_cfg = ctl.shared_cfg;
+    let live = ctl.live;
+    let health = ctl.health;
+    let stop = ctl.stop;
+    let connection_lost = ctl.connection_lost;
+    let connected_generation = &ctl.connected_generation;
+    let connected_bluetooth = ctl.connected_bluetooth;
+    let connected_read_policy = ctl.connected_read_policy;
+    let connected_capture = ctl.connected_capture;
+    let stable_reads = ctl.stable_reads;
+    let monitor = ctl.monitor;
 
     // Receive buffer sized for the filter-manager header + our fixed request
     // header + up to DLP_MAX_CONTENT (4 MiB) of trailing file content, since
@@ -1514,16 +1689,6 @@ where
     // wiped; zeroing this prefix before each receive clears all previous content.
     let mut content_hw: usize = 0;
 
-    // Read-deny mode (once, like the driver reads its knob at load). In MONITOR the
-    // driver classifies + reports but ALLOWS, so a read incident is a WOULD-block,
-    // not a real block — relabel below so the console distinguishes the two.
-    let monitor = driver_read_deny_mode() == DLP_EXFILREAD_MONITOR;
-    if monitor {
-        tracing::info!(
-            "read-deny MONITOR mode — reporting would-block incidents without enforcing"
-        );
-    }
-
     // The receive is OVERLAPPED so the loop can wake without a message: a
     // `FilterGetMessage` that simply blocked could not notice a stop request or
     // an index change until the driver next up-called — and a document the
@@ -1546,21 +1711,25 @@ where
             GetOverlappedResult(port, ovl, &mut n, true).ok().map(|_| n as usize)
         }
     };
-    let connected_generation = content_generation(live);
-    detect::fullcache::set_bundle(live.reloads(), live.current());
     let wants_to_leave = || -> Option<LoopEnd> {
+        // Another worker already decided why the connection ends: follow it.
+        if ctl.done.load(Ordering::Acquire) {
+            let slot = ctl.end.lock().unwrap_or_else(|p| p.into_inner());
+            return Some(slot.unwrap_or(LoopEnd::PortClosed));
+        }
         if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
-            return Some(LoopEnd::Stopped);
+            return Some(ctl.finish(LoopEnd::Stopped));
         }
         if connection_lost.load(Ordering::Acquire) {
             tracing::warn!("reader push connection ended; reconnecting the scanner");
-            return Some(LoopEnd::PortClosed);
+            return Some(ctl.finish(LoopEnd::PortClosed));
         }
-        if content_generation(live) != connected_generation
+        if content_generation(live) != *connected_generation
             || snapshot_config(shared_cfg).kguard.bluetooth_mode != connected_bluetooth
+            || snapshot_config(shared_cfg).kguard.read_policy() != connected_read_policy
             || dlp_agent::capture::revision() != connected_capture
         {
-            return Some(LoopEnd::ContentChanged);
+            return Some(ctl.finish(LoopEnd::ContentChanged));
         }
         None
     };
@@ -1702,10 +1871,11 @@ where
         let (block_opt, mut incident, reply_override) = if !valid_frame {
             (None, None, Some(DLP_VERDICT_NOVERDICT))
         } else if wire_reason == dlp_agent::capture::OBSERVE_REASON {
+            let hold_started = std::time::Instant::now();
             match dlp_agent::capture::authorize_sensitive_reader(req.process_id, &|| dlp_agent::notify::on_capture_wait(&cfg.notify)) {
                 Ok(()) => (Some(false), None, Some(DLP_VERDICT_ALLOW)),
                 Err(error) => {
-                    tracing::warn!(error=format_args!("{error:#}"),"sensitive reader capture protection is unverified; protected read must fail closed in Enforce");
+                    tracing::warn!(elapsed_ms = hold_started.elapsed().as_millis() as u64, error=format_args!("{error:#}"),"sensitive reader capture protection is unverified; protected read must fail closed in Enforce");
                     (None, None, Some(DLP_VERDICT_PENDING))
                 }
             }
@@ -1786,7 +1956,7 @@ where
         // The endpoint sink only hands audit metadata to its bounded spooler.
         // Reply first; neither HTTP nor disk persistence runs on this loop.
         if let Some(inc) = incident {
-            report(inc);
+            let _ = incidents.send(inc);
         }
     };
 
@@ -1795,10 +1965,59 @@ where
     unsafe {
         let _ = CloseHandle(event);
     }
-    if end == LoopEnd::Stopped {
-        tracing::info!("kguard stop signalled — ending message loop");
+    ctl.finish(end);
+    Ok(())
+}
+
+/// `DLP_READ_POLICY` (dlp-minifilter/src/read_policy.h): the read-deny mode and
+/// fail behaviour, applied by the running driver without a reboot.
+pub const DLP_READ_POLICY_VERSION: u32 = 0x5070_6c44; // "DlpP"
+pub const DLP_READ_POLICY_PROTOCOL: u32 = 1;
+
+/// Wire mirror of `DLP_READ_POLICY`. Size-locked to 16 bytes in the tests.
+#[repr(C)]
+pub struct ReadPolicyMessage {
+    pub version: u32,
+    pub protocol: u32,
+    pub mode: u32,
+    pub fail_block: u32,
+}
+
+impl ReadPolicyMessage {
+    pub fn new(mode: u32, fail_block: bool) -> Self {
+        ReadPolicyMessage {
+            version: DLP_READ_POLICY_VERSION,
+            protocol: DLP_READ_POLICY_PROTOCOL,
+            mode,
+            fail_block: fail_block as u32,
+        }
     }
-    Ok(end)
+}
+
+/// Set the running driver's read-deny mode + fail behaviour on the scanner
+/// connection. Returns the mode now in force, or `None` when there is no console
+/// policy to send or the driver predates the message. An older driver still
+/// enforces the registry value it read at load, so that is a warning (the new
+/// mode applies after a restart), not a reason to stop scanning.
+#[cfg(windows)]
+fn send_read_policy(port: windows::Win32::Foundation::HANDLE, policy: Option<(u32, bool)>) -> Option<u32> {
+    use windows::Win32::Storage::InstallableFileSystems::FilterSendMessage;
+    let (mode, fail_block) = policy?;
+    let msg = ReadPolicyMessage::new(mode, fail_block);
+    match unsafe {
+        FilterSendMessage(port, &msg as *const _ as *const core::ffi::c_void,
+            core::mem::size_of_val(&msg) as u32, None, 0, &mut 0u32)
+    } {
+        Ok(()) => {
+            tracing::info!(mode, fail_block, "read-deny policy applied to the running driver");
+            Some(mode)
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, mode, fail_block,
+                "driver does not accept live read-deny policy; the new mode applies only after a restart (update the driver)");
+            None
+        }
+    }
 }
 
 /// Negotiate on the scanner connection. An old driver rejects the magic/version;
@@ -2913,6 +3132,31 @@ mod tests {
         assert_eq!(reason_label(DLP_REASON_WRITE), "write");
         assert_eq!(reason_label(DLP_REASON_READ), "read");
         assert_eq!(reason_label(99), "unknown"); // forward-compat: newer driver
+    }
+
+    #[test]
+    fn read_policy_message_matches_the_driver_layout() {
+        // dlp-minifilter/src/read_policy.h: four ULONGs, magic first.
+        assert_eq!(core::mem::size_of::<ReadPolicyMessage>(), 16);
+        assert_eq!(DLP_READ_POLICY_VERSION.to_le_bytes(), *b"DlpP");
+        let m = ReadPolicyMessage::new(DLP_EXFILREAD_MONITOR, true);
+        assert_eq!((m.version, m.protocol, m.mode, m.fail_block), (DLP_READ_POLICY_VERSION, 1, 2, 1));
+    }
+
+    #[test]
+    fn console_policy_drives_the_live_read_policy() {
+        let base: Config = toml::from_str("server_url='https://localhost:8443'
+ca_cert_path='unused'
+state_dir='unused'
+").unwrap();
+        assert_eq!(base.kguard.read_policy(), None, "no console policy: leave the driver's registry mode");
+        let mut p = crate::readdenypolicy::ReadDenyPolicy::default();
+        for (mode, wire) in [("off", 0), ("enforce", 1), ("monitor", 2)] {
+            p.mode = mode.into();
+            p.fail_block = mode == "enforce";
+            let merged = base.with_read_deny_policy(&p);
+            assert_eq!(merged.kguard.read_policy(), Some((wire, mode == "enforce")));
+        }
     }
 
     #[test]

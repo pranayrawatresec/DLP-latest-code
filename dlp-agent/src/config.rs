@@ -352,9 +352,24 @@ pub struct KguardConfig {
     /// [`Config::with_read_deny_policy`]; `agent.toml` cannot set it.
     #[serde(skip)]
     pub deny_remote_sessions: bool,
+    /// Read-deny driver mode from the console policy (0 off, 1 enforce, 2 monitor),
+    /// pushed to the running driver with [`fail_block`](Self::fail_block) so a
+    /// console change applies without a reboot. `None` when no console policy
+    /// manages it (standalone `usb-guard`): the driver keeps its registry value.
+    /// Set by [`Config::with_read_deny_policy`]; `agent.toml` cannot set it.
+    #[serde(skip)]
+    pub read_deny_mode: Option<u32>,
     /// Independent Windows Bluetooth transfer enforcement.
     #[serde(default)]
     pub bluetooth_mode: crate::bluetooth::Mode,
+}
+
+impl KguardConfig {
+    /// The live read-deny knobs for the driver: (mode, fail_block), or `None`
+    /// when no console policy manages them.
+    pub fn read_policy(&self) -> Option<(u32, bool)> {
+        self.read_deny_mode.map(|mode| (mode, self.fail_block))
+    }
 }
 
 impl Default for KguardConfig {
@@ -373,6 +388,7 @@ impl Default for KguardConfig {
             exfil_posture: ExfilPosture::Blocklist,
             readers_central: false,
             deny_remote_sessions: false,
+            read_deny_mode: None,
             bluetooth_mode: crate::bluetooth::Mode::Off,
         }
     }

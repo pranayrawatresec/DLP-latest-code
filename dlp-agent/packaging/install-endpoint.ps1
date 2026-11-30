@@ -280,6 +280,17 @@ try {
     Ok "Registered toast AppUserModelID '$Aumid'."
 } catch { Warn "Toast AUMID registration skipped: $($_.Exception.Message)" }
 
+# --- 7. Explorer right-click: Mark as sensitive (needs the credentials of a policy author) ---
+try {
+    $verbKey = [Microsoft.Win32.Registry]::LocalMachine.CreateSubKey('SOFTWARE\Classes\*\shell\DLPMarkSensitive')
+    $verbKey.SetValue('', 'Mark as sensitive (DLP)')
+    $verbKey.SetValue('Icon', ('"' + $exeDst + '"'))
+    $cmdKey = $verbKey.CreateSubKey('command')
+    $cmdKey.SetValue('', ('"' + $exeDst + '" mark-sensitive "%1"'))
+    $cmdKey.Close(); $verbKey.Close()
+    Ok "Added the 'Mark as sensitive (DLP)' right-click entry."
+} catch { Warn "Right-click entry skipped: $($_.Exception.Message)" }
+
 Ok "`n=== Install complete ==="
 Info "Verify:"
 Info "    fltmc filters                 # expect '$DriverService'"

@@ -121,6 +121,12 @@ windows = { version = "0.58", features = [
     "Win32_System_RemoteDesktop",        # WTSGetActiveConsoleSessionId/WTSQueryUserToken/WTSQuerySessionInformationW
     "Win32_System_Environment",          # CreateEnvironmentBlock/DestroyEnvironmentBlock
     "Win32_System_StationsAndDesktops",  # (lpDesktop "winsta0\\default" for CreateProcessAsUserW)
+    # "Mark as sensitive" (src/markfile): Windows credential dialog, pipe server DACL,
+    # pipe-owner check. Same crate, extra feature flags only.
+    "Win32_Security_Credentials",
+    "Win32_Security_Authorization",
+    "Win32_System_Com",
+    "Win32_Graphics_Gdi",
 ] }
 windows-service = "0.7"
 

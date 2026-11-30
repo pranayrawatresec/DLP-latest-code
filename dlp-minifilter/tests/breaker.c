@@ -65,6 +65,25 @@ int main(void)
     check(!DlpHasPeHeader(binary, sizeof(binary)), "PE offset cannot wrap bounds");
     binary[0] = '%'; binary[1] = 'P';
     check(!DlpHasPeHeader(binary, sizeof(binary)), "PDF renamed as DLL does not qualify");
+
+    /* No-verdict memo (P2/P3): what is remembered, and when it may answer. */
+    check(DlpNativeMemoKind(FALSE, FALSE, 0, TRUE) == DLP_NOVERDICT_OVERSIZE, "oversize read no-verdict is remembered");
+    check(DlpNativeMemoKind(FALSE, TRUE, 1, TRUE) == DLP_NOVERDICT_OVERSIZE, "oversize exe uses the oversize kind");
+    check(DlpNativeMemoKind(FALSE, FALSE, 0, FALSE) == 0, "oversize non-read reasons stay unremembered");
+    check(DlpNativeMemoKind(TRUE, FALSE, 0, TRUE) == 0, "a hashable non-PE file is NEVER remembered (full scan may upgrade it)");
+    check(DlpNativeMemoKind(TRUE, FALSE, 1, TRUE) == 0, "an .exe name without a PE header is NOT remembered");
+    check(DlpNativeMemoKind(TRUE, TRUE, 2, TRUE) == 2, "named PE keeps its name kind");
+    check(DlpNativeMemoKind(TRUE, TRUE, 0, TRUE) == DLP_NATIVE_KIND_OTHER, "PE header under another name is remembered");
+    check(DlpNativeMemoKind(TRUE, TRUE, 0, FALSE) == 0, "other-name PE is remembered for read-deny only");
+    check(DlpNativeMemoHit(DLP_NOVERDICT_OVERSIZE, 0, 2, TRUE), "oversize memo answers while the inspection cache is on");
+    check(!DlpNativeMemoHit(DLP_NOVERDICT_OVERSIZE, 0, 2, FALSE), "oversize memo does not answer non-read reasons");
+    check(!DlpNativeMemoHit(0, 1, 0, TRUE), "empty memo never answers");
+    check(DlpNativeMemoHit(1, 1, 0, TRUE), "named PE memo answers without the inspection cache");
+    check(!DlpNativeMemoHit(1, 1, 2, TRUE), "named PE memo yields to the inspection cache");
+    check(!DlpNativeMemoHit(1, 2, 0, TRUE), "a different native name needs reclassification");
+    check(DlpNativeMemoHit(DLP_NATIVE_KIND_OTHER, 0, 0, TRUE), "PE under an unlisted name answers");
+    check(!DlpNativeMemoHit(DLP_NATIVE_KIND_OTHER, 1, 0, TRUE), "other-kind memo cannot answer a named native");
+    check(!DlpNativeMemoHit(2, 0, 0, TRUE), "named memo cannot answer an unlisted name");
     DlpBreakerReset(&failures, &retryAt);
     check(DlpBreakerShouldSend(&failures, &retryAt, now), "healthy scanner accepts requests");
     for (i = 1; i <= DLP_BREAKER_THRESHOLD; ++i) {

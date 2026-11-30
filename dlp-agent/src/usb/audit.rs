@@ -732,6 +732,10 @@ fn hex(bytes: &[u8]) -> String {
 /// one thread per file (spec §3.5 / §7): a fixed set of `workers` threads drain
 /// a queue. Used by `run_monitor` for bulk copies; the deterministic settle
 /// logic above is what the integration test exercises.
+///
+/// `stop` (Some only under run-endpoint) is checked before each file: once it is
+/// set the remaining queued files are discarded unscanned, so a service stop is
+/// never held behind a large batch (a stick with tens of thousands of files).
 pub fn scan_batch<F>(
     settled: Vec<Settled>,
     workers: usize,
@@ -740,6 +744,7 @@ pub fn scan_batch<F>(
     device: DeviceIdentity,
     action: ActionTaken,
     channel: String,
+    stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Vec<UsbIncident>
 where
     F: Fn(&Path) -> anyhow::Result<Verdict> + Send + Sync + 'static,
@@ -760,12 +765,16 @@ where
         let verdict_src = verdict_src.clone();
         let device = device.clone();
         let channel = channel.clone();
+        let stop = stop.clone();
         handles.push(std::thread::spawn(move || loop {
             let job = {
                 let rx = job_rx.lock().unwrap();
                 rx.recv()
             };
             let Ok(job) = job else { break };
+            if stop.as_ref().is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
+                continue; // stopping: drain the queue without scanning
+            }
             if let Some(inc) = scan_to_incident(
                 &job,
                 max_file_bytes,
@@ -918,9 +927,35 @@ mod tests {
             dev(),
             ActionTaken::Audited,
             "usb".into(),
+            None,
         );
         assert_eq!(incidents.len(), 10, "the ten odd-numbered files must each incident");
         assert!(incidents.iter().all(|i| i.kind == IncidentKind::Match));
+    }
+
+    #[test]
+    fn scan_batch_stops_scanning_once_the_stop_flag_is_set() {
+        let scanned = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = scanned.clone();
+        let files: Vec<Settled> = (0..50)
+            .map(|i| Settled { path: PathBuf::from(format!("/x/f{i}.txt")), size: 5, by_timeout: false })
+            .collect();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let incidents = scan_batch(
+            files,
+            4,
+            1000,
+            move |p: &Path| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok(empty_verdict(&p.file_name().unwrap().to_string_lossy()))
+            },
+            dev(),
+            ActionTaken::Audited,
+            "usb".into(),
+            Some(stop),
+        );
+        assert_eq!(scanned.load(Ordering::SeqCst), 0, "no file may be scanned after stop");
+        assert!(incidents.is_empty());
     }
 
     // --- scan_and_seal_to_incident (encrypt-on-write M3, spec §5.1) ---------

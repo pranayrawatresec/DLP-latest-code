@@ -246,6 +246,9 @@ pub fn run_monitor<R, S>(
 
         // 2. Audit settled files on each mounted volume.
         for va in auditors.values_mut() {
+            if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                break; // the loop head ends the monitor on the next iteration
+            }
             let settled = va.auditor.poll(now_ms);
             if settled.is_empty() {
                 continue;
@@ -258,6 +261,9 @@ pub fn run_monitor<R, S>(
                 // WITH OR WITHOUT a bundle: no verdict fails secure to Seal
                 // (encrypt_all never needed one).
                 for s in &settled {
+                    if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                        break; // seal at most the file already in flight
+                    }
                     let inc = match &bundle {
                         Some(b) => audit::scan_and_seal_to_incident(
                             s,
@@ -300,6 +306,7 @@ pub fn run_monitor<R, S>(
                     va.device.clone(),
                     ActionTaken::from(va.action),
                     usb.channel_label.clone(),
+                    stop.cloned(),
                 );
                 for inc in incidents {
                     report(inc);

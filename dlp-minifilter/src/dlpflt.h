@@ -120,6 +120,7 @@ typedef struct _DLP_BLUETOOTH_POLICY {
 #pragma pack(push, 8)
 
 #include "remote_control.h"
+#include "read_policy.h"
 
 /* Kernel -> user: "please score this file". Fixed header FOLLOWED IN THE SAME
  * message buffer by ContentLength bytes of file content (v2).
@@ -435,7 +436,8 @@ typedef struct _DLP_HANDLE_CONTEXT {
 #define DLP_CLEANFILE_MAX        4096
 
 /* ---- Read-deny (content-aware exfil-tool read blocking, read-deny-LLD) ---- *
- * Master switch + fail-mode (registry, read in DriverEntry). Default OFF. */
+ * Master switch + fail-mode: registry at DriverEntry, then live via            *
+ * DLP_READ_POLICY (read_policy.h). Default OFF. */
 #define DLP_EXFILREAD_DISABLED   0
 #define DLP_EXFILREAD_ENABLED    1
 #define DLP_EXFILREAD_MONITOR    2   /* classify + report would-block, but ALLOW  *
@@ -578,8 +580,10 @@ typedef struct _DLP_FLT_DATA {
     volatile LONG64 InspectionGeneration;
     volatile LONG   InspectionBusy;
     volatile LONG   InspectionPolicyBusy;
-    ULONG           ExfilReadBlockEnabled;  /* DLP_EXFILREAD_* (registry, default 0) */
-    ULONG           ExfilReadFailBlock;     /* deny on unverifiable content (default 1) */
+    /* Seeded from the registry at DriverEntry, then replaced live by the
+     * DLP_READ_POLICY message (read_policy.h); volatile for lock-free reads. */
+    volatile ULONG  ExfilReadBlockEnabled;  /* DLP_EXFILREAD_* (default 0)            */
+    volatile ULONG  ExfilReadFailBlock;     /* deny on unverifiable content (default 1) */
     KSPIN_LOCK      ExfilLock;
     DLP_EXFIL_ENTRY Exfil[DLP_EXFIL_MAX];
     volatile LONG   ExfilEpoch;             /* bumped on each full-replace push       */

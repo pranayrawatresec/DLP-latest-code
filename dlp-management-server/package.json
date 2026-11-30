@@ -26,7 +26,8 @@
     "test:capture": "node --test test/capturePolicy.test.js",
     "test:capture:db": "node --test test/capturePolicy.db.test.js",
     "test:remote:db": "node --test test/remotePolicy.db.test.js",
-    "e2e:detection": "node scripts/detection-e2e.js"
+    "e2e:detection": "node scripts/detection-e2e.js",
+    "test:endpointmark": "node --test test/endpointMark.test.js"
   },
   "dependencies": {
     "bcryptjs": "^3.0.3",

@@ -351,6 +351,28 @@ impl std::fmt::Display for WindowsUnverified {
     }
 }
 impl std::error::Error for WindowsUnverified {}
+
+/// Injector exit when the module's start routine was still running inside the
+/// reader after the helper's own 5 s wait (`capture_inject.cpp`, load step).
+/// That is slow, not failed: the routine keeps running in the reader, typically
+/// because the machine is busy. Nothing is released on this outcome; it only
+/// lets the settle loop re-check (without re-injecting) before the read is
+/// refused.
+const HELPER_INIT_PENDING: i32 = 12;
+#[derive(Debug)]
+struct InitPending;
+impl std::fmt::Display for InitPending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the capture module is still initialising in the reader")
+    }
+}
+impl std::error::Error for InitPending {}
+
+/// True for outcomes the settle loop may re-check within its budget. Anything
+/// else (a real failure) ends the attempt and the read is refused.
+fn is_settling(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<WindowsUnverified>().is_some() || error.downcast_ref::<InitPending>().is_some()
+}
 /// How long a pending read keeps re-checking a reader whose windows are still
 /// settling. The driver holds the read 20 s; stay well inside it.
 const SETTLE_BUDGET: Duration = Duration::from_secs(12);
@@ -364,7 +386,7 @@ const SETTLE_NOTICE: Duration = Duration::from_secs(2);
 fn protect_settling(pid: u32, started: Instant, on_slow: &dyn Fn()) -> Result<super::affinity::Protection> {
     let mut result = protect_reader(pid);
     let mut told = false;
-    while result.as_ref().is_err_and(|e| e.downcast_ref::<WindowsUnverified>().is_some())
+    while result.as_ref().is_err_and(is_settling)
         && started.elapsed() + SETTLE_PAUSE < SETTLE_BUDGET
     {
         if !told && started.elapsed() >= SETTLE_NOTICE {
@@ -407,11 +429,16 @@ fn protect_process(pid: u32, load_module: bool) -> Result<super::affinity::Prote
         // The driver holds the read for at most DLP_CAPTURE_OBSERVE_TIMEOUT_MS
         // (20 s): load plus protect must finish well inside that.
         let (exit, _) = run_native(&mut load, Duration::from_secs(9))?;
-        ensure!(
-            exit.success(),
-            "could not instrument the sensitive reader (injector exit {:?})",
-            exit.code()
-        );
+        if !exit.success() {
+            let message = format!(
+                "could not instrument the sensitive reader (injector exit {:?})",
+                exit.code()
+            );
+            return Err(match exit.code() {
+                Some(HELPER_INIT_PENDING) => anyhow::Error::new(InitPending).context(message),
+                _ => anyhow::anyhow!(message),
+            });
+        }
     }
 
     let mut protect = Command::new(&injector);
@@ -563,6 +590,7 @@ pub(super) fn authorize_reader(pid: u32, on_slow: &dyn Fn()) -> Result<()> {
         tracing::info!(
             pid = target,
             windows = protection.windows_protected(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
             "sensitive reader held: its windows are excluded from capture and stay excluded"
         );
     }
@@ -1303,4 +1331,29 @@ fn write_status(state_dir: &Path, inventory: &Inventory, error: Option<String>) 
         &serde_json::to_vec_pretty(&value)?,
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod settle_tests {
+    use super::*;
+
+    #[test]
+    fn a_slow_start_and_unconfirmed_windows_are_rechecked() {
+        let slow = anyhow::Error::new(InitPending).context("could not instrument the sensitive reader (injector exit Some(12))");
+        let unverified = anyhow::Error::new(WindowsUnverified).context("capture exclusion was not verified");
+        assert!(is_settling(&slow));
+        assert!(is_settling(&unverified));
+    }
+
+    #[test]
+    fn a_real_failure_is_never_rechecked_so_the_read_is_still_refused() {
+        assert!(!is_settling(&anyhow::anyhow!("could not instrument the sensitive reader (injector exit Some(13))")));
+        assert!(!is_settling(&anyhow::anyhow!("the sensitive reader identity changed while being protected")));
+    }
+
+    #[test]
+    fn only_the_start_timeout_exit_is_treated_as_slow() {
+        assert_eq!(HELPER_INIT_PENDING, 12);
+        assert_ne!(HELPER_INIT_PENDING, HELPER_WINDOWS_UNVERIFIED);
+    }
 }

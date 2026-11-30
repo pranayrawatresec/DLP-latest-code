@@ -465,13 +465,12 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
 
     /* Process-exit notify serves read-deny: drop an exited exfil PID (closes the
      * PID-reuse window between agent pushes). Registered AFTER FltStartFiltering,
-     * only when read-deny is live. Non-fatal: the agent's next full-replace still
-     * bounds the exfil table without it. */
-    if (gDlpData.ExfilReadBlockEnabled != DLP_EXFILREAD_DISABLED) {
-        if (NT_SUCCESS(PsSetCreateProcessNotifyRoutineEx(DlpCreateProcessNotify,
-                                                         FALSE))) {
-            gDlpData.ProcNotifyRegistered = TRUE;
-        }
+     * always: read-deny can be switched on live (DLP_READ_POLICY) after boot, and
+     * the exit-time table lookup is cheap. Non-fatal: the agent's next
+     * full-replace still bounds the exfil table without it. */
+    if (NT_SUCCESS(PsSetCreateProcessNotifyRoutineEx(DlpCreateProcessNotify,
+                                                     FALSE))) {
+        gDlpData.ProcNotifyRegistered = TRUE;
     }
 
     DlpCaptureProcessEnableControl();
@@ -2951,8 +2950,10 @@ DlpExfilClassifyAndCache(_In_ PCFLT_RELATED_OBJECTS FltObjects,
      * this actual stream and unchanged data, then apply CURRENT failure policy.
      * This is not a name/header exemption and never covers another ADS. */
     nativeKind = DlpNativeBinaryKind(nameInfo);
-    if (!bluetooth && nativeKind != 0 && InterlockedCompareExchange(&gDlpData.InspectionReady, 0, 0) == 0 &&
-        InterlockedCompareExchange(&ctx->NativeUnknownKind, 0, 0) == nativeKind &&
+    if (!bluetooth &&
+        DlpNativeMemoHit(InterlockedCompareExchange(&ctx->NativeUnknownKind, 0, 0), nativeKind,
+                         InterlockedCompareExchange(&gDlpData.InspectionReady, 0, 0),
+                         (BOOLEAN)(Reason == DLP_REASON_READ)) &&
         InterlockedCompareExchange(&ctx->NativeUnknownEpoch, 0, 0) == policyEpoch &&
         InterlockedCompareExchange(&ctx->NativeUnknownVersion, 0, 0) == version &&
         InterlockedCompareExchange(&ctx->ContentVersion, 0, 0) == version &&
@@ -3124,15 +3125,19 @@ DlpExfilClassifyAndCache(_In_ PCFLT_RELATED_OBJECTS FltObjects,
                 }
                 KeReleaseSpinLock(&ctx->InspectionLock, inspectionIrql);
             }
-            if (!bluetooth && nativeKind != 0 && vstatus == STATUS_NOT_FOUND &&
-                DlpHasPeHeader((const UCHAR *)content, contentBytes) &&
+            if (!bluetooth && vstatus == STATUS_NOT_FOUND &&
                 version == InterlockedCompareExchange(&ctx->ContentVersion, 0, 0) &&
                 policyEpoch == InterlockedCompareExchange(&gDlpData.Epoch, 0, 0) &&
                 InterlockedCompareExchange(&ctx->WritesInFlight, 0, 0) == 0 &&
                 InterlockedCompareExchange(&ctx->WritableMapped, 0, 0) == 0) {
-                InterlockedExchange(&ctx->NativeUnknownVersion, version);
-                InterlockedExchange(&ctx->NativeUnknownEpoch, policyEpoch);
-                InterlockedExchange(&ctx->NativeUnknownKind, nativeKind);
+                LONG memoKind = DlpNativeMemoKind(hashComplete,
+                    DlpHasPeHeader((const UCHAR *)content, contentBytes), nativeKind,
+                    (BOOLEAN)(Reason == DLP_REASON_READ));
+                if (memoKind != 0) {
+                    InterlockedExchange(&ctx->NativeUnknownVersion, version);
+                    InterlockedExchange(&ctx->NativeUnknownEpoch, policyEpoch);
+                    InterlockedExchange(&ctx->NativeUnknownKind, memoKind);
+                }
             }
             ExFreePoolWithTag(content, DLP_GENERAL_TAG);
             FltReleaseFileNameInformation(nameInfo);

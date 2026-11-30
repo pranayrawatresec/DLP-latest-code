@@ -34,6 +34,20 @@ pub enum ClipboardPayload {
     Uninspected(String),
 }
 
+impl ClipboardPayload {
+    /// True when the snapshot (or any alternative in it) could not be read at
+    /// all — a locked clipboard or a format whose data came back NULL — as
+    /// opposed to content that was read. Such a snapshot says nothing about the
+    /// copy, so it is worth reading again before `fail_block` decides.
+    pub fn has_read_failure(&self) -> bool {
+        match self {
+            ClipboardPayload::Formats(v) => v.iter().any(Self::has_read_failure),
+            ClipboardPayload::Uninspected(_) => true,
+            _ => false,
+        }
+    }
+}
+
 /// Standard clipboard format ids we handle (winuser.h). Kept as a local table so
 /// the pure parser has no Windows dependency and builds cross-platform.
 pub const CF_BITMAP: u32 = 2;
@@ -125,6 +139,17 @@ pub fn parse_hdrop(bytes: &[u8]) -> Vec<PathBuf> {
 /// small `Version:/StartHTML:/StartFragment:` header followed by an HTML
 /// document; we drop the header, then remove tags and comments. This is a
 /// heuristic for fingerprinting only — not a compliant HTML parser.
+/// Visible text and raw markup of a CF_HTML / RTF clipboard block. The global
+/// block is NUL-terminated and may be padded with more NULs; they are trimmed
+/// before BOTH views, because a NUL left in either makes detection call the
+/// text binary, and `fail_block` then clears harmless copies (a URL from Edge).
+pub fn rich_text_views(bytes: &[u8], html: bool) -> (String, String) {
+    let lossy = String::from_utf8_lossy(bytes);
+    let raw = lossy.trim_end_matches('\0');
+    let visible = if html { strip_html(raw) } else { strip_rtf(raw) };
+    (visible, raw.to_owned())
+}
+
 pub fn strip_html(input: &str) -> String {
     // Skip the CF_HTML descriptor header: everything up to the first '<'.
     let body = match input.find('<') {
@@ -299,6 +324,22 @@ mod tests {
     }
 
     #[test]
+    fn rich_text_views_drop_the_global_blocks_nul_padding() {
+        // What Edge puts on the clipboard for a copied address-bar URL: CF_HTML
+        // in a GlobalAlloc block, NUL-terminated and padded.
+        let mut block = b"Version:0.9\r\nStartHTML:00000097\r\nEndHTML:00000200\r\n\
+<html><body><!--StartFragment--><a href=\"file:///D:/x.pdf\">file:///D:/x.pdf</a>\
+<!--EndFragment--></body></html>".to_vec();
+        block.extend_from_slice(&[0, 0, 0, 0]);
+        let (visible, raw) = rich_text_views(&block, true);
+        assert!(!visible.contains('\0') && !raw.contains('\0'), "a NUL makes detection call the copy binary");
+        assert!(visible.contains("file:///D:/x.pdf"));
+        assert!(raw.ends_with("</html>"));
+        let (visible, raw) = rich_text_views(b"{\\rtf1 hello}\0\0", false);
+        assert!(!visible.contains('\0') && !raw.contains('\0'));
+    }
+
+    #[test]
     fn strip_html_extracts_visible_text() {
         let html = "Version:0.9\r\nStartHTML:00000097\r\n<html><body><p>Hello <b>secret</b> world</p></body></html>";
         let text = strip_html(html);
@@ -325,5 +366,16 @@ mod tests {
         assert!(is_image_format(CF_DIBV5));
         assert!(!is_image_format(CF_UNICODETEXT));
         assert!(!is_image_format(CF_HDROP));
+    }
+
+    #[test]
+    fn read_failure_is_found_in_any_alternative() {
+        let text = ClipboardPayload::Text("hello".into());
+        let failed = ClipboardPayload::Uninspected("text-unavailable".into());
+        assert!(!text.has_read_failure());
+        assert!(!ClipboardPayload::Formats(vec![]).has_read_failure(), "empty clipboard was read");
+        assert!(!ClipboardPayload::Formats(vec![text.clone(), ClipboardPayload::Image]).has_read_failure());
+        assert!(failed.has_read_failure());
+        assert!(ClipboardPayload::Formats(vec![text, failed]).has_read_failure());
     }
 }
