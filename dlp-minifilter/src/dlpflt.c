@@ -354,6 +354,9 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
     KeInitializeSpinLock(&gDlpData.CleanFileLock);
     RtlZeroMemory(gDlpData.CleanFile, sizeof(gDlpData.CleanFile));
     gDlpData.CleanFileNext = 0;
+    KeInitializeSpinLock(&gDlpData.PreviewRoleLock);
+    RtlZeroMemory(gDlpData.PreviewRoles, sizeof(gDlpData.PreviewRoles));
+    gDlpData.PreviewRoleNext = 0;
     DlpClassifyGuardInit();     /* per-thread re-entrancy guard (section re-entry) */
     /* Read-deny (content-aware exfil-tool read blocking). Defaults OFF + fail-block;
      * DlpReadExfilPolicy overrides from the registry. The exfil-PID set starts empty
@@ -868,6 +871,71 @@ static ULONG DlpReadMode(_In_ ULONG Reason)
 {
     return Reason == DLP_REASON_BLUETOOTH ? (ULONG)gDlpData.BluetoothMode
                                         : gDlpData.ExfilReadBlockEnabled;
+}
+
+/* Preview guard (preview_guard.h). The requestor's role, memoized by PID and
+ * process create time so PID reuse cannot carry a role over. PASSIVE (the
+ * image lookup); callers have passed DlpShouldSkip. */
+static ULONG
+DlpPreviewRole(_In_ PFLT_CALLBACK_DATA Data)
+{
+    PEPROCESS process = FltGetRequestorProcess(Data);
+    PUNICODE_STRING image = NULL;
+    ULONG pid, i, role = DLP_PREVIEW_ROLE_NONE;
+    LONGLONG created;
+    KIRQL irql;
+    LONG slot;
+    if (process == NULL) return DLP_PREVIEW_ROLE_NONE;
+    pid = (ULONG)(ULONG_PTR)FltGetRequestorProcessId(Data);
+    created = PsGetProcessCreateTimeQuadPart(process);
+    if (created == 0) return DLP_PREVIEW_ROLE_NONE;
+    KeAcquireSpinLock(&gDlpData.PreviewRoleLock, &irql);
+    for (i = 0; i < DLP_PREVIEW_ROLE_MAX; ++i) {
+        if (gDlpData.PreviewRoles[i].Created == created && gDlpData.PreviewRoles[i].Pid == pid) {
+            role = gDlpData.PreviewRoles[i].Role;
+            KeReleaseSpinLock(&gDlpData.PreviewRoleLock, irql);
+            return role;
+        }
+    }
+    KeReleaseSpinLock(&gDlpData.PreviewRoleLock, irql);
+    /* An unresolvable image is not remembered: the next open tries again. */
+    if (!NT_SUCCESS(SeLocateProcessImageName(process, &image)) || image == NULL)
+        return DLP_PREVIEW_ROLE_NONE;
+    role = DlpPreviewRoleOfImage(image->Buffer, (USHORT)(image->Length / sizeof(WCHAR)));
+    ExFreePool(image);
+    KeAcquireSpinLock(&gDlpData.PreviewRoleLock, &irql);
+    slot = gDlpData.PreviewRoleNext;
+    gDlpData.PreviewRoleNext = (slot + 1) % DLP_PREVIEW_ROLE_MAX;
+    gDlpData.PreviewRoles[slot].Pid = pid;
+    gDlpData.PreviewRoles[slot].Role = role;
+    gDlpData.PreviewRoles[slot].Created = created;
+    KeReleaseSpinLock(&gDlpData.PreviewRoleLock, irql);
+    return role;
+}
+
+/* IoCheckFileObjectOpenedAsCopySource exists from Windows 10 2004; resolved at
+ * run time so the driver still loads on older builds, where *Known stays FALSE
+ * and the shell is left alone (preview_guard.h). */
+typedef BOOLEAN (NTAPI *PFN_DLP_COPY_SOURCE)(_In_ PFILE_OBJECT FileObject);
+static PFN_DLP_COPY_SOURCE gDlpCopySourceRoutine;
+static volatile LONG gDlpCopySourceResolved;
+
+static BOOLEAN
+DlpOpenedAsCopySource(_In_ PFILE_OBJECT FileObject, _Out_ PBOOLEAN Known)
+{
+    PFN_DLP_COPY_SOURCE routine;
+    *Known = FALSE;
+    if (InterlockedCompareExchange(&gDlpCopySourceResolved, 0, 0) == 0) {
+        UNICODE_STRING name = RTL_CONSTANT_STRING(L"IoCheckFileObjectOpenedAsCopySource");
+        PVOID found = MmGetSystemRoutineAddress(&name);
+        InterlockedExchangePointer((PVOID volatile *)&gDlpCopySourceRoutine, found);
+        InterlockedExchange(&gDlpCopySourceResolved, found != NULL ? 1 : 2);
+    }
+    routine = (PFN_DLP_COPY_SOURCE)InterlockedCompareExchangePointer(
+        (PVOID volatile *)&gDlpCopySourceRoutine, NULL, NULL);
+    if (routine == NULL) return FALSE;
+    *Known = TRUE;
+    return routine(FileObject);
 }
 
 /* ------------------------------------------------------------------------- *
@@ -1550,6 +1618,33 @@ DlpPostCreatePolicy(_Inout_ PFLT_CALLBACK_DATA Data,
         }
     }
 
+    /* Preview guard (preview_guard.h): Explorer and the preview hosts are trusted
+     * readers, so the read-deny above never looks at them, yet the preview pane
+     * they drive shows a document outside every viewer protection. Refuse them a
+     * sensitive file except as the source of an Explorer copy. Enforce only; the
+     * read-deny watch scope bounds the classification as for every read. */
+    if (DlpReadMode(DLP_REASON_READ) == DLP_EXFILREAD_ENABLED &&
+        (desiredAccess & (FILE_READ_DATA | FILE_EXECUTE | GENERIC_READ |
+                          GENERIC_ALL | MAXIMUM_ALLOWED)) != 0) {
+        ULONG role = DlpPreviewRole(Data);
+        BOOLEAN copyKnown = FALSE, copySource = FALSE;
+        if (role != DLP_PREVIEW_ROLE_NONE)
+            copySource = DlpOpenedAsCopySource(FltObjects->FileObject, &copyKnown);
+        if (DlpPreviewGuardApplies(role, copyKnown, copySource)) {
+            ULONG previewPid = (ULONG)(ULONG_PTR)FltGetRequestorProcessId(Data);
+            BOOLEAN positive = FALSE, reported = FALSE;
+            if (DlpExfilClassifyAndCache(FltObjects, Data, previewPid, &positive,
+                    DLP_REASON_READ, &reported) == DLP_EXFIL_DENY &&
+                DlpPreviewGuardDeny(role, copyKnown, copySource, positive)) {
+                DlpAuditRead(FltObjects, previewPid, DLP_REASON_READ, reported);
+                FltCancelFileOpen(FltObjects->Instance, FltObjects->FileObject);
+                Data->IoStatus.Status = STATUS_ACCESS_DENIED;
+                Data->IoStatus.Information = 0;
+                return FLT_POSTOP_FINISHED_PROCESSING;
+            }
+        }
+    }
+
     /* Only track opens that could write: a read-only open cannot leak new
      * content onto the media. */
     wantsWrite = (desiredAccess &
@@ -1582,7 +1677,7 @@ DlpPostCreatePolicy(_Inout_ PFLT_CALLBACK_DATA Data,
         ctx->CaptureEpoch = 0; ctx->CaptureVersion = 0; ctx->CaptureClassifiedClean = 0; ctx->CaptureGeneration = 0; ctx->CaptureImmutable = 0;
         ctx->WriteEvicted = 0;
                 KeInitializeSpinLock(&ctx->InspectionLock); RtlZeroMemory(&ctx->Inspection, sizeof(ctx->Inspection));
-                ctx->ContentVersion = 0; ctx->VerdictVersion = 0; ctx->WritesInFlight = 0; ctx->WritableMapped = 0; ctx->NativeUnknownKind = 0; ctx->NativeUnknownVersion = 0; ctx->NativeUnknownEpoch = 0;
+                ctx->ContentVersion = 0; ctx->VerdictVersion = 0; ctx->WritesInFlight = 0; ctx->WritableMapped = 0; ctx->NativeUnknownKind = 0; ctx->NativeUnknownVersion = 0; ctx->NativeUnknownEpoch = 0; ctx->OsFileClass = 0; ctx->OsFileVersion = 0;
         ctx->ExfilPositive = 0;
 
         status = FltSetStreamContext(FltObjects->Instance, FltObjects->FileObject,
@@ -1761,7 +1856,7 @@ DlpPreSetInformation(_Inout_ PFLT_CALLBACK_DATA Data,
         ctx->CaptureEpoch = 0; ctx->CaptureVersion = 0; ctx->CaptureClassifiedClean = 0; ctx->CaptureGeneration = 0; ctx->CaptureImmutable = 0;
                 ctx->WriteEvicted = 0;
                 KeInitializeSpinLock(&ctx->InspectionLock); RtlZeroMemory(&ctx->Inspection, sizeof(ctx->Inspection));
-                ctx->ContentVersion = 0; ctx->VerdictVersion = 0; ctx->WritesInFlight = 0; ctx->WritableMapped = 0; ctx->NativeUnknownKind = 0; ctx->NativeUnknownVersion = 0; ctx->NativeUnknownEpoch = 0;
+                ctx->ContentVersion = 0; ctx->VerdictVersion = 0; ctx->WritesInFlight = 0; ctx->WritableMapped = 0; ctx->NativeUnknownKind = 0; ctx->NativeUnknownVersion = 0; ctx->NativeUnknownEpoch = 0; ctx->OsFileClass = 0; ctx->OsFileVersion = 0;
                 ctx->ExfilPositive = 0;
                 if (!NT_SUCCESS(FltSetStreamContext(
                         FltObjects->Instance, FltObjects->FileObject,
@@ -2494,7 +2589,10 @@ DlpExfilLookup(_In_ ULONG Pid)
         }
     }
     KeReleaseSpinLock(&gDlpData.ExfilLock, oldIrql);
-    return allowlist ? !found : found;
+    /* Allowlist posture restricts nobody until the agent's first grant set: an
+     * empty table at boot would otherwise deny every Windows process its files. */
+    return DlpExfilRestricted(allowlist,
+        InterlockedCompareExchange(&gDlpData.ExfilGrantsReady, 0, 0) != 0, found);
 }
 
 VOID
@@ -2502,10 +2600,12 @@ DlpReaderReplace(_In_ const DLP_READER_UPDATE *Update)
 {
     KIRQL oldIrql;
     ULONG i;
+    ULONG granted;
     LONG epoch;
     KeAcquireSpinLock(&gDlpData.ExfilLock, &oldIrql);
     epoch = InterlockedIncrement(&gDlpData.ExfilEpoch);
     gDlpData.ExfilAllowlist = Update->Allowlist != 0;
+    granted = 0;
     for (i = 0; i < DLP_EXFIL_MAX; i++) {
         gDlpData.Exfil[i].Valid = FALSE;
         if (i < Update->Count && Update->Grants[i].Pid != 0 &&
@@ -2514,9 +2614,13 @@ DlpReaderReplace(_In_ const DLP_READER_UPDATE *Update)
             gDlpData.Exfil[i].Created = Update->Grants[i].Created;
             gDlpData.Exfil[i].Epoch = epoch;
             gDlpData.Exfil[i].Valid = TRUE;
+            ++granted;
         }
     }
     gDlpData.ExfilCount = (LONG)Update->Count;
+    /* The agent's empty "pending" push (revoke before re-scan) is not a grant
+     * set; only a push that actually grants readers arms allowlist posture. */
+    if (Update->Allowlist != 0 && granted != 0) InterlockedExchange(&gDlpData.ExfilGrantsReady, 1);
     KeReleaseSpinLock(&gDlpData.ExfilLock, oldIrql);
 }
 
@@ -2721,6 +2825,77 @@ DlpNativeBinaryKind(_In_ PFLT_FILE_NAME_INFORMATION Name)
     return 0;
 }
 
+/* Windows-file safety, rule 2 (read_policy.h): a read by a Windows service. The
+ * process is in session zero and its primary token is LocalSystem, LocalService
+ * or NetworkService, and the thread is not impersonating (a service acting for a
+ * user is judged as that user). No user can start such a process without
+ * administrator rights. PASSIVE; no file-system I/O. */
+static BOOLEAN
+DlpRequestorIsWindowsService(_In_ PFLT_CALLBACK_DATA Data)
+{
+    PEPROCESS process = FltGetRequestorProcess(Data);
+    PACCESS_TOKEN token;
+    PTOKEN_USER user = NULL;
+    BOOLEAN service = FALSE;
+    if (process == NULL || PsGetProcessSessionId(process) != 0) return FALSE;
+    if (Data->Thread != NULL) {
+        BOOLEAN copyOnOpen, effectiveOnly;
+        SECURITY_IMPERSONATION_LEVEL level;
+        PACCESS_TOKEN impersonation = PsReferenceImpersonationToken(Data->Thread,
+            &copyOnOpen, &effectiveOnly, &level);
+        if (impersonation != NULL) {
+            PsDereferenceImpersonationToken(impersonation);
+            return FALSE;
+        }
+    }
+    token = PsReferencePrimaryToken(process);
+    if (token == NULL) return FALSE;
+    if (NT_SUCCESS(SeQueryInformationToken(token, TokenUser, (PVOID *)&user)) && user != NULL) {
+        service = (BOOLEAN)(RtlEqualSid(user->User.Sid, SeExports->SeLocalSystemSid) ||
+                            RtlEqualSid(user->User.Sid, SeExports->SeLocalServiceSid) ||
+                            RtlEqualSid(user->User.Sid, SeExports->SeNetworkServiceSid));
+        ExFreePool(user);
+    }
+    PsDereferencePrimaryToken(token);
+    return service;
+}
+
+/* Windows-file safety, rules 1 and 2 (read_policy.h): classify an open file by
+ * its OWNER (one IRP_MJ_QUERY_SECURITY sent below us) and its volume-relative
+ * path. Fixed volumes only; PASSIVE, outside every lock. Any failure answers
+ * DLP_OS_FILE_NONE, which keeps today's behaviour. */
+static LONG
+DlpOsFileClass(_In_ PCFLT_RELATED_OBJECTS FltObjects, _In_ PFLT_FILE_NAME_INFORMATION NameInfo)
+{
+    ULONG sd[64] = {0};                          /* owner-only self-relative SD */
+    ULONG needed = 0;
+    PSID owner = NULL;
+    BOOLEAN defaulted = FALSE;
+    UCHAR tiBuffer[SECURITY_MAX_SID_SIZE];
+    PSID trustedInstaller = (PSID)tiBuffer;
+    SID_IDENTIFIER_AUTHORITY nt = SECURITY_NT_AUTHORITY;
+    /* NT SERVICE\TrustedInstaller */
+    static const ULONG sub[] = {80, 956008885u, 3418522649u, 1831038044u, 1853292631u, 2271478464u};
+    ULONG i;
+    USHORT relChars;
+    if (FltObjects->FileObject == NULL ||
+        NameInfo->Volume.Length > NameInfo->Name.Length) return DLP_OS_FILE_NONE;
+    if (!NT_SUCCESS(FltQuerySecurityObject(FltObjects->Instance, FltObjects->FileObject,
+            OWNER_SECURITY_INFORMATION, (PSECURITY_DESCRIPTOR)sd, sizeof(sd), &needed)))
+        return DLP_OS_FILE_NONE;
+    if (!NT_SUCCESS(RtlGetOwnerSecurityDescriptor((PSECURITY_DESCRIPTOR)sd, &owner, &defaulted)) ||
+        owner == NULL || !RtlValidSid(owner))
+        return DLP_OS_FILE_NONE;
+    if (!NT_SUCCESS(RtlInitializeSid(trustedInstaller, &nt, RTL_NUMBER_OF(sub)))) return DLP_OS_FILE_NONE;
+    for (i = 0; i < RTL_NUMBER_OF(sub); ++i) *RtlSubAuthoritySid(trustedInstaller, i) = sub[i];
+    if (RtlEqualSid(owner, trustedInstaller)) return DLP_OS_FILE_WINDOWS;
+    if (!RtlEqualSid(owner, SeExports->SeLocalSystemSid) &&
+        !RtlEqualSid(owner, SeExports->SeAliasAdminsSid)) return DLP_OS_FILE_NONE;
+    relChars = (USHORT)((NameInfo->Name.Length - NameInfo->Volume.Length) / sizeof(WCHAR));
+    return DlpOsProtectedPath(NameInfo->Name.Buffer + NameInfo->Volume.Length / sizeof(WCHAR), relChars)
+        ? DLP_OS_FILE_LENIENT : DLP_OS_FILE_NONE;
+}
+
 static LONG
 DlpExfilClassifyAndCache(_In_ PCFLT_RELATED_OBJECTS FltObjects,
                          _Inout_ PFLT_CALLBACK_DATA Data,
@@ -2751,6 +2926,13 @@ DlpExfilClassifyAndCache(_In_ PCFLT_RELATED_OBJECTS FltObjects,
     BOOLEAN remote = (Reason == DLP_REASON_REMOTE_READ || Reason == DLP_REASON_REMOTE_AUDIT);
     BOOLEAN capture = (Reason == DLP_REASON_CAPTURE_READ);
     ULONG failBlock = (bluetooth || remote || capture) ? 1u : gDlpData.ExfilReadFailBlock;
+    /* Windows-file safety (read_policy.h): TRUE once the reader is a Windows
+     * service or the file is a SYSTEM/Administrators-owned OS file. Then a "no
+     * verdict" outcome (agent absent, timeout, unreadable) allows. The agent's
+     * own "still inspecting" answer still holds a service's read back, except
+     * on an OS file (osFile), which only an administrator can have written. */
+    BOOLEAN lenient = FALSE;
+    BOOLEAN osFile = FALSE;
     LONG nativeKind;
     KIRQL inspectionIrql;
     DLP_INSPECTION_CACHE inspection;
@@ -2767,6 +2949,13 @@ DlpExfilClassifyAndCache(_In_ PCFLT_RELATED_OBJECTS FltObjects,
         *Positive = FALSE;
     }
     if (Reported != NULL) *Reported = FALSE;
+
+    /* Windows services: no fail-block on plain read-deny (read_policy.h rule 2).
+     * Bluetooth, remote and capture keep their forced fail-closed rule. */
+    if (Reason == DLP_REASON_READ && DlpRequestorIsWindowsService(Data)) {
+        lenient = TRUE;
+        failBlock = 0;
+    }
 
     /* A. Get/attach the cross-open verdict cache (stream context). */
     status = FltGetStreamContext(FltObjects->Instance, FltObjects->FileObject,
@@ -2792,7 +2981,7 @@ DlpExfilClassifyAndCache(_In_ PCFLT_RELATED_OBJECTS FltObjects,
         ctx->CaptureEpoch = 0; ctx->CaptureVersion = 0; ctx->CaptureClassifiedClean = 0; ctx->CaptureGeneration = 0; ctx->CaptureImmutable = 0;
         ctx->WriteEvicted = 0;
                 KeInitializeSpinLock(&ctx->InspectionLock); RtlZeroMemory(&ctx->Inspection, sizeof(ctx->Inspection));
-                ctx->ContentVersion = 0; ctx->VerdictVersion = 0; ctx->WritesInFlight = 0; ctx->WritableMapped = 0; ctx->NativeUnknownKind = 0; ctx->NativeUnknownVersion = 0; ctx->NativeUnknownEpoch = 0;
+                ctx->ContentVersion = 0; ctx->VerdictVersion = 0; ctx->WritesInFlight = 0; ctx->WritableMapped = 0; ctx->NativeUnknownKind = 0; ctx->NativeUnknownVersion = 0; ctx->NativeUnknownEpoch = 0; ctx->OsFileClass = 0; ctx->OsFileVersion = 0;
         ctx->ExfilPositive = 0;
         status = FltSetStreamContext(FltObjects->Instance, FltObjects->FileObject,
                                      FLT_SET_CONTEXT_KEEP_IF_EXISTS,
@@ -2822,6 +3011,14 @@ DlpExfilClassifyAndCache(_In_ PCFLT_RELATED_OBJECTS FltObjects,
     }
     version = InterlockedCompareExchange(&ctx->ContentVersion, 0, 0);
     policyEpoch = InterlockedCompareExchange(&gDlpData.Epoch, 0, 0);
+    /* Windows-file safety rule 1: a TrustedInstaller-owned file found earlier for
+     * this content is never inspected or blocked (no name or security query). */
+    if (!capture &&
+        InterlockedCompareExchange(&ctx->OsFileClass, 0, 0) == DLP_OS_FILE_WINDOWS &&
+        InterlockedCompareExchange(&ctx->OsFileVersion, 0, 0) == version + 1) {
+        FltReleaseContext((PFLT_CONTEXT)ctx);
+        return DLP_EXFIL_ALLOW;
+    }
     if (InterlockedCompareExchange(&ctx->WritableMapped, 0, 0) != 0) {
         InterlockedExchange(&ctx->ExfilVerdict, DLP_EXFIL_UNKNOWN);
         InterlockedExchange(&ctx->BluetoothVerdict, DLP_EXFIL_UNKNOWN);
@@ -2945,6 +3142,32 @@ DlpExfilClassifyAndCache(_In_ PCFLT_RELATED_OBJECTS FltObjects,
         return DLP_EXFIL_ALLOW;
     }
 
+    /* Windows-file safety (read_policy.h). Rule 1: a TrustedInstaller-owned file
+     * is allowed and cached clean like an out-of-scope file. Rule 2: an OS file
+     * owned by SYSTEM/Administrators is still inspected, but on plain read-deny
+     * only a confirmed sensitive match denies it. */
+    if (!capture && volumeClass == DLP_VOL_FIXED) {
+        LONG osClass = DlpOsFileClass(FltObjects, nameInfo);
+        if (InterlockedCompareExchange(&ctx->ContentVersion, 0, 0) == version) {
+            InterlockedExchange(&ctx->OsFileClass, osClass);
+            InterlockedExchange(&ctx->OsFileVersion, version + 1);
+        }
+        if (osClass == DLP_OS_FILE_WINDOWS) {
+            FltReleaseFileNameInformation(nameInfo);
+            InterlockedExchange(&ctx->VerdictVersion, version);
+            if (remote) InterlockedExchange(&ctx->RemoteClassifiedClean, 1);
+            if (InterlockedCompareExchange(&ctx->WritableMapped, 0, 0) == 0)
+                InterlockedExchange(cachedVerdict, DLP_EXFIL_ALLOW);
+            FltReleaseContext((PFLT_CONTEXT)ctx);
+            return DLP_EXFIL_ALLOW;
+        }
+        if (osClass == DLP_OS_FILE_LENIENT && Reason == DLP_REASON_READ) {
+            lenient = TRUE;
+            osFile = TRUE;
+            failBlock = 0;
+        }
+    }
+
     /* An uninspectable native binary is still UNKNOWN. The classifier cannot
      * extract/model these executable extensions. Retain a live UNKNOWN for
      * this actual stream and unchanged data, then apply CURRENT failure policy.
@@ -3038,8 +3261,12 @@ DlpExfilClassifyAndCache(_In_ PCFLT_RELATED_OBJECTS FltObjects,
             }
             FltReleaseFileNameInformation(nameInfo);
             FltReleaseContext((PFLT_CONTEXT)ctx);
-            return (memoStatus == STATUS_RETRY ||
-                (memoStatus != STATUS_NOT_FOUND && memoStatus != STATUS_NOT_SUPPORTED && inspection.Pending) ||
+            /* The agent's current "still inspecting" answer denies for now, except
+             * on an OS file. An older pending mark with no current answer (agent
+             * gone or slow) denies only readers that are not lenient. */
+            return ((!osFile && memoStatus == STATUS_RETRY) ||
+                (!lenient && memoStatus != STATUS_NOT_FOUND && memoStatus != STATUS_NOT_SUPPORTED &&
+                 inspection.Pending) ||
                 failBlock) ? DLP_EXFIL_DENY : DLP_EXFIL_ALLOW;
         }
         /* An evicted fingerprint result must be re-inspected, never inferred
@@ -3142,7 +3369,8 @@ DlpExfilClassifyAndCache(_In_ PCFLT_RELATED_OBJECTS FltObjects,
             ExFreePoolWithTag(content, DLP_GENERAL_TAG);
             FltReleaseFileNameInformation(nameInfo);
             FltReleaseContext((PFLT_CONTEXT)ctx);
-            return (vstatus == STATUS_RETRY || failBlock) ? DLP_EXFIL_DENY : DLP_EXFIL_ALLOW;
+            /* "Still inspecting" denies for now, except on an OS file. */
+            return ((vstatus == STATUS_RETRY && !osFile) || failBlock) ? DLP_EXFIL_DENY : DLP_EXFIL_ALLOW;
         }
     }
 
@@ -3776,6 +4004,8 @@ DlpPreAcquireForSection(_Inout_ PFLT_CALLBACK_DATA Data,
     ULONG pid, reason;
     LONG verdict = DLP_EXFIL_UNKNOWN;
     PDLP_STREAM_CONTEXT ctx = NULL;
+    LONG osClass = DLP_OS_FILE_NONE;
+    BOOLEAN pendingNow = FALSE;
 
     *CompletionContext = NULL;
 
@@ -3810,9 +4040,12 @@ DlpPreAcquireForSection(_Inout_ PFLT_CALLBACK_DATA Data,
         }
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
-    if (FltObjects->FileObject != NULL && FltObjects->FileObject->WriteAccess &&
-        FlagOn(Data->Iopb->Parameters.AcquireForSectionSynchronization.PageProtection,
-            PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY) &&
+    /* Only a process's own writable section is a mapped writer; the Cache
+     * Manager's section for buffered I/O is not (section_sync.h). */
+    if (FltObjects->FileObject != NULL &&
+        DlpSectionMayWriteWithoutIrp(FltObjects->FileObject->WriteAccess,
+            Data->Iopb->Parameters.AcquireForSectionSynchronization.PageProtection,
+            (BOOLEAN)(IoGetTopLevelIrp() != NULL)) &&
         NT_SUCCESS(FltGetStreamContext(FltObjects->Instance, FltObjects->FileObject,
             (PFLT_CONTEXT *)&ctx)) && ctx != NULL) {
         InterlockedExchange(&ctx->WritableMapped, 1);
@@ -3855,7 +4088,32 @@ DlpPreAcquireForSection(_Inout_ PFLT_CALLBACK_DATA Data,
                 InterlockedCompareExchange(&gDlpData.Epoch, 0, 0))) {
             verdict = DLP_EXFIL_UNKNOWN;
         }
+        if (InterlockedCompareExchange(&ctx->OsFileVersion, 0, 0) ==
+                InterlockedCompareExchange(&ctx->ContentVersion, 0, 0) + 1)
+            osClass = InterlockedCompareExchange(&ctx->OsFileClass, 0, 0);
+        /* The agent last answered "still inspecting" for these exact bytes under
+         * the current connection (the epoch is bumped on every reconnect). */
+        if (InterlockedCompareExchange(&gDlpData.ServicePid, 0, 0) != 0) {
+            KIRQL pendingIrql;
+            KeAcquireSpinLock(&ctx->InspectionLock, &pendingIrql);
+            pendingNow = DlpInspectionMatches(&ctx->Inspection,
+                    InterlockedCompareExchange(&ctx->ContentVersion, 0, 0),
+                    InterlockedCompareExchange(&gDlpData.Epoch, 0, 0)) &&
+                ctx->Inspection.Pending != 0;
+            KeReleaseSpinLock(&ctx->InspectionLock, pendingIrql);
+        }
         FltReleaseContext((PFLT_CONTEXT)ctx);
+    }
+    /* Windows-file safety (read_policy.h), from the classifier's stamp only: a
+     * TrustedInstaller-owned file is never denied; a lenient read (OS file or
+     * Windows service) is denied only on a known-sensitive verdict, or, for a
+     * service on a non-OS file, while the agent is still inspecting it. */
+    if (osClass == DLP_OS_FILE_WINDOWS) {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+    if (verdict == DLP_EXFIL_UNKNOWN && reason == DLP_REASON_READ && gDlpData.ExfilReadFailBlock &&
+        (osClass == DLP_OS_FILE_LENIENT || (!pendingNow && DlpRequestorIsWindowsService(Data)))) {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
     /* Deny a KNOWN-sensitive mapping; and, when fail-secure is configured, also
      * deny an UNKNOWN one (an exfil tool mapping an in-scope file we have not yet

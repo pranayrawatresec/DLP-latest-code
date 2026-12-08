@@ -353,9 +353,184 @@ pub struct EdmSourceHit {
     pub rows_hit: Vec<EdmRowHit>,
 }
 
+/// Token n-gram views for the two re-joined candidate types, built once per
+/// scan so a candidate is a borrowed slice instead of a fresh allocation:
+/// `text` n-grams are contiguous in the tokens joined by single spaces, and
+/// `id` n-grams are contiguous in the per-token upper-cased concatenation
+/// (`str::to_uppercase` maps every char independently, so upper-casing the
+/// concatenation equals concatenating the upper-cased tokens).
+struct NgramViews {
+    text: String,
+    /// Byte range of token i in `text`.
+    text_start: Vec<usize>,
+    text_end: Vec<usize>,
+    id: String,
+    /// Byte offset of token i in `id`, plus a final sentinel at `id.len()`.
+    id_start: Vec<usize>,
+}
+
+impl NgramViews {
+    fn new(tokens: &[String]) -> Self {
+        let mut text = String::with_capacity(tokens.iter().map(|t| t.len() + 1).sum());
+        let mut text_start = Vec::with_capacity(tokens.len());
+        let mut text_end = Vec::with_capacity(tokens.len());
+        let mut id = String::with_capacity(text.capacity());
+        let mut id_start = Vec::with_capacity(tokens.len() + 1);
+        for (i, t) in tokens.iter().enumerate() {
+            if i > 0 {
+                text.push(' ');
+            }
+            text_start.push(text.len());
+            text.push_str(t);
+            text_end.push(text.len());
+            id_start.push(id.len());
+            id.push_str(&t.to_uppercase());
+        }
+        id_start.push(id.len());
+        NgramViews { text, text_start, text_end, id, id_start }
+    }
+
+    /// Every `text` or `id` candidate (n = 1..=MAX_NGRAM_TOKENS) with the index
+    /// of its first token: exactly the values `candidates_for_type` builds.
+    fn for_each<'a>(&'a self, field_type: &str, mut visit: impl FnMut(&'a str, usize)) {
+        let count = self.text_start.len();
+        for n in 1..=MAX_NGRAM_TOKENS.min(count) {
+            for i in 0..=count - n {
+                let value = if field_type == "text" {
+                    &self.text[self.text_start[i]..self.text_end[i + n - 1]]
+                } else {
+                    &self.id[self.id_start[i]..self.id_start[i + n]]
+                };
+                visit(value, i);
+            }
+        }
+    }
+}
+
+/// Distinct candidate values remembered per (source, field type) so a repeat
+/// is not hashed again (logs, exports and tables repeat most n-grams). Bounded
+/// so a huge file cannot grow it without limit; a value beyond the bound is
+/// hashed at every occurrence, so the bound never changes the result.
+const DEDUP_MAX_VALUES: usize = 262_144;
+
 /// Match the normalized token stream against every EDM source in the bundle.
 /// `tokens` must come from the same `normalize()` pass as the IDM matcher.
+///
+/// Same result as hashing every candidate of every field one field at a time
+/// (`match_edm_reference`, which the tests compare against), with three savings
+/// that change no outcome: candidates are generated once per field TYPE and
+/// probed for every field of that type; `text`/`id` candidates are borrowed
+/// slices; and a value whose salted hashes all missed the bloom filter is not
+/// hashed again when it repeats. A value that passed the filter is re-probed at
+/// every occurrence, so each position still reaches the proximity rule.
 pub fn match_edm(bundle: &Bundle, tokens: &[String]) -> Vec<EdmSourceHit> {
+    use std::collections::HashMap;
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    // Char offset of each token in the canonical text (tokens + single spaces).
+    let mut starts = Vec::with_capacity(tokens.len());
+    let mut pos = 0usize;
+    for t in tokens {
+        starts.push(pos);
+        pos += t.chars().count() + 1;
+    }
+    let mut views: Option<NgramViews> = None;
+
+    let mut hits = Vec::new();
+    for (source_index, source) in bundle.header.edm_sources.iter().enumerate() {
+        // No salt => no way to hash candidates => this source cannot match.
+        let Some(salt) = bundle.header.edm_salts.get(&source.source_id).and_then(|h| hex_decode(h))
+        else {
+            continue;
+        };
+
+        // (source, row) -> matched cells as (pos, field_id).
+        let mut rows: BTreeMap<u32, Vec<(usize, u16)>> = BTreeMap::new();
+        let mut types: Vec<&str> = Vec::new();
+        for field in &source.fields {
+            if !types.contains(&field.field_type.as_str()) {
+                types.push(field.field_type.as_str());
+            }
+        }
+        for field_type in types {
+            let field_ids: Vec<u16> = source.fields.iter()
+                .filter(|f| f.field_type == field_type)
+                .map(|f| f.field_id)
+                .collect();
+            // Probe one candidate against every field of this type; true when
+            // any salted hash passed the bloom filter.
+            let probe = |value: &str, at: usize, rows: &mut BTreeMap<u32, Vec<(usize, u16)>>| -> bool {
+                let mut passed = false;
+                for &field_id in &field_ids {
+                    let hash = hash_field(&salt, field_id, value);
+                    if !bundle.bloom_has(hash) {
+                        continue;
+                    }
+                    passed = true;
+                    for entry in bundle.lookup_edm(hash) {
+                        if entry.source_index as usize == source_index && entry.field_id == field_id {
+                            rows.entry(entry.row_id).or_default().push((at, field_id));
+                        }
+                    }
+                }
+                passed
+            };
+            if field_type == "text" || field_type == "id" {
+                let views = views.get_or_insert_with(|| NgramViews::new(tokens));
+                let mut seen: HashMap<&str, bool> = HashMap::new();
+                views.for_each(field_type, |value, i| match seen.get(value) {
+                    Some(false) => {}
+                    Some(true) => {
+                        probe(value, starts[i], &mut rows);
+                    }
+                    None => {
+                        let passed = probe(value, starts[i], &mut rows);
+                        if seen.len() < DEDUP_MAX_VALUES {
+                            seen.insert(value, passed);
+                        }
+                    }
+                });
+            } else {
+                for cand in candidates_for_type(tokens, &starts, field_type) {
+                    probe(&cand.value, cand.pos, &mut rows);
+                }
+            }
+        }
+
+        let primary: BTreeSet<u16> =
+            source.fields.iter().filter(|f| f.primary).map(|f| f.field_id).collect();
+        let mut rows_hit = Vec::new();
+        for (row_id, mut cells) in rows {
+            cells.sort_unstable();
+            cells.dedup();
+            if !row_qualifies(&cells, &primary) {
+                continue;
+            }
+            let field_ids: BTreeSet<u16> = cells.iter().map(|&(_, f)| f).collect();
+            let fields = field_ids
+                .iter()
+                .filter_map(|id| {
+                    source.fields.iter().find(|f| f.field_id == *id).map(|f| f.name.clone())
+                })
+                .collect();
+            rows_hit.push(EdmRowHit { row_id, fields });
+        }
+        if !rows_hit.is_empty() {
+            hits.push(EdmSourceHit {
+                source_id: source.source_id.clone(),
+                name: source.name.clone(),
+                rows_hit,
+            });
+        }
+    }
+    hits
+}
+
+/// The original one-field-at-a-time matcher, kept as the oracle `match_edm`
+/// must agree with.
+#[cfg(test)]
+fn match_edm_reference(bundle: &Bundle, tokens: &[String]) -> Vec<EdmSourceHit> {
     if tokens.is_empty() {
         return Vec::new();
     }
@@ -441,4 +616,60 @@ fn row_qualifies(cells: &[(usize, u16)], primary: &BTreeSet<u16>) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod match_equivalence_tests {
+    use super::*;
+
+    fn fixture() -> Bundle {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../dlp-management-server/test/fixtures/bundle-sample");
+        Bundle::load(&std::fs::read(dir.join("sample.bundle")).unwrap(),
+            &std::fs::read(dir.join("ca-cert.pem")).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn ngram_views_yield_exactly_the_built_candidates() {
+        let tokens: Vec<String> = normalize("Straße ǆungla ﬁle Ωmega ab 1234 «x» İstanbul ß end").tokens;
+        let starts: Vec<usize> = {
+            let mut p = 0;
+            tokens.iter().map(|t| { let s = p; p += t.chars().count() + 1; s }).collect()
+        };
+        let views = NgramViews::new(&tokens);
+        for ty in ["text", "id"] {
+            let mut got: Vec<(String, usize)> = Vec::new();
+            views.for_each(ty, |v, i| got.push((v.to_string(), starts[i])));
+            let want: Vec<(String, usize)> = candidates_for_type(&tokens, &starts, ty)
+                .into_iter().map(|c| (c.value, c.pos)).collect();
+            assert_eq!(got, want, "{ty}");
+        }
+    }
+
+    #[test]
+    fn optimized_matcher_agrees_with_reference() {
+        let bundle = fixture();
+        let row = "Smith, John service AB-1234 born 14/03/1988. Jane Doe CD 5678 on 1990-07-02. \
+                   O'Brien, Pat EF9012 5 Mar 1979.";
+        let filler = "The convoy departed at dawn and reached the ridge by noon without incident. ";
+        let mut long = String::new();
+        for i in 0..400 {
+            long.push_str(filler);
+            if i % 37 == 0 { long.push_str(row); }
+            if i % 53 == 0 { long.push_str("Smith John "); } // name alone: never a row
+        }
+        let far = format!("Smith John {} AB-1234", filler.repeat(10)); // outside the window
+        let cases = [
+            String::new(), "word".into(), row.into(), row.repeat(300), long, far,
+            "SMITH JOHN ab1234 14 Mar 1988".into(), "smith john ab 1234".into(),
+        ];
+        let mut any_hit = false;
+        for text in &cases {
+            let tokens = normalize(text).tokens;
+            let fast = match_edm(&bundle, &tokens);
+            assert_eq!(fast, match_edm_reference(&bundle, &tokens), "case of {} chars", text.len());
+            any_hit |= !fast.is_empty();
+        }
+        assert!(any_hit, "the cases must exercise real row hits");
+    }
 }

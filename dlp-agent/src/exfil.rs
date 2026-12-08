@@ -367,6 +367,20 @@ pub fn compute_reader_snapshot(
             continue;
         }
 
+        // Preview renderers are never sanctioned, whatever an allow rule says: the
+        // preview pane shows a document outside every viewer protection
+        // (`crate::previewhost`).
+        if crate::previewhost::process_renders_previews(pid, created, &image) {
+            set.insert(pid);
+            continue;
+        }
+        // Nor are tools that pack, encode or ship a file (shells, script hosts,
+        // archivers, encoders, uploaders), also when renamed (`crate::packtools`).
+        if crate::packtools::process_is_pack_tool(pid, created, &image) {
+            set.insert(pid);
+            continue;
+        }
+
         // Deny-override wins over any allow. Cheap deny matchers (path/name) first
         // — no signature work — so a name deny like "ms-teams.exe" blocks the app
         // immediately even though a publisher allow would otherwise trust it.

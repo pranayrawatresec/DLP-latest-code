@@ -32,7 +32,7 @@ use anyhow::{Context, Result};
 use config::Config;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use storage::Storage;
 use usb::{ActionTaken, UsbIncident};
 use x509_cert::der::DecodePem;
@@ -1930,8 +1930,15 @@ fn post_incident_body(cfg: &Config, storage: &Storage, body: &str) -> Result<Str
     Ok(ir.id)
 }
 
-/// Build the wire body (spec §4) for a USB incident that carries a verdict.
+/// Build the wire body (spec §4) for a USB incident that carries a verdict,
+/// attributed to the user of this process's session (see `notify::current_user`).
 fn usb_incident_body(inc: &UsbIncident) -> Option<String> {
+    usb_incident_body_as(inc, notify::current_user())
+}
+
+/// [`usb_incident_body`] attributed to `os_user` (the user of the session the
+/// process involved runs in — console or Remote Desktop).
+fn usb_incident_body_as(inc: &UsbIncident, os_user: Option<String>) -> Option<String> {
     let verdict = inc.verdict.as_ref()?;
     serde_json::to_string(&IncidentRequest {
         channel: &inc.channel,
@@ -1939,7 +1946,7 @@ fn usb_incident_body(inc: &UsbIncident) -> Option<String> {
         file_sha256: &inc.file_sha256,
         verdict,
         action_taken: Some(action_taken_label(inc.action_taken)),
-        os_user: notify::current_user(),
+        os_user,
         key_id: inc.key_id.as_deref(),
         sealed_sha256: inc.sealed_sha256.as_deref(),
     })
@@ -1955,6 +1962,13 @@ fn usb_incident_body(inc: &UsbIncident) -> Option<String> {
 fn incident_wire_body(cfg: &Config, inc: &UsbIncident) -> Option<String> {
     notify::on_block_for_incident(&cfg.notify, inc);
     usb_incident_body(inc)
+}
+
+/// [`incident_wire_body`] for an incident about a process in `session`: the
+/// notice goes to that session and the incident names its user.
+fn incident_wire_body_in(cfg: &Config, inc: &UsbIncident, session: Option<u32>) -> Option<String> {
+    notify::on_block_in_session(&cfg.notify, inc, session);
+    usb_incident_body_as(inc, notify::user_for_session(session))
 }
 
 /// usb-monitor: run the removable-media device-control + copy-audit loop.
@@ -2101,7 +2115,7 @@ fn cmd_usb_guard(cfg: &Config, storage: &Storage, args: &[String]) -> Result<()>
 
     // Same sink shape as cmd_usb_monitor: post verdict-bearing incidents over
     // mTLS; on failure or when unenrolled, queue them on disk (bounded).
-    let sink = |inc: UsbIncident| match incident_wire_body(cfg, &inc) {
+    let sink = |inc: UsbIncident, pid: Option<u32>| match incident_wire_body_in(cfg, &inc, pid.and_then(usersession::process_session)) {
         Some(body) => {
             if storage.has_identity() {
                 match post_incident_body(cfg, storage, &body) {
@@ -2364,7 +2378,7 @@ fn run_endpoint(cfg: &Config, storage: &Storage, stop: Arc<std::sync::atomic::At
     }
     // Persist audit metadata off the guard, and send it off the spooler.
     let spool_dir = state_dir.clone();
-    let audit = incident_dispatch::Dispatcher::start(stop.clone(), move |(body, inc, notice_cfg): (Option<String>, UsbIncident, config::NotifyConfig)| {
+    let audit = incident_dispatch::Dispatcher::start(stop.clone(), move |(body, inc, notice_cfg, session): (Option<String>, UsbIncident, config::NotifyConfig, Option<u32>)| {
         if let Some(body) = body {
             if let Err(e) = usb::queue::IncidentQueue::new(&spool_dir).enqueue(&body) {
                 tracing::error!(error = %e, "could not persist audit incident");
@@ -2372,7 +2386,7 @@ fn run_endpoint(cfg: &Config, storage: &Storage, stop: Arc<std::sync::atomic::At
         }
         // Process creation can trigger new filter callbacks. Dispatch notices
         // only after the guard has been released to answer those callbacks.
-        notify::on_block_for_incident(&notice_cfg, &inc);
+        notify::on_block_in_session(&notice_cfg, &inc, session);
     })?;
     {
         let shared = shared.clone();
@@ -2404,11 +2418,14 @@ fn run_endpoint(cfg: &Config, storage: &Storage, stop: Arc<std::sync::atomic::At
         let _guard = supervised_thread("guard", stop.clone(), Duration::from_secs(3), move || {
             let storage = Storage::new(state_dir.clone());
             let shared_s = shared.clone();
-            let mut sink = |inc: UsbIncident| {
+            let mut sink = |inc: UsbIncident, pid: Option<u32>| {
                 let snap = supervise::snapshot_config(&shared_s);
-                let body = usb_incident_body(&inc);
+                // The session of the process stopped (console or Remote Desktop):
+                // its user is on the incident and gets the notice.
+                let session = pid.and_then(usersession::process_session);
+                let body = usb_incident_body_as(&inc, notify::user_for_session(session));
                 let bytes = body.as_ref().map_or(512, |b| b.len()).saturating_mul(2).saturating_add(1024);
-                audit.send((body, inc, snap.notify.clone()), bytes);
+                audit.send((body, inc, snap.notify.clone(), session), bytes);
             };
             if let Err(e) = kguard::run(&shared, &storage, Some(&health), Some(&stop_w), &mut sink) {
                 tracing::warn!(error = %e, "guard ended (driver not loaded?) — supervisor will retry");
@@ -2481,9 +2498,10 @@ fn run_endpoint(cfg: &Config, storage: &Storage, stop: Arc<std::sync::atomic::At
                     key_id: None,
                     sealed_sha256: None,
                 };
-                let body = usb_incident_body(&inc);
+                let session = usersession::process_session(pid);
+                let body = usb_incident_body_as(&inc, notify::user_for_session(session));
                 let bytes = body.as_ref().map_or(512, |b| b.len()).saturating_mul(2).saturating_add(1024);
-                audit.send((body, inc, snap.notify.clone()), bytes);
+                audit.send((body, inc, snap.notify.clone(), session), bytes);
             };
             kguard::deny_drain_loop(&stop_w, 2000, report);
         }));
@@ -2622,11 +2640,16 @@ fn run_endpoint(cfg: &Config, storage: &Storage, stop: Arc<std::sync::atomic::At
     }
 
     // (e) CLIPBOARD SESSION SUPERVISOR — the DLPAgent service runs in Session 0,
-    // which has its own clipboard, NOT the interactive user's. So spawn the
-    // clipboard helper INTO the user session (WTS + CreateProcessAsUserW) and keep
-    // it alive: relaunch on exit (logoff/crash), on session change, or when the
-    // policy changes (off<->monitor<->enforce, block_images, fail_block). The child
-    // reads the cached clipboard policy the check-in/resync workers keep fresh.
+    // which has its own clipboard, NOT the user's. So run one clipboard helper
+    // INSIDE every session with a logged-on user (WTS + CreateProcessAsUserW): the
+    // physical console AND Remote Desktop sessions. Over Remote Desktop the user
+    // works in an RDP session while the console shows the login screen, so
+    // following the console alone left an RDP user's clipboard unwatched — and the
+    // RDP clipboard is shared with the connecting computer. Each helper is kept
+    // alive: relaunched on exit (logoff/crash) or when the policy changes
+    // (off<->monitor<->enforce, block_images, fail_block), and stopped when its
+    // session logs off. Helpers read the cached clipboard policy the check-in/
+    // resync workers keep fresh.
     #[cfg(windows)]
     {
         let stop_w = stop.clone();
@@ -2636,58 +2659,61 @@ fn run_endpoint(cfg: &Config, storage: &Storage, stop: Arc<std::sync::atomic::At
             stop.clone(),
             Duration::from_secs(5),
             move || {
+                use std::collections::HashMap;
                 let storage = Storage::new(state_dir.clone());
-                let mut child: Option<usersession::SessionChild> = None;
-                // (session, mode, block_images, fail_block) the live child was started with.
-                let mut applied: Option<(u32, clippolicy::ClipboardMode, bool, bool)> = None;
+                // session -> (helper, the (mode, block_images, fail_block) it started with)
+                let mut helpers: HashMap<u32, (usersession::SessionChild, (clippolicy::ClipboardMode, bool, bool))> = HashMap::new();
+                // Spawn failures are retried every pass but logged once a minute per session.
+                let mut warned: HashMap<u32, Instant> = HashMap::new();
                 loop {
                     if stop_w.load(Ordering::Relaxed) {
                         break;
                     }
                     let policy = checkin::load_clipboard_policy(&storage);
-                    let session = usersession::active_console_session();
-
-                    // Reap a child that has exited (logoff / crash).
-                    if let Some(c) = &child {
-                        if !c.is_alive() {
-                            child = None;
-                            applied = None;
-                        }
-                    }
-
-                    if policy.is_off() || session.is_none() {
-                        // No interactive user, or protection off — ensure no child.
-                        if let Some(c) = child.take() {
-                            c.terminate();
-                            applied = None;
-                        }
+                    let want = (policy.mode, policy.block_images, policy.fail_block);
+                    let sessions: Vec<u32> = if policy.is_off() {
+                        Vec::new()
                     } else {
-                        let sess = session.unwrap();
-                        let want = (sess, policy.mode, policy.block_images, policy.fail_block);
-                        let stale = child.is_none()
-                            || applied != Some(want)
-                            || child.as_ref().map(|c| c.session) != Some(sess);
-                        if stale {
-                            if let Some(c) = child.take() {
-                                c.terminate();
+                        usersession::user_sessions().into_iter().map(|s| s.id).collect()
+                    };
+
+                    // Stop helpers whose session logged off, that exited (crash),
+                    // or that run an outdated policy; protection off stops them all.
+                    helpers.retain(|session, (child, applied)| {
+                        let keep = sessions.contains(session) && child.is_alive() && *applied == want;
+                        if !keep {
+                            child.terminate();
+                        }
+                        keep
+                    });
+                    warned.retain(|session, _| sessions.contains(session));
+
+                    for &sess in &sessions {
+                        if helpers.contains_key(&sess) {
+                            continue;
+                        }
+                        match usersession::spawn_in_session(sess, &["clipboard-agent"]) {
+                            Ok(c) => {
+                                tracing::info!(session = sess, user = usersession::session_user(sess).as_deref().unwrap_or(""),
+                                    mode = %policy.mode, "spawned clipboard helper in user session");
+                                helpers.insert(sess, (c, want));
+                                warned.remove(&sess);
                             }
-                            match usersession::spawn_in_session(sess, &["clipboard-agent"]) {
-                                Ok(c) => {
-                                    tracing::info!(session = sess, mode = %policy.mode, "spawned clipboard helper in user session");
-                                    child = Some(c);
-                                    applied = Some(want);
-                                }
-                                Err(e) => {
+                            Err(e) => {
+                                let due = warned.get(&sess).map_or(true, |t| t.elapsed() >= Duration::from_secs(60));
+                                if due {
                                     tracing::warn!(error = %e, session = sess, "could not spawn clipboard helper (will retry)");
-                                    applied = None;
+                                    warned.insert(sess, Instant::now());
                                 }
                             }
                         }
                     }
-                    sleep_interruptible(5, &stop_w);
+                    // A short pass: a new logon (console or Remote Desktop) is
+                    // covered within about two seconds.
+                    sleep_interruptible(2, &stop_w);
                 }
-                if let Some(c) = child.take() {
-                    c.terminate();
+                for (_, (child, _)) in helpers.drain() {
+                    child.terminate();
                 }
             },
         ));
@@ -2764,7 +2790,7 @@ pub fn init_file_logging() {
     use std::io::Write;
     use std::sync::Mutex;
 
-    let dir = PathBuf::from(r"C:\ProgramData\DLPAgent\logs");
+    let dir = PathBuf::from(kguard::AGENT_LOG_DIR);
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("dlp-agent.log");
 

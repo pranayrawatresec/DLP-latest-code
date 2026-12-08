@@ -28,6 +28,8 @@ pub mod storage;
 pub mod supervise;
 pub mod trustdest;
 pub mod trustedreaders;
+pub mod previewhost;
+pub mod packtools;
 pub mod ml;
 pub mod mlpolicy;
 pub mod readstate;

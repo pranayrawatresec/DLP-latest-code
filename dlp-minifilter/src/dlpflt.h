@@ -303,6 +303,8 @@ typedef struct _DLP_DENY_DRAIN_REPLY {
 #define DLP_BREAKER_RETRY_100NS   (2ULL * 1000 * 10000)
 #include "breaker.h"
 #include "native_unknown.h"
+#include "section_sync.h"
+#include "preview_guard.h"
 #include "inspection_cache.h"
 
 /* Known-bad content-hash fast path (item 10). Bounded ring of SHA-256 digests
@@ -374,6 +376,12 @@ typedef struct _DLP_STREAM_CONTEXT {
     volatile LONG NativeUnknownKind;
     volatile LONG NativeUnknownVersion;
     volatile LONG NativeUnknownEpoch;
+    /* Windows-file safety (read_policy.h): DLP_OS_FILE_* for this stream, valid
+     * while OsFileVersion == ContentVersion + 1 (0 = not yet determined). Set by
+     * the classifier; read by the cache-only section path, which must not query
+     * names or security. */
+    volatile LONG OsFileClass;
+    volatile LONG OsFileVersion;
     /* NOTE: repeat-deny audit dedup is NOT here — a stream context is shared across
      * every open of a file, so it cannot count distinct opens/processes. That lives
      * in the per-open DLP_HANDLE_CONTEXT (DenyReported) instead. */
@@ -553,6 +561,12 @@ typedef struct _DLP_FLT_DATA {
     DLP_SENSFILE_ENTRY CleanFile[DLP_CLEANFILE_MAX];
     LONG               CleanFileNext;     /* ring cursor                          */
 
+    /* Preview guard (preview_guard.h): process role memo keyed by PID + create
+     * time, so the image name is resolved once per process, not once per open. */
+    KSPIN_LOCK         PreviewRoleLock;
+    DLP_PREVIEW_ROLE_ENTRY PreviewRoles[DLP_PREVIEW_ROLE_MAX];
+    LONG               PreviewRoleNext;   /* ring cursor                          */
+
     /* Process-notify registration (PsSetCreateProcessNotifyRoutineEx). */
     BOOLEAN         ProcNotifyRegistered;
 
@@ -589,6 +603,7 @@ typedef struct _DLP_FLT_DATA {
     volatile LONG   ExfilEpoch;             /* bumped on each full-replace push       */
     volatile LONG   ExfilCount;             /* live entries (diagnostics)             */
     volatile LONG   ExfilAllowlist;         /* absence is restricted in this posture */
+    volatile LONG   ExfilGrantsReady;       /* 1 after the agent's first allowlist grant set this boot; never cleared */
 
     /* Remote-session (RDP) read-deny set (agent-pushed, DLP_SESSION_UPDATE). A read
      * whose requestor lives in one of these sessions is gated exactly like an exfil

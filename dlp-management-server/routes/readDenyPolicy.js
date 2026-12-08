@@ -44,7 +44,8 @@ function policyJson(row) {
 // A watch path is a folder prefix on the fixed volume, e.g. "\Users". It must be
 // backslash-anchored, printable, and bounded. "\" (the whole volume) IS allowed —
 // unlike a bare drive root in a TRUST rule, watching everything is a deliberate
-// (heavy) protection choice, not a bypass.
+// (heavy) protection choice, not a bypass. One combination with it is refused:
+// see unbootableCombination below.
 function normalizeWatchPath(raw) {
   const s = raw.trim().replace(/\//g, '\\').replace(/\\+$/g, '');
   return s === '' ? '\\' : s;
@@ -56,6 +57,23 @@ function validWatchPath(p) {
   // eslint-disable-next-line no-control-regex
   if (/[\x00-\x1f\x7f]/.test(s)) return false;
   return /^[\\/]/.test(s); // must start with a path separator
+}
+
+// Enforce + allowlist + fail-block over the WHOLE fixed drive: every process the
+// agent has not granted (all of Windows, until its grant scan catches up) has
+// every file read inspected, and any read that cannot be verified in time is
+// denied. On 2026-12-07 this policy made a PC fail to boot and broke Windows
+// services in the live session. The driver no longer enforces allowlist posture
+// before the agent's first grant set, but the live-session risk remains, so the
+// console refuses to save it.
+function unbootableCombination(mode, posture, scanFixed, watchPaths, failBlock) {
+  return (
+    mode === 'enforce' &&
+    posture === 'allowlist' &&
+    failBlock === true &&
+    scanFixed === true &&
+    watchPaths.includes('\\')
+  );
 }
 
 function validatePolicy(body) {
@@ -112,6 +130,15 @@ function validatePolicy(body) {
     return {
       ok: false,
       error: 'pick at least one folder to watch (e.g. \\Users), or turn off fixed-drive scanning',
+    };
+  }
+  if (unbootableCombination(mode, posture, body.scanFixed, watchPaths, body.failBlock)) {
+    return {
+      ok: false,
+      error:
+        'enforce + allowlist + fail-block on the whole drive (\\) makes every Windows process ' +
+        'an untrusted reader of every file and can stop Windows from starting. Watch specific ' +
+        'folders (e.g. \\Users), or turn fail-block off.',
     };
   }
   return {
@@ -329,3 +356,5 @@ router.delete('/group/:groupId', requirePermission('read_deny_policy:write'), as
 });
 
 module.exports = router;
+
+module.exports.validatePolicy = validatePolicy;

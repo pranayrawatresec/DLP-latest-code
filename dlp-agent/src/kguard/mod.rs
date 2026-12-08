@@ -877,7 +877,7 @@ pub fn run<R>(
     mut report: R,
 ) -> Result<()>
 where
-    R: FnMut(UsbIncident),
+    R: FnMut(UsbIncident, Option<u32>),
 {
     use anyhow::Context;
     use windows::core::PCWSTR;
@@ -1491,7 +1491,7 @@ fn message_loop<R>(
     report: &mut R,
 ) -> Result<LoopEnd>
 where
-    R: FnMut(UsbIncident),
+    R: FnMut(UsbIncident, Option<u32>),
 {
     use std::sync::atomic::Ordering;
 
@@ -1543,7 +1543,7 @@ where
         done: AtomicBool::new(false),
         end: std::sync::Mutex::new(None),
     };
-    let (tx, rx) = std::sync::mpsc::channel::<UsbIncident>();
+    let (tx, rx) = std::sync::mpsc::channel::<(UsbIncident, u32)>();
     let outcomes: Vec<Result<()>> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..SCAN_WORKERS)
             .map(|_| {
@@ -1563,8 +1563,8 @@ where
             })
             .collect();
         drop(tx);
-        while let Ok(incident) = rx.recv() {
-            report(incident);
+        while let Ok((incident, pid)) = rx.recv() {
+            report(incident, Some(pid));
         }
         handles
             .into_iter()
@@ -1635,7 +1635,7 @@ impl ScanShared<'_> {
 
 /// One receive/score/reply loop. See the note at its call site in `message_loop`.
 #[cfg(windows)]
-fn scan_worker(ctl: &ScanShared<'_>, incidents: std::sync::mpsc::Sender<UsbIncident>) -> Result<()> {
+fn scan_worker(ctl: &ScanShared<'_>, incidents: std::sync::mpsc::Sender<(UsbIncident, u32)>) -> Result<()> {
     use std::mem::size_of;
     use std::sync::atomic::Ordering;
     use windows::core::PCWSTR;
@@ -1836,6 +1836,9 @@ fn scan_worker(ctl: &ScanShared<'_>, incidents: std::sync::mpsc::Sender<UsbIncid
         // The previous contents were wiped before this receive. Also wipe extra
         // actual bytes of a malformed packet, even if its declared length is zero.
         content_hw = received.saturating_sub(content_start).min(DLP_MAX_CONTENT);
+        // The driver's reply clock is already running: every budget below is
+        // measured from here.
+        let received_at = std::time::Instant::now();
         let (mut req, valid_frame) = match decode_scan_payload(payload) {
             Ok(request) => (request, true),
             Err(error) => {
@@ -1872,7 +1875,7 @@ fn scan_worker(ctl: &ScanShared<'_>, incidents: std::sync::mpsc::Sender<UsbIncid
             (None, None, Some(DLP_VERDICT_NOVERDICT))
         } else if wire_reason == dlp_agent::capture::OBSERVE_REASON {
             let hold_started = std::time::Instant::now();
-            match dlp_agent::capture::authorize_sensitive_reader(req.process_id, &|| dlp_agent::notify::on_capture_wait(&cfg.notify)) {
+            match dlp_agent::capture::authorize_sensitive_reader(req.process_id, &|| dlp_agent::notify::on_capture_wait(&cfg.notify, dlp_agent::usersession::process_session(req.process_id))) {
                 Ok(()) => (Some(false), None, Some(DLP_VERDICT_ALLOW)),
                 Err(error) => {
                     tracing::warn!(elapsed_ms = hold_started.elapsed().as_millis() as u64, error=format_args!("{error:#}"),"sensitive reader capture protection is unverified; protected read must fail closed in Enforce");
@@ -1896,10 +1899,41 @@ fn scan_worker(ctl: &ScanShared<'_>, incidents: std::sync::mpsc::Sender<UsbIncid
             let identity = (req.hash_complete == 1).then(|| (crate::ml::CacheKey::from_bytes(req.content_hash), req.file_size));
             req.reason = classification_reason(req.reason);
             let filename = basename_of(&device_path);
-            if cached_scan_needs_content(wire_reason, identity, &filename) {
+            // Large content on a synchronous read is scored within the reply
+            // budget or held PENDING (see detect::bounded), never left to time
+            // out into the fail mode.
+            let mut precomputed = None;
+            let mut hold = false;
+            let own_log = wire_reason == DLP_REASON_READ && is_agent_own_log(&device_path);
+            if wire_reason == DLP_REASON_READ && !own_log && content.len() > detect::bounded::INLINE_MAX_BYTES {
+                if let Some(b) = bundle.as_ref() {
+                    if identity.and_then(|(key, _)| detect::fullcache::lookup(key, &filename)).is_none() {
+                        let store = identity.filter(|_| !truncated).map(|(key, _)| (key, filename.clone(), b.clone()));
+                        let on_done = move |v: &detect::Verdict| {
+                            if let Some((key, name, b)) = store {
+                                detect::fullcache::store(key, &name, &b, v);
+                            }
+                        };
+                        match detect::bounded::verdict_within(content, &filename, b, received_at + detect::bounded::BUDGET, on_done) {
+                            detect::bounded::Bounded::Ready(v) => precomputed = Some(v),
+                            detect::bounded::Bounded::Pending => hold = true,
+                        }
+                    }
+                }
+            }
+            if own_log {
+                // The agent's own log: written only by this service, never
+                // sensitive, and re-read by anything that tails it. Scoring
+                // it each time cost seconds per append (see is_agent_own_log).
+                (Some(false), None, Some(DLP_VERDICT_ALLOW))
+            } else if hold {
+                tracing::info!(pid = req.process_id, filename = %filename, content_len,
+                    "large read held until its inspection completes (this open is denied; the next one gets the verdict)");
+                (None, None, Some(DLP_VERDICT_PENDING))
+            } else if cached_scan_needs_content(wire_reason, identity, &filename) {
                 (None, None, Some(DLP_VERDICT_RESCAN))
             } else {
-                let (block, incident) = decide_with_identity(&cfg, kg, bundle.as_deref(), &device_path, content, truncated, wire_reason, sealer_healthy, identity);
+                let (block, incident) = decide_with_verdict(&cfg, kg, bundle.as_deref(), &device_path, content, truncated, wire_reason, sealer_healthy, identity, precomputed);
                 let override_reply = if block.is_none() && req.reason == DLP_REASON_READ {
                     // Unknown bytes still consult current ML and policy on every
                     // metadata request. Only the configured policy may deny an
@@ -1949,14 +1983,21 @@ fn scan_worker(ctl: &ScanShared<'_>, incidents: std::sync::mpsc::Sender<UsbIncid
         let sent = unsafe {
             FilterReplyMessage(port, &out.header, size_of::<ReplyMessage>() as u32)
         };
+        let elapsed_ms = received_at.elapsed().as_millis() as u64;
         if let Err(e) = sent {
-            tracing::warn!(error = %e, "FilterReplyMessage failed — the driver will apply FailMode");
+            tracing::warn!(error = %e, pid = req.process_id, image = %process_image(req.process_id),
+                filename = %basename_of(&device_path), content_len = req.content_length, elapsed_ms,
+                "FilterReplyMessage failed — the driver will apply FailMode");
+        } else if elapsed_ms >= 250 {
+            tracing::warn!(pid = req.process_id, image = %process_image(req.process_id),
+                filename = %basename_of(&device_path), content_len = req.content_length, elapsed_ms,
+                "slow scan reply (driver timeout is 500 ms)");
         }
 
         // The endpoint sink only hands audit metadata to its bounded spooler.
         // Reply first; neither HTTP nor disk persistence runs on this loop.
         if let Some(inc) = incident {
-            let _ = incidents.send(inc);
+            let _ = incidents.send((inc, req.process_id));
         }
     };
 
@@ -2128,6 +2169,107 @@ fn basename_of(path: &str) -> String {
     }
 }
 
+/// Where the service writes its log (`init_file_logging`).
+pub(crate) const AGENT_LOG_DIR: &str = r"C:\ProgramData\DLPAgent\logs";
+/// The live log and the copy rotated at start-up.
+const AGENT_LOG_NAMES: &[&str] = &["dlp-agent.log", "dlp-agent.log.1"];
+
+/// Whether a read targets the service's own log. Anything tailing it (an admin's
+/// `Get-Content -Wait`) re-opened a multi-megabyte file after every append, and
+/// each open cost a full inspection that outlived the driver's reply timeout.
+///
+/// The name alone is not trusted: ordinary users may create files in the logs
+/// directory. The file must be a plain file with a single link whose owner is
+/// SYSTEM or Administrators. A user-created file is owned by that user, and a
+/// hard link planted under the log's name (which could carry an admin-owned
+/// sensitive file's owner) has a second link, so neither is exempted.
+#[cfg(windows)]
+fn is_agent_own_log(device_path: &str) -> bool {
+    let Some(path) = ntvol::dos_path(device_path) else { return false };
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+        return false;
+    };
+    parent.to_string_lossy().eq_ignore_ascii_case(AGENT_LOG_DIR)
+        && AGENT_LOG_NAMES.iter().any(|n| n.eq_ignore_ascii_case(name))
+        && single_link_owned_by_system(&path)
+}
+
+#[cfg(not(windows))]
+fn is_agent_own_log(_device_path: &str) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn single_link_owned_by_system(path: &std::path::Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::{LocalFree, HANDLE, HLOCAL};
+    use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, GetSecurityInfo, SE_FILE_OBJECT};
+    use windows::Win32::Security::{OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID};
+    use windows::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT,
+    };
+    const READ_CONTROL: u32 = 0x0002_0000;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    // This service's own opens are passed through by the driver (self-skip).
+    let Ok(file) = std::fs::OpenOptions::new()
+        .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
+        .share_mode(7)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+    else {
+        return false;
+    };
+    let handle = HANDLE(file.as_raw_handle());
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(handle, &mut info) }.is_err()
+        || info.nNumberOfLinks != 1
+        || info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY.0 | FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+    {
+        return false;
+    }
+    let mut owner = PSID::default();
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    let rc = unsafe {
+        GetSecurityInfo(handle, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, Some(&mut owner), None, None, None, Some(&mut descriptor))
+    };
+    if rc.0 != 0 || owner.0.is_null() {
+        if !descriptor.0.is_null() {
+            unsafe { let _ = LocalFree(HLOCAL(descriptor.0)); }
+        }
+        return false;
+    }
+    let mut text = PWSTR::null();
+    let ok = unsafe { ConvertSidToStringSidW(owner, &mut text) }.is_ok() && !text.is_null();
+    let sid = if ok { unsafe { text.to_string().unwrap_or_default() } } else { String::new() };
+    unsafe {
+        if ok { let _ = LocalFree(HLOCAL(text.0 as *mut core::ffi::c_void)); }
+        let _ = LocalFree(HLOCAL(descriptor.0));
+    }
+    sid == "S-1-5-18" || sid == "S-1-5-32-544"
+}
+
+/// Image path of a process for diagnostics; empty when it cannot be read.
+#[cfg(windows)]
+fn process_image(pid: u32) -> String {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+        return String::new();
+    };
+    let mut buf = [0u16; 1024];
+    let mut size = buf.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(handle, PROCESS_NAME_FORMAT(0), PWSTR(buf.as_mut_ptr()), &mut size) }.is_ok();
+    unsafe { let _ = CloseHandle(handle); }
+    if ok { String::from_utf16_lossy(&buf[..size as usize]) } else { String::new() }
+}
+
 #[cfg(windows)]
 fn negotiate_inspection_cache(port: windows::Win32::Foundation::HANDLE) -> bool {
     use windows::Win32::Storage::InstallableFileSystems::FilterSendMessage;
@@ -2169,10 +2311,22 @@ fn bind_read_publication(port: windows::Win32::Foundation::HANDLE) -> dlp_agent:
 /// destination stands aside first — see `write_scan_override`).
 #[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 fn decide_with_identity(
     cfg: &Config, kg: &KguardConfig, bundle: Option<&Bundle>, device_path: &str,
     content: &[u8], truncated: bool, reason: u32, sealer_healthy: bool,
     identity: Option<(crate::ml::CacheKey, u64)>,
+) -> (Option<bool>, Option<UsbIncident>) {
+    decide_with_verdict(cfg, kg, bundle, device_path, content, truncated, reason, sealer_healthy, identity, None)
+}
+
+/// [`decide_with_identity`] with the fingerprint verdict for `content` already
+/// computed off the reply path (`detect::bounded`); `None` scores it inline.
+#[allow(clippy::too_many_arguments)]
+fn decide_with_verdict(
+    cfg: &Config, kg: &KguardConfig, bundle: Option<&Bundle>, device_path: &str,
+    content: &[u8], truncated: bool, reason: u32, sealer_healthy: bool,
+    identity: Option<(crate::ml::CacheKey, u64)>, precomputed: Option<detect::Verdict>,
 ) -> (Option<bool>, Option<UsbIncident>) {
     // The remote scope makes an independent access decision from sensitivity;
     // retain it before normalizing the content/ML execution path to READ.
@@ -2225,7 +2379,7 @@ fn decide_with_identity(
             }
         }
     }
-    let mut verdict = bundle.map(|b| full.unwrap_or_else(|| detect::verdict_bytes(content, &filename, b)));
+    let mut verdict = bundle.map(|b| full.or(precomputed).unwrap_or_else(|| detect::verdict_bytes(content, &filename, b)));
     // Capture classification has two independent positive signals. A missing
     // fingerprint bundle cannot suppress an already known ML positive, but it
     // can never establish CLEAN. This placeholder carries that missing signal
@@ -2577,7 +2731,7 @@ pub fn run<R>(
     _report: R,
 ) -> Result<()>
 where
-    R: FnMut(UsbIncident),
+    R: FnMut(UsbIncident, Option<u32>),
 {
     anyhow::bail!("usb-guard (kernel minifilter port client) is only available on Windows")
 }

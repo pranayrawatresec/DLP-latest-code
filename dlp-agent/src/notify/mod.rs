@@ -8,8 +8,9 @@
 //! # The Session-0 problem (why "Option A: spawn-into-session")
 //! The USB / clipboard / network guards run as a SYSTEM service in **Session 0**,
 //! which cannot draw a toast on the interactive desktop. So when we detect we are
-//! in Session 0 we re-launch ourselves (`dlp-agent toast …`) **inside the active
-//! user session** via `WTSQueryUserToken` + `CreateProcessAsUserW`; that child
+//! in Session 0 we re-launch ourselves (`dlp-agent toast …`) **inside the user's
+//! session** — the blocked process's session, console or Remote Desktop — via
+//! `WTSQueryUserToken` + `CreateProcessAsUserW`; that child
 //! renders the WinRT toast. `browser-host` already runs in the user session, so it
 //! renders directly. Everything is `#[cfg(windows)]` with cross-platform stubs.
 //!
@@ -34,7 +35,16 @@ use std::time::Instant;
 /// The single hook every channel's incident sink calls. Fires a toast iff the
 /// incident is an actual BLOCK and notifications are enabled + non-covert.
 /// Best-effort: any failure below is swallowed (logged) — enforcement stands.
+/// From the service, the notice goes to every session a user is attached to;
+/// use [`on_block_in_session`] when the blocked process is known.
 pub fn on_block_for_incident(cfg: &NotifyConfig, inc: &UsbIncident) {
+    on_block_in_session(cfg, inc, None);
+}
+
+/// [`on_block_for_incident`] for a block of a process running in `session`:
+/// the notice goes to that session (console or Remote Desktop) when it is a
+/// user session.
+pub fn on_block_in_session(cfg: &NotifyConfig, inc: &UsbIncident, session: Option<u32>) {
     if inc.action_taken != ActionTaken::Blocked {
         return; // audited / read-only / not-a-block: no toast
     }
@@ -46,12 +56,13 @@ pub fn on_block_for_incident(cfg: &NotifyConfig, inc: &UsbIncident) {
     }
     let reference = next_reference();
     let (title, body) = build_message(cfg, inc, &reference);
-    dispatch(&cfg.aumid, &title, &body);
+    dispatch(&cfg.aumid, &title, &body, session);
 }
 
 /// Tells the user a sensitive open is being verified. Called only when the wait
 /// is already noticeable; silent under the same policy as block toasts.
-pub fn on_capture_wait(cfg: &NotifyConfig) {
+/// `session` is the session of the process opening the file.
+pub fn on_capture_wait(cfg: &NotifyConfig, session: Option<u32>) {
     if !cfg.enabled || cfg.mode == NotifyMode::Covert {
         return;
     }
@@ -59,6 +70,7 @@ pub fn on_capture_wait(cfg: &NotifyConfig) {
         &cfg.aumid,
         &cfg.org_name,
         "Verifying screen-capture protection before opening this file...",
+        session,
     );
 }
 
@@ -69,10 +81,19 @@ pub fn show_toast_from_cli(title: &str, body: &str, aumid: &str) -> anyhow::Resu
     show_toast(title, body, aumid)
 }
 
-/// Best-effort name of the interactive console user (for the incident's "who").
-/// `None` if it cannot be determined (e.g. no interactive session).
+/// Best-effort name of the user an incident raised by THIS process belongs to:
+/// the user of this process's own session (a per-session helper), or, from the
+/// service, the one user attached now (console or Remote Desktop). `None` if it
+/// cannot be determined or is ambiguous.
 pub fn current_user() -> Option<String> {
-    console_username()
+    user_for_session(crate::usersession::current_session())
+}
+
+/// The user of `session` (the session of the process involved in an incident),
+/// falling back as [`current_user`] does when that is not a user session.
+pub fn user_for_session(session: Option<u32>) -> Option<String> {
+    use crate::usersession as us;
+    us::attributed_user(session, &us::user_sessions(), us::session_user)
 }
 
 // ---------------------------------------------------------------------------
@@ -223,17 +244,12 @@ mod imp {
         GetTokenInformation, TokenSessionId, TOKEN_QUERY,
     };
     use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
-    use windows::Win32::System::RemoteDesktop::{
-        WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSQuerySessionInformationW, WTSQueryUserToken,
-        WTSUserName, WTS_CURRENT_SERVER_HANDLE,
-    };
+    use windows::Win32::System::RemoteDesktop::WTSQueryUserToken;
     use windows::Win32::System::Threading::{
         CreateProcessAsUserW, GetCurrentProcess, OpenProcessToken, CREATE_NO_WINDOW,
         CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION, STARTUPINFOW,
     };
     use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
-
-    const INVALID_SESSION: u32 = 0xFFFF_FFFF;
 
     /// Show a WinRT toast in the current session under `aumid`.
     pub fn show_toast(title: &str, body: &str, aumid: &str) -> anyhow::Result<()> {
@@ -254,17 +270,22 @@ mod imp {
 
     /// Decide where the toast must render and get it there. Never propagates an
     /// error — the block already happened; a toast failure is only logged.
-    pub fn dispatch(aumid: &str, title: &str, body: &str) {
+    /// `target` is the session of the process that was stopped, when known.
+    pub fn dispatch(aumid: &str, title: &str, body: &str, target: Option<u32>) {
         match current_session() {
-            // Session 0 == the SYSTEM service: hop into the interactive session.
+            // Session 0 == the SYSTEM service: hop into the user's session. Not
+            // the console's: over Remote Desktop the user works in an RDP
+            // session while the console shows the login screen.
             Some(0) | None => {
-                let session = unsafe { WTSGetActiveConsoleSessionId() };
-                if session == INVALID_SESSION {
-                    tracing::debug!("no interactive console session — toast skipped (block stands)");
+                let sessions = crate::usersession::notice_sessions(target, &crate::usersession::user_sessions());
+                if sessions.is_empty() {
+                    tracing::debug!("no user session to notify — toast skipped (block stands)");
                     return;
                 }
-                if let Err(e) = spawn_toast_in_session(session, aumid, title, body) {
-                    tracing::warn!(error = %e, "could not deliver toast to user session (block stands)");
+                for session in sessions {
+                    if let Err(e) = spawn_toast_in_session(session, aumid, title, body) {
+                        tracing::warn!(error = %e, session, "could not deliver toast to user session (block stands)");
+                    }
                 }
             }
             // Already interactive (browser-host, or manual/admin run): render here.
@@ -378,32 +399,6 @@ mod imp {
         )
     }
 
-    /// The interactive console user's login name (best-effort), for the incident.
-    pub fn console_username() -> Option<String> {
-        unsafe {
-            let session = WTSGetActiveConsoleSessionId();
-            if session == INVALID_SESSION {
-                return None;
-            }
-            let mut buffer: PWSTR = PWSTR::null();
-            let mut bytes: u32 = 0;
-            WTSQuerySessionInformationW(
-                WTS_CURRENT_SERVER_HANDLE,
-                session,
-                WTSUserName,
-                &mut buffer,
-                &mut bytes,
-            )
-            .ok()?;
-            if buffer.is_null() {
-                return None;
-            }
-            let name = buffer.to_string().ok().filter(|s| !s.is_empty());
-            WTSFreeMemory(buffer.0 as *mut core::ffi::c_void);
-            name
-        }
-    }
-
     /// RAII closer for a token HANDLE.
     struct HandleGuard(HANDLE);
     impl Drop for HandleGuard {
@@ -418,32 +413,24 @@ mod imp {
 }
 
 #[cfg(windows)]
-fn dispatch(aumid: &str, title: &str, body: &str) {
-    imp::dispatch(aumid, title, body);
+fn dispatch(aumid: &str, title: &str, body: &str, target: Option<u32>) {
+    imp::dispatch(aumid, title, body, target);
 }
 #[cfg(windows)]
 fn show_toast(title: &str, body: &str, aumid: &str) -> anyhow::Result<()> {
     imp::show_toast(title, body, aumid)
-}
-#[cfg(windows)]
-fn console_username() -> Option<String> {
-    imp::console_username()
 }
 
 // ===========================================================================
 // Non-Windows stubs (so the crate builds + pure logic runs cross-platform)
 // ===========================================================================
 #[cfg(not(windows))]
-fn dispatch(_aumid: &str, _title: &str, _body: &str) {
+fn dispatch(_aumid: &str, _title: &str, _body: &str, _target: Option<u32>) {
     tracing::debug!("endpoint toast is Windows-only — skipped");
 }
 #[cfg(not(windows))]
 fn show_toast(_title: &str, _body: &str, _aumid: &str) -> anyhow::Result<()> {
     Ok(())
-}
-#[cfg(not(windows))]
-fn console_username() -> Option<String> {
-    None
 }
 
 // ---------------------------------------------------------------------------

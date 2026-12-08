@@ -11,6 +11,7 @@
     "worker": "node bin/fingerprint-worker.js",
     "test:ca": "node test/ca.test.js",
     "test:tokens": "node test/enrollmentTokens.test.js",
+    "test:readdeny-validate": "node test/readDenyPolicyValidate.test.js",
     "test:enroll": "node test/enrollment.test.js",
     "test:fingerprint": "node test/fingerprint.test.js",
     "test:extract": "node test/extract.test.js",

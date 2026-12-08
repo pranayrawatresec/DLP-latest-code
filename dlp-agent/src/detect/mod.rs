@@ -23,6 +23,7 @@ pub mod shingle;
 pub mod verdict;
 pub mod streams;
 pub mod fullcache;
+pub mod bounded;
 
 pub use bundle::Bundle;
 pub use decide::{decide, Bands, Decision, Severity};
