@@ -133,6 +133,18 @@ impl ClassifySink for QueueSink {
     }
 }
 
+/// The at-creation watcher's sink: same queue, but the job is admitted as
+/// urgent so a file the user just saved is not stuck behind the at-rest
+/// sweep's bulk backlog (see [`super::queue::enqueue_user_change`]). The
+/// walker keeps [`QueueSink`].
+pub struct UserChangeSink;
+
+impl ClassifySink for UserChangeSink {
+    fn submit(&self, job: ClassifyJob) -> bool {
+        super::queue::enqueue_user_change(job.key, job.content, job.file_name, job.truncated)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Counters
 // ---------------------------------------------------------------------------
@@ -525,14 +537,15 @@ impl CreationWatcher {
     }
 
     /// Construction for the service: the process-wide verdict cache published by
-    /// `queue::open_and_start`, plus the real queue sink.
+    /// `queue::open_and_start`, plus the real queue sink (urgent lane — the
+    /// user is waiting on what they just saved).
     ///
     /// `None` when no cache has been published — with no cache there is nothing
     /// for a producer to fill and every path already behaves exactly as the
     /// pre-cache agent did (F3), so the right answer is not to start the threads.
     pub fn with_shared_queue(cfg: WatchConfig) -> Option<Self> {
         let cache = super::queue::verdict_cache()?;
-        Some(Self::new(cfg, cache, Arc::new(QueueSink)))
+        Some(Self::new(cfg, cache, Arc::new(UserChangeSink)))
     }
 
     pub fn stats(&self) -> Arc<WatchStats> {
@@ -1222,7 +1235,7 @@ mod tests {
         // tests/ml_filter.rs.
         cfg.filter
             .excluded_components
-            .retain(|c| c != "temp" && c != "tmp");
+            .retain(|c| c != "temp" && c != "tmp" && c != "appdata");
         let w = CreationWatcher::new(cfg, Arc::clone(&cache), sink.clone());
 
         // 1. First sight: enqueued, with the key taken from the file's bytes.
@@ -1333,7 +1346,7 @@ mod tests {
         cfg.filter = FilterConfig::with_state_dir(root.join("cache"));
         cfg.filter
             .excluded_components
-            .retain(|c| c != "temp" && c != "tmp");
+            .retain(|c| c != "temp" && c != "tmp" && c != "appdata");
 
         let watcher = Arc::new(CreationWatcher::new(cfg, cache, sink.clone()));
         let stop = Arc::new(AtomicBool::new(false));

@@ -97,7 +97,7 @@ fn cfg(root: &Path, state: &Path) -> WalkConfig {
     c.files_per_minute = 0; // unlimited unless a test says otherwise
     c.filter
         .excluded_components
-        .retain(|n| !matches!(n.as_str(), "temp" | "tmp" | "cache" | "caches"));
+        .retain(|n| !matches!(n.as_str(), "temp" | "tmp" | "cache" | "caches" | "appdata"));
     c
 }
 

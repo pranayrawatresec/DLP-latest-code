@@ -253,6 +253,17 @@ max_chunks    = 0           # 0 = unlimited = reference-faithful. A non-zero cap
 intra_threads = 1           # ONNX Runtime threads per operator. One by default:
                             # this runs while an employee works, and a classifier
                             # that pegs every core is a support ticket.
+worker_max_cpu_percent = 50 # Ceiling on the background classifier, in % of ONE
+                            # core. It rests after each job in proportion to the
+                            # job's cost: one new file is classified at once, a
+                            # backlog (sweep, bulk copy) is spread out. 100 = no
+                            # ceiling (idle pre-deployment sweeps only).
+micro_batch_size = 1        # Chunks per encoder pass = the RAM dial. 1 keeps the
+                            # agent at ~380 MB with ML on whatever the document
+                            # length (8 peaked at ~920 MB on a 31-chunk doc) for
+                            # ~9% more time. Never changes the answer.
+cpu_arena = false           # true keeps ONNX Runtime's peak activation memory
+                            # reserved for the life of the service.
 
 # --- ML coverage pipeline (at-creation / at-rest / on-demand) -----------------
 # THE PROBLEM. The kernel READ up-call is synchronous: the driver blocks the

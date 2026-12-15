@@ -109,7 +109,7 @@ fn main() {
     // land in front of the JSON document and break every parser. That one
     // invocation logs to stderr instead; every other mode keeps today's console
     // logging byte for byte.
-    if matches!(mode.as_str(), "ml-status" | "remote-status" | "remote-plan" | "capture-status" | "capture-plan") && std::env::args().any(|a| a == "--json") {
+    if matches!(mode.as_str(), "ml-status" | "ml-lookup" | "remote-status" | "remote-plan" | "capture-status" | "capture-plan") && std::env::args().any(|a| a == "--json") {
         tracing_subscriber::fmt()
             .with_target(false)
             .with_max_level(tracing::Level::INFO)
@@ -152,6 +152,10 @@ fn run() -> Result<()> {
     }
     if mode == "ml-status" && args.iter().any(|a| a == "-h" || a == "--help") {
         print_ml_status_help();
+        return Ok(());
+    }
+    if mode == "ml-lookup" && args.iter().any(|a| a == "-h" || a == "--help") {
+        print_ml_lookup_help();
         return Ok(());
     }
     if matches!(mode.as_str(), "remote-status" | "remote-plan") && args.iter().any(|a| a == "-h" || a == "--help") {
@@ -250,6 +254,7 @@ fn run() -> Result<()> {
         "scan" => cmd_scan(&cfg, &storage, &args)?,
         "classify" => cmd_classify(&cfg, &args)?,
         "ml-status" => cmd_ml_status(&cfg, &storage, &args)?,
+        "ml-lookup" => cmd_ml_lookup(&cfg, &storage, &args)?,
         "cleanup" => cmd_cleanup()?,
         "mark-sensitive" => cmd_mark_sensitive(&args)?,
         "remote-status" => cmd_remote_status(&cfg, &storage, &args)?,
@@ -630,6 +635,7 @@ fn ml_engine_config(cfg: &Config) -> ml::MlConfig {
         // The memory dial: how many chunks the encoder holds at once when the
         // split graphs are staged. Ignored by the monolithic graph.
         micro_batch_size: cfg.ml.micro_batch_size,
+        cpu_arena: cfg.ml.cpu_arena,
     }
 }
 
@@ -872,6 +878,7 @@ fn activate_ml_pipeline(cfg: &Config, role: MlPipelineRole) {
         MlPipelineRole::Service { stop } => Some(stop.clone()),
     };
     if !ml::queue::running() {
+        ml::queue::set_max_cpu_percent(cfg.ml.worker_max_cpu_percent);
         ml::queue::start(cache, cfg.ml.queue_capacity, stop);
     }
 
@@ -1028,6 +1035,114 @@ fn ml_cache_report(cfg: &Config) -> MlCacheReport {
         },
         Err(e) => partial(format!("verdict log could not be replayed: {e:#}")),
     }
+}
+
+// ---------------------------------------------------------------------------
+// ml-lookup — "what did the background classifier decide about THIS file?"
+// ---------------------------------------------------------------------------
+
+/// Per-file view of the verdict cache. The cache holds no paths by design, so
+/// the operator names the file, we mint the read path's key from its bytes and
+/// look it up in a replayed COPY (same reason as [`ml_cache_report`]: opening
+/// the live log read-write from a CLI could truncate or re-key it).
+fn cmd_ml_lookup(cfg: &Config, storage: &Storage, args: &[String]) -> Result<()> {
+    let mut json = false;
+    let mut file: Option<std::path::PathBuf> = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--json" => json = true,
+            "--file" => file = it.next().map(std::path::PathBuf::from),
+            other => {
+                eprintln!("unknown ml-lookup option: {other}");
+                print_ml_lookup_help();
+                std::process::exit(2);
+            }
+        }
+    }
+    let Some(file) = file else {
+        print_ml_lookup_help();
+        std::process::exit(2);
+    };
+
+    let policy = checkin::load_ml_policy(storage);
+    mlpolicy::set_active(policy.clone());
+    let model_version = ml::queue::model_version_for_cache();
+
+    let (bytes, truncated_read) = ml::read_prefix_for_hashing(&file)
+        .with_context(|| format!("reading {}", file.display()))?;
+    let key = ml::VerdictCache::key_for(&bytes);
+    let key_hex: String = key.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+
+    let log = cfg.state_dir.join(ML_CACHE_LOG_FILE);
+    let key_file = cfg.state_dir.join(ML_CACHE_KEY_FILE);
+    anyhow::ensure!(
+        log.is_file() && key_file.is_file(),
+        "no verdict cache in {} — nothing has been classified on this endpoint yet \
+         (is the ML policy live and the service running?)",
+        cfg.state_dir.display()
+    );
+    let tmp = std::env::temp_dir().join(format!("dlp-ml-lookup-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let found = (|| -> Result<Option<ml::CachedVerdict>> {
+        std::fs::create_dir_all(&tmp)?;
+        std::fs::copy(&log, tmp.join(ML_CACHE_LOG_FILE))?;
+        std::fs::copy(&key_file, tmp.join(ML_CACHE_KEY_FILE))?;
+        let c = ml::cache::VerdictCache::open(&tmp, cfg.ml.cache_max_entries)?;
+        Ok(c.get(&key, &model_version))
+    })();
+    let _ = std::fs::remove_dir_all(&tmp);
+    let found = found.context("replaying the verdict cache")?;
+
+    let sensitive = found
+        .as_ref()
+        .map(|v| policy.label_is_sensitive(&v.label_id, v.confidence));
+    let label_name = found
+        .as_ref()
+        .and_then(|v| ml::labels::by_id(&v.label_id).map(|(_, l)| l.name));
+
+    if json {
+        let out = serde_json::json!({
+            "file": file.display().to_string(),
+            "contentSha256": key_hex,
+            "readTruncated": truncated_read,
+            "modelVersion": model_version,
+            "cached": found.is_some(),
+            "labelId": found.as_ref().map(|v| v.label_id.clone()),
+            "labelName": label_name,
+            "confidence": found.as_ref().map(|v| v.confidence),
+            "chunks": found.as_ref().map(|v| v.chunks),
+            "truncated": found.as_ref().map(|v| v.truncated),
+            "classifiedAtUtc": found.as_ref().map(|v| unix_to_utc(v.classified_at)),
+            "policyInert": policy.is_inert(),
+            "sensitive": sensitive,
+        });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+
+    println!("file:            {}", file.display());
+    println!("content sha256:  {key_hex}{}", if truncated_read { "  (bounded prefix)" } else { "" });
+    println!("model version:   {model_version}");
+    match &found {
+        Some(v) => {
+            println!("cache:           CACHED");
+            println!("label:           {} ({})  confidence {:.3}", v.label_id, label_name.unwrap_or("?"), v.confidence);
+            println!("classified at:   {}", unix_to_utc(v.classified_at));
+            println!("chunks:          {}{}", v.chunks, if v.truncated { "  (partial: content was truncated)" } else { "" });
+            if policy.is_inert() {
+                println!("sensitive:       n/a — the ML policy is inert (off, or no class selected)");
+            } else {
+                println!("sensitive:       {}", if sensitive == Some(true) { "YES (policy marks this label at this confidence)" } else { "no (label not selected, or below its threshold)" });
+            }
+        }
+        None => {
+            println!("cache:           NOT CACHED");
+            println!("                 no producer has classified these exact bytes under this model yet.");
+            println!("                 Just edited? The watcher re-classifies ~1-2 s after the save; retry.");
+        }
+    }
+    Ok(())
 }
 
 /// Read the remote coordinator's metadata report without applying controls.
@@ -3397,6 +3512,7 @@ fn print_help() {
     println!("  scan --file <path> [--bundle <path>] [--json] [--exit-code]   BOTH signals + verdict (see --help)");
     println!("  classify --file <path>|--text <s>|--text-file <path> [--json]  the model only (see --help)");
     println!("  ml-status [--json] [--no-load]  ML coverage: is this endpoint ready for denyUnclassified? (see --help)");
+    println!("  ml-lookup --file <path> [--json] what the background classifier cached for ONE file (see --help)");
     println!("  remote-plan [--json]           Validate remote policy and inspect proposed controls (read-only)");
     println!("  remote-status [--json]         Read service remote-control status; stale reports are not readiness");
     println!("  decrypt <file.dlpenc> [-o <out>]   open a sealed envelope; audited (see --help)");
@@ -3580,6 +3696,21 @@ fn print_classify_help() {
     println!("  Config: the [ml] section (model_path, tokenizer_path, intra_threads). The");
     println!("  sidecar is read from beside the weights (model.onnx -> model.onnx.json), and");
     println!("  ONNX Runtime from <ml root>\\runtime\\onnxruntime.dll, then $ORT_DYLIB_PATH.");
+}
+
+fn print_ml_lookup_help() {
+    println!("dlp-agent ml-lookup --file <path> [--json]");
+    println!("  Answers: has the BACKGROUND classifier (at-rest walker, at-creation watcher,");
+    println!("  on-demand queue, write path) already classified THIS file's current bytes,");
+    println!("  and does the policy in force call that answer sensitive?");
+    println!("  It hashes the file exactly as the kernel read path does and looks that hash up");
+    println!("  in a COPY of the verdict cache. It never runs the model (use `classify` for a");
+    println!("  fresh answer) and never touches the live cache.");
+    println!("  CACHED      label, confidence, when it was classified, sensitive yes/no");
+    println!("  NOT CACHED  no producer has seen these bytes yet (or the model version changed).");
+    println!("              An edited file has new bytes, so it reads NOT CACHED until the");
+    println!("              watcher re-classifies it a second or two after the save.");
+    println!("  Needs read access to the agent state directory (run elevated).");
 }
 
 fn print_ml_status_help() {

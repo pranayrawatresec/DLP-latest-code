@@ -141,6 +141,15 @@ pub const DEFAULT_EXCLUDED_COMPONENTS: &[&str] = &[
     "pkgs",
     ".conda",
     ".pyenv",
+    // Per-user application state: browser profiles (leveldb `.log` journals,
+    // `Preferences`/`metadata.json`), sync clients, diagnostics. Measured on the
+    // VM 2026-12-15: Edge alone rewrote 31 supported-extension files under
+    // `AppData` in ten minutes, and the at-creation watcher classified every
+    // rewrite — one core pegged at 97% long after the at-rest sweep finished.
+    // None of it is a user document. Proactive coverage only: a file under
+    // `AppData` that is actually read on an exfil channel is still classified
+    // by the on-demand read path, which never consults this list.
+    "appdata",
 ];
 
 /// Directory names excluded only at the ROOT of a volume, i.e. `C:\Windows\…`
@@ -397,6 +406,18 @@ pub fn split_segments(raw: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn appdata_is_excluded_from_proactive_discovery() {
+        let cfg = FilterConfig::default();
+        let edge = Path::new(r"C:\Users\ana\AppData\Local\Microsoft\Edge\User Data\Default\settings_diagnostic.log");
+        assert_eq!(should_classify(edge, 9_000, &cfg), Decision::Skip(SkipReason::ExcludedDirectory));
+        let roaming = Path::new(r"C:\Users\ana\AppData\Roaming\Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt");
+        assert_eq!(should_classify(roaming, 3_000, &cfg), Decision::Skip(SkipReason::ExcludedDirectory));
+        // The user's own documents are untouched.
+        let doc = Path::new(r"C:\Users\ana\Documents\plan.txt");
+        assert_eq!(should_classify(doc, 3_000, &cfg), Decision::Classify);
+    }
 
     #[test]
     fn segments_split_on_both_separators_and_lowercase() {

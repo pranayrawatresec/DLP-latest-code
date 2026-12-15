@@ -231,6 +231,15 @@ mod service {
         fn start(plan: Plan) -> Result<Self> {
             let mut filter = super::super::filter::FilterConfig::with_state_dir(&plan.state_dir);
             filter.max_file_bytes = plan.max_file_bytes;
+            // Document tier for BOTH proactive producers, not just the walker.
+            // A watcher that admits every extractor-readable extension turns
+            // each app's config/journal rewrite (`.json`, `.log`, `.xml`) into
+            // an inference job; on a 2-core endpoint that held one core at ~97%
+            // indefinitely. Source/config files are still classified when they
+            // are actually read on an exfil channel (on-demand path).
+            if !plan.source_files {
+                filter.extensions = super::super::filter::DOCUMENT_EXTENSIONS;
+            }
             // A folder-mounted volume is discovered by GUID to avoid pruning it
             // beneath its parent volume. Keep self/model exclusions valid under
             // that alias, or the agent could classify its own verdict writes.
@@ -266,9 +275,6 @@ mod service {
                 cfg.priority_scopes = p.priorities.clone();
                 cfg.volume_ids = p.volume_ids.clone();
                 cfg.filter = filter;
-                if !p.source_files {
-                    cfg.filter.extensions = super::super::filter::DOCUMENT_EXTENSIONS;
-                }
                 cfg.files_per_minute = p.files_per_minute;
                 if p.interval_hours > 0 {
                     cfg.rescan_interval_secs = p.interval_hours.saturating_mul(3_600);

@@ -126,8 +126,14 @@ fn require_runtime_or_skip(what: &str) {
 /// locatable, a load failure is a REAL failure and this panics rather than
 /// hiding it.
 fn engine_or_skip() -> Option<Arc<MlEngine>> {
+    engine_with_or_skip(|_| {})
+}
+
+/// [`engine_or_skip`] with the engine config adjusted first.
+fn engine_with_or_skip(adjust: impl FnOnce(&mut MlConfig)) -> Option<Arc<MlEngine>> {
     let root = classifier_root();
-    let config = MlConfig::under(&root);
+    let mut config = MlConfig::under(&root);
+    adjust(&mut config);
 
     if !config.artifacts_present() {
         require_runtime_or_skip("the classifier artifacts are absent");
@@ -205,6 +211,23 @@ fn the_loaded_model_declares_the_frozen_version_and_geometry() {
 #[test]
 fn golden_predictions_reproduced_within_tolerance() {
     let Some(engine) = engine_or_skip() else { return };
+    check_golden(&engine);
+}
+
+/// The agent SHIPS a memory-first engine (`[ml] micro_batch_size = 1`,
+/// `cpu_arena = false`; see the agent `Config` field docs for the measurement).
+/// Prove that exact configuration reproduces the reference pipeline too, not
+/// just the library default above.
+#[test]
+fn golden_predictions_reproduced_with_the_shipped_low_memory_settings() {
+    let Some(engine) = engine_with_or_skip(|c| {
+        c.micro_batch_size = 1;
+        c.cpu_arena = false;
+    }) else { return };
+    check_golden(&engine);
+}
+
+fn check_golden(engine: &MlEngine) {
     let fx = load_fixture();
     let tol = fx.tolerance;
 
@@ -631,4 +654,45 @@ fn split_and_monolithic_agree_on_the_same_document() {
     );
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+// =====================================================================
+// 7. Background pacing (`engine::with_pacer`).
+// =====================================================================
+
+/// The background worker rests BETWEEN encoder passes so one long document
+/// cannot hold a core flat out. Prove the hook fires once per seam (never after
+/// the last pass, whose rest the worker takes itself) and that resting between
+/// passes changes nothing about the answer.
+#[test]
+fn the_pacer_fires_between_encoder_passes_and_changes_nothing() {
+    let Some(engine) = engine_with_or_skip(|c| {
+        c.micro_batch_size = 1;
+        c.cpu_arena = false;
+    }) else { return };
+    let text = "The sanctioned budget allocation for the current fiscal year was reviewed. "
+        .repeat(600);
+
+    let plain = engine.classify(&text).expect("a long document classifies");
+    assert!(plain.chunks > 2, "test text must span several chunks, got {}", plain.chunks);
+
+    let calls = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let seen = std::rc::Rc::clone(&calls);
+    let paced = engine::with_pacer(
+        move |pass| {
+            assert!(!pass.is_zero(), "each pass reports the time it took");
+            seen.set(seen.get() + 1);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        },
+        || engine.classify(&text).expect("a paced long document classifies"),
+    );
+
+    assert_eq!(calls.get(), plain.chunks - 1, "one rest per seam between {} passes", plain.chunks);
+    assert_eq!(paced.label_id, plain.label_id);
+    assert_eq!(paced.logits, plain.logits, "pacing must not change a single logit");
+
+    // The hook is scoped: once `with_pacer` returns, nothing on this thread is paced.
+    let calls_after = calls.get();
+    engine.classify(&text).expect("classifies");
+    assert_eq!(calls.get(), calls_after, "the pacer must not outlive with_pacer");
 }

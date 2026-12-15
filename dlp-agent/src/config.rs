@@ -674,10 +674,15 @@ pub struct MlConfig {
     ///   4 -> ~650 MB      8 -> ~940 MB      16 -> ~1.5 GB
     /// ```
     ///
-    /// 8 matches the `micro_batch_size` the model's own card specifies for the
-    /// reference PyTorch path. Changing it does NOT change the answer — the mean
-    /// is a running sum divided by the count, and the non-linear head runs once
-    /// on the pooled vector — so tune it purely for the RAM of the fleet.
+    /// Default **1** (since 2026-12-15; was 8, the model card's PyTorch value).
+    /// Measured on the dev box with `cpu_arena = false`, 31-chunk document:
+    /// batch 8 peaked at 922 MB, batch 2 at 435 MB, batch 1 at 382 MB — flat at
+    /// the weights' own footprint — for ~9% more time (18.6 s -> 20.3 s, one
+    /// intra-op thread). On the VM the service sat at ~800-950 MB with batch 8.
+    /// Changing it does NOT change the answer — the mean is a running sum
+    /// divided by the count, and the non-linear head runs once on the pooled
+    /// vector (identical labels and confidences were measured at every setting)
+    /// — so tune it purely for the RAM of the fleet.
     ///
     /// Ignored when only the monolithic graph is staged: it has no seam to batch
     /// at.
@@ -687,6 +692,19 @@ pub struct MlConfig {
     /// cores; inference latency matters far less than the endpoint staying
     /// responsive.
     pub intra_threads: usize,
+    /// Duty-cycle ceiling for the background classify worker, in percent of
+    /// ONE core. Default 50. After each job the worker rests in proportion to
+    /// what the job cost, so one new document is classified at once and only a
+    /// backlog (an at-rest sweep, a bulk copy) is stretched out. `100` removes
+    /// the ceiling — for a scripted pre-deployment sweep on an idle machine,
+    /// never a live endpoint. Never affects the synchronous read path, which
+    /// does no inference.
+    pub worker_max_cpu_percent: u32,
+    /// Keep ONNX Runtime's CPU memory arena. Default `false`: the arena never
+    /// shrinks, so one long document left the service hundreds of MB heavier
+    /// until restart (922 MB -> 749 MB peak on a 31-chunk document with it off,
+    /// at batch 8). Off = activations are freed after every run.
+    pub cpu_arena: bool,
 
     // -----------------------------------------------------------------------
     // AT-REST / AT-CREATION / ON-DEMAND PIPELINE
@@ -764,11 +782,13 @@ pub struct MlConfig {
     /// extension set made the walker classify 125,744 files to find 126 real
     /// documents — a 17.5-hour sweep for 0.10% signal. With this off, the
     /// walker admits only [`crate::ml::filter::DOCUMENT_EXTENSIONS`] (docx,
-    /// xlsx, pptx, pdf, zip, txt, md, csv, tsv); everything else still gets
-    /// classified the moment it is actually created (the at-creation watcher)
-    /// or actually read on an exfil channel (the on-demand path) — neither of
-    /// which is gated by this flag. Set `true` on a site that wants source
-    /// trees proactively covered too and is willing to pay the sweep time.
+    /// xlsx, pptx, pdf, zip, txt, md, csv, tsv). Since 2026-12-15 the same tier
+    /// also gates the at-creation WATCHER: admitting every extension made it
+    /// classify each application's config/journal rewrite and held a core busy
+    /// indefinitely. Everything else is still classified when it is actually
+    /// read on an exfil channel (the on-demand path), which this flag never
+    /// gates. Set `true` on a site that wants source trees proactively covered
+    /// by both producers and is willing to pay the CPU.
     pub walk_scan_source_files: bool,
     /// Skip files larger than this, in bytes. Default 67108864 (64 MiB).
     ///
@@ -897,8 +917,11 @@ impl Default for MlConfig {
             max_chunks: 0,      // 0 = unlimited = reference-faithful
             // Chunks per encoder pass when the split graphs are staged. The
             // memory dial; matches the reference pipeline's micro_batch_size.
-            micro_batch_size: crate::ml::engine::DEFAULT_MICRO_BATCH_SIZE,
+            // Memory-first for a user's PC; see the field doc for the measurement.
+            micro_batch_size: 1,
             intra_threads: 1,
+            worker_max_cpu_percent: 50,
+            cpu_arena: false,
             // Pipeline defaults come from the owning modules so there is exactly
             // one place to tune each of them.
             cache_max_entries: crate::ml::cache::DEFAULT_MAX_ENTRIES,

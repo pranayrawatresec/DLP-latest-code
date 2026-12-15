@@ -85,7 +85,9 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::cell::RefCell;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
@@ -178,6 +180,12 @@ pub struct MlConfig {
     /// not a tuning knob, so a truncated classification says so on its result
     /// (`MlPrediction::chunks_total`) and on the wire.
     pub max_chunks: usize,
+    /// Keep ONNX Runtime's CPU memory ARENA. With it on, the largest activation
+    /// footprint ever needed stays reserved for the life of the process (the
+    /// arena never shrinks), so one long document leaves the service hundreds
+    /// of MB heavier until it restarts. Off = activations are freed after every
+    /// run. See `[ml] cpu_arena` in the agent config for the measured trade.
+    pub cpu_arena: bool,
 }
 
 impl MlConfig {
@@ -205,6 +213,7 @@ impl MlConfig {
             max_chars: 0,
             max_chunks: 0,
             micro_batch_size: DEFAULT_MICRO_BATCH_SIZE,
+            cpu_arena: true,
         }
     }
 
@@ -548,13 +557,19 @@ impl MlEngine {
         micro_batch: usize,
     ) -> Result<Vec<f64>, MlError> {
         let batch = micro_batch.max(1);
-        let mut guard = sessions.lock().unwrap_or_else(|p| p.into_inner());
-        let s = &mut *guard;
+        let groups = chunks.len().div_ceil(batch);
 
         let mut sum: Vec<f64> = Vec::new();
         let mut counted: usize = 0;
 
-        for group in chunks.chunks(batch) {
+        for (index, group) in chunks.chunks(batch).enumerate() {
+            let started = Instant::now();
+            // The session lock is taken PER GROUP, not for the whole document,
+            // so a pacing rest between groups (below) never holds it: a scan-path
+            // classification waiting on the model gets in at the next seam
+            // instead of waiting out a background job's rests.
+            let mut guard = sessions.lock().unwrap_or_else(|p| p.into_inner());
+            let s = &mut *guard;
             let (ids, mask) = Self::pad_group(group)?;
             let outputs = s
                 .encoder
@@ -591,6 +606,11 @@ impl MlEngine {
             // `outputs` - and with it this batch's activations - drops HERE,
             // before the next group is encoded. That is what bounds peak memory
             // to one batch rather than the whole document.
+            drop(outputs);
+            drop(guard);
+            if index + 1 < groups {
+                pace(started.elapsed());
+            }
         }
 
         if counted == 0 || sum.is_empty() {
@@ -602,7 +622,8 @@ impl MlEngine {
         let pooled_tensor = Tensor::from_array((vec![1i64, hidden as i64], pooled))
             .map_err(|e| MlError::Inference(format!("pooled tensor: {e}")))?;
 
-        let outputs = s
+        let mut guard = sessions.lock().unwrap_or_else(|p| p.into_inner());
+        let outputs = guard
             .head
             .run(ort::inputs![POOLED_INPUT => pooled_tensor])
             .map_err(|e| MlError::Inference(format!("head: {e}")))?;
@@ -693,6 +714,44 @@ pub fn try_unload() -> anyhow::Result<()> {
         Err(e) => *e.into_inner() = None,
     }
     Ok(())
+}
+
+// --------------------------------------------------------------------- //
+// Pacing (background CPU ceiling)
+// --------------------------------------------------------------------- //
+
+thread_local! {
+    static PACER: RefCell<Option<Box<dyn FnMut(Duration)>>> = const { RefCell::new(None) };
+}
+
+/// Run `f` with `pace` called on THIS thread between encoder passes, each time
+/// with how long the pass just took.
+///
+/// The background classify worker uses it to rest in proportion to the work
+/// (`[ml] worker_max_cpu_percent`) at chunk granularity. Resting only between
+/// FILES let one long document run a core flat out for its whole length
+/// (measured on a 2-core VM: ~96% of a core for 24 s on a 31-chunk document,
+/// then 24 s idle). Scan-path classifications never install a pacer, so a user
+/// waiting on a read is never throttled. Pacing changes nothing about the
+/// answer: it only inserts time between passes.
+pub fn with_pacer<R>(pace: impl FnMut(Duration) + 'static, f: impl FnOnce() -> R) -> R {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            PACER.with(|p| *p.borrow_mut() = None);
+        }
+    }
+    PACER.with(|p| *p.borrow_mut() = Some(Box::new(pace)));
+    let _clear = Clear;
+    f()
+}
+
+fn pace(busy: Duration) {
+    PACER.with(|p| {
+        if let Some(pace) = p.borrow_mut().as_mut() {
+            pace(busy);
+        }
+    });
 }
 
 /// Classify with this process's active engine.
@@ -870,6 +929,9 @@ impl SplitPaths {
 /// get different numbers out of the same weights.
 fn build_session(config: &MlConfig, path: &Path) -> Result<Session, ort::Error> {
     Session::builder()?
+        .with_execution_providers([ort::ep::CPU::default()
+            .with_arena_allocator(config.cpu_arena)
+            .build()])?
         .with_optimization_level(GraphOptimizationLevel::Level3)?
         .with_intra_threads(config.intra_threads.max(1))?
         .commit_from_file(path)

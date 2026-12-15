@@ -73,7 +73,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -108,6 +108,34 @@ static CACHE: RwLock<Option<Arc<VerdictCache>>> = RwLock::new(None);
 /// The running worker's shared state. `None` ⇒ no worker, and every `enqueue`
 /// is a no-op that reports `false`.
 static SHARED: RwLock<Option<Arc<Shared>>> = RwLock::new(None);
+
+/// Ceiling on the classify worker's duty cycle, in percent of ONE core.
+///
+/// 100 (the library default, which tests rely on) means no throttle. The
+/// service sets `[ml] worker_max_cpu_percent` (default 50) before starting the
+/// worker. After each job the worker rests in proportion to how long the job
+/// ran, so a single new document is classified immediately and only a BACKLOG
+/// is stretched out. Measured on a 2-core VM before this existed: the worker
+/// held one core at ~97% for as long as files kept changing.
+static MAX_CPU_PERCENT: AtomicU32 = AtomicU32::new(100);
+
+/// The longest single rest, whatever the job cost: a pathological 200 000-char
+/// document must not park the queue for minutes.
+const MAX_REST: Duration = Duration::from_secs(30);
+
+/// Set the worker's duty-cycle ceiling (clamped to 1..=100; 0 means 100).
+pub fn set_max_cpu_percent(percent: u32) {
+    let p = if percent == 0 { 100 } else { percent.min(100) };
+    MAX_CPU_PERCENT.store(p, Ordering::Relaxed);
+}
+
+/// How long to rest after a job that ran for `busy`, at `percent` duty cycle.
+fn rest_after(busy: Duration, percent: u32) -> Duration {
+    if percent == 0 || percent >= 100 {
+        return Duration::ZERO;
+    }
+    busy.mul_f64(f64::from(100 - percent) / f64::from(percent)).min(MAX_REST)
+}
 
 /// Publish (or clear) the process-wide verdict cache.
 ///
@@ -430,6 +458,21 @@ pub fn enqueue_keyed(
     enqueue_job(key, content, filename, truncated, None, false)
 }
 
+/// A file the USER just created or changed (the at-creation watcher).
+///
+/// Admitted as urgent, ahead of the at-rest sweep's bulk backlog: measured on
+/// the VM, an edited document waited 58.6 s behind sweep jobs when both shared
+/// one FIFO lane. `next_job` still serves one bulk job after every three urgent
+/// ones, so the sweep keeps making progress under continuous editing.
+pub fn enqueue_user_change(
+    key: CacheKey,
+    content: Vec<u8>,
+    filename: String,
+    truncated: bool,
+) -> bool {
+    enqueue_job(key, content, filename, truncated, None, !truncated)
+}
+
 pub fn enqueue_read_path(key: CacheKey, path: std::path::PathBuf, filename: String, size: u64) -> bool {
     enqueue_job(key, Vec::new(), filename, false, Some(path), size <= 64 * 1024)
 }
@@ -644,7 +687,26 @@ fn worker_loop(s: Arc<Shared>, cache: Arc<VerdictCache>) {
 
         let key = job.key;
         let generation = model_version_for_cache();
-        let outcome = classify_job(&s, &cache, job);
+        let percent = MAX_CPU_PERCENT.load(Ordering::Relaxed);
+        let started = Instant::now();
+        // Rest between the encoder passes of a long document, not only after it
+        // (see `engine::with_pacer`); `rested` keeps the post-job rest below from
+        // charging for time already spent resting.
+        let rested = std::rc::Rc::new(std::cell::Cell::new(Duration::ZERO));
+        let pacer = {
+            let s = Arc::clone(&s);
+            let rested = std::rc::Rc::clone(&rested);
+            move |pass: Duration| {
+                let rest = rest_after(pass, percent);
+                if !rest.is_zero() {
+                    rest_for(&s, rest);
+                    rested.set(rested.get() + rest);
+                }
+            }
+        };
+        let outcome = super::engine::with_pacer(pacer, || classify_job(&s, &cache, job));
+        let rested = rested.get();
+        let busy = started.elapsed().saturating_sub(rested);
 
         {
             let mut g = s.inner.lock().unwrap_or_else(|p| p.into_inner());
@@ -661,6 +723,34 @@ fn worker_loop(s: Arc<Shared>, cache: Arc<VerdictCache>) {
         // fsyncing the log inside the kernel's 500 ms budget risks the IPC circuit
         // breaker taking the endpoint to FailMode. This thread has no budget at all.
         cache.compact_if_pending();
+
+        // Duty-cycle ceiling. Rest on the condvar, not `thread::sleep`, so a
+        // service stop is honoured mid-rest; new jobs simply wait their turn.
+        let rest = rest_after(busy, percent).saturating_sub(rested);
+        if !rest.is_zero() {
+            rest_for(&s, rest);
+        }
+    }
+}
+
+/// Park the worker for `rest`, returning early on a service stop. Rests on the
+/// condvar, not `thread::sleep`; new jobs simply wait their turn.
+fn rest_for(s: &Shared, rest: Duration) {
+    let deadline = Instant::now() + rest;
+    let mut g = s.inner.lock().unwrap_or_else(|p| p.into_inner());
+    loop {
+        if g.shutdown || s.should_stop() {
+            return;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return;
+        }
+        let (next, _) = s
+            .cv
+            .wait_timeout(g, deadline - now)
+            .unwrap_or_else(|p| p.into_inner());
+        g = next;
     }
 }
 
@@ -842,6 +932,42 @@ mod tests {
         // The OLDEST went, not the newest.
         assert_eq!(g.q.front().unwrap().content, vec![1u8]);
         assert_eq!(g.q.back().unwrap().content, vec![2u8]);
+    }
+
+    #[test]
+    fn duty_cycle_rest_is_proportional_and_capped() {
+        let one = Duration::from_secs(1);
+        assert_eq!(rest_after(one, 100), Duration::ZERO, "100% = no throttle");
+        assert_eq!(rest_after(one, 0), Duration::ZERO, "0 is treated as unset");
+        assert_eq!(rest_after(one, 50), one, "50%: rest as long as the job ran");
+        assert_eq!(rest_after(one, 25), Duration::from_secs(3));
+        assert_eq!(rest_after(Duration::from_secs(60), 10), MAX_REST, "one rest is bounded");
+        assert_eq!(rest_after(Duration::ZERO, 50), Duration::ZERO, "a cache hit costs nothing");
+    }
+
+    #[test]
+    fn user_change_jobs_are_served_before_bulk_sweep_jobs() {
+        let mut g = Inner {
+            q: VecDeque::new(),
+            urgent_burst: 0,
+            pending: HashSet::new(),
+            barren: HashSet::new(),
+            barren_order: VecDeque::new(),
+            partial: HashSet::new(),
+            barren_version: String::new(),
+            queued_bytes: 0,
+            shutdown: false,
+        };
+        for i in 0..5u8 {
+            g.q.push_back(Job { key: VerdictCache::key_for(&[i]), content: vec![i],
+                filename: format!("sweep{i}.txt"), truncated: false, path: None, urgent: false });
+        }
+        // What enqueue_user_change admits: urgent unless truncated.
+        g.q.push_back(Job { key: VerdictCache::key_for(b"edit"), content: b"edit".to_vec(),
+            filename: "edited.txt".into(), truncated: false, path: None, urgent: true });
+        let first = next_job(&mut g).unwrap();
+        assert_eq!(first.filename, "edited.txt", "the user's edit jumps the sweep backlog");
+        assert_eq!(next_job(&mut g).unwrap().filename, "sweep0.txt", "then the sweep resumes in order");
     }
 
     #[test]
